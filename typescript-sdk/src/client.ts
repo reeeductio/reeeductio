@@ -24,7 +24,7 @@ import {
   validateMessageChainWithAnchor,
 } from './messages.js';
 import type { MessageStore } from './local_store.js';
-import { ChainError } from './exceptions.js';
+import { ChainError, ChainConflictError } from './exceptions.js';
 import { getState, setState, getStateHistory } from './state.js';
 import { getData, setData } from './kvdata.js';
 import { uploadBlob, downloadBlob, deleteBlob, encryptAndUploadBlob, downloadAndDecryptBlob } from './blobs.js';
@@ -35,6 +35,7 @@ import {
   OPAQUE_SERVER_SETUP_PATH,
   OPAQUE_USER_ROLE_ID,
   OPAQUE_USER_CAP_ID,
+  OPAQUE_USER_MODIFY_CAP_ID,
 } from './opaque.js';
 import type {
   KeyPair,
@@ -53,6 +54,28 @@ import type {
 } from './types.js';
 import type { EncryptedBlobCreated } from './blobs.js';
 import { createApiError } from './exceptions.js';
+
+/**
+ * Query for the current chain head: the newest message, in reverse order.
+ *
+ * The upper bound must not come from the client's clock. If the client is
+ * even slightly behind the server, a message the server just wrote would be
+ * "in the future" and get missed, and the next write would send a stale
+ * prev_hash and fail with 409.
+ */
+const CHAIN_HEAD_QUERY: MessageQuery = { from: Number.MAX_SAFE_INTEGER, to: 0, limit: 1 };
+
+/**
+ * How many times an append (a write with no caller-supplied prev_hash) is
+ * attempted before a chain conflict is given back to the caller.
+ */
+const MAX_APPEND_ATTEMPTS = 4;
+
+/** Short randomised pause between append attempts, so racing writers spread out. */
+function appendBackoff(attempt: number): Promise<void> {
+  const ms = 10 * 2 ** attempt + Math.random() * 20;
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 /**
  * High-level client for interacting with a reeeductio space.
@@ -213,7 +236,9 @@ export class Space {
    *
    * @param path - State path
    * @param data - Plaintext data to store
-   * @param prevHash - Previous message hash (optional, fetched if not provided)
+   * @param prevHash - Expected previous message hash for compare-and-swap (`null`
+   *   means the topic must be empty). Omit to append after whatever is newest,
+   *   retrying on conflict.
    * @returns MessageCreated with message_hash and server_timestamp
    */
   async setPlaintextState(
@@ -229,7 +254,9 @@ export class Space {
    *
    * @param path - State path
    * @param data - Plaintext data to encrypt and store
-   * @param prevHash - Previous message hash (optional, fetched if not provided)
+   * @param prevHash - Expected previous message hash for compare-and-swap (`null`
+   *   means the topic must be empty). Omit to append after whatever is newest,
+   *   retrying on conflict.
    * @returns MessageCreated with message_hash and server_timestamp
    */
   async setEncryptedState(
@@ -252,29 +279,54 @@ export class Space {
     data: Uint8Array,
     prevHash?: string | null
   ): Promise<MessageCreated> {
-    const token = await this.auth.getToken();
+    return this._writeToChain('state', prevHash, async (prev) => {
+      const token = await this.auth.getToken();
+      return setState(
+        this.fetchFn,
+        this.baseUrl,
+        token,
+        this.spaceId,
+        path,
+        data,
+        prev,
+        this.getUserId(),
+        this.keyPair.privateKey
+      );
+    });
+  }
 
-    // Fetch prev_hash if not provided (get latest message using reverse order).
-    // Always bypass the local cache: after a write the local cache doesn't
-    // contain the just-written message, so a cached lookup would return a
-    // stale hash that the server would reject with 409.
-    if (prevHash === undefined) {
-      const now = Date.now();
-      const msgs = await this.getMessages('state', { from: now, to: 0, limit: 1 }, { useCache: false });
-      prevHash = msgs.messages.length > 0 ? msgs.messages[0].message_hash : null;
+  /**
+   * Internal: run a write against a topic's hash chain.
+   *
+   * - `prevHash` given (a hash, or `null` for "the topic must be empty"):
+   *   compare-and-swap. The write is tried once with exactly that prev_hash.
+   *   If the topic has moved on, the server's 409 is thrown as a
+   *   ChainConflictError and the caller decides what to do.
+   * - `prevHash` undefined: append. The chain head is fetched from the
+   *   server (never the local cache, which can lag behind) and the write is
+   *   retried with a fresh head if another writer gets in first.
+   */
+  private async _writeToChain<T>(
+    topicId: string,
+    prevHash: string | null | undefined,
+    write: (prevHash: string | null) => Promise<T>
+  ): Promise<T> {
+    if (prevHash !== undefined) {
+      return write(prevHash);
     }
 
-    return setState(
-      this.fetchFn,
-      this.baseUrl,
-      token,
-      this.spaceId,
-      path,
-      data,
-      prevHash ?? null,
-      this.getUserId(),
-      this.keyPair.privateKey
-    );
+    for (let attempt = 1; ; attempt++) {
+      const msgs = await this.getMessages(topicId, CHAIN_HEAD_QUERY, { useCache: false });
+      const head = msgs.messages.length > 0 ? msgs.messages[0].message_hash : null;
+      try {
+        return await write(head);
+      } catch (e) {
+        if (!(e instanceof ChainConflictError) || attempt >= MAX_APPEND_ATTEMPTS) {
+          throw e;
+        }
+        await appendBackoff(attempt);
+      }
+    }
   }
 
   /**
@@ -533,7 +585,9 @@ export class Space {
    * @param topicId - Topic identifier
    * @param msgType - Message type/category
    * @param data - Message data (raw bytes)
-   * @param prevHash - Hash of previous message (optional, fetched if not provided)
+   * @param prevHash - Expected previous message hash for compare-and-swap (`null`
+   *   means the topic must be empty). Omit to append after whatever is newest,
+   *   retrying on conflict.
    * @returns MessageCreated with message_hash and server_timestamp
    */
   async postMessage(
@@ -542,27 +596,21 @@ export class Space {
     data: Uint8Array,
     prevHash?: string | null
   ): Promise<MessageCreated> {
-    const token = await this.auth.getToken();
-
-    // Fetch prev_hash if not provided
-    if (prevHash === undefined) {
-      const now = Date.now();
-      const msgs = await this.getMessages(topicId, { from: now, to: 0, limit: 1 });
-      prevHash = msgs.messages.length > 0 ? msgs.messages[0].message_hash : null;
-    }
-
-    const message = await postMessage(
-      this.fetchFn,
-      this.baseUrl,
-      token,
-      this.spaceId,
-      topicId,
-      msgType,
-      data,
-      prevHash ?? null,
-      this.getUserId(),
-      this.keyPair.privateKey
-    );
+    const message = await this._writeToChain(topicId, prevHash, async (prev) => {
+      const token = await this.auth.getToken();
+      return postMessage(
+        this.fetchFn,
+        this.baseUrl,
+        token,
+        this.spaceId,
+        topicId,
+        msgType,
+        data,
+        prev,
+        this.getUserId(),
+        this.keyPair.privateKey
+      );
+    });
 
     // Cache the posted message locally so subsequent prev_hash lookups are fresh
     if (this.localStore) {
@@ -578,7 +626,9 @@ export class Space {
    * @param topicId - Topic identifier
    * @param msgType - Message type/category
    * @param plaintext - Plaintext message data
-   * @param prevHash - Hash of previous message (optional)
+   * @param prevHash - Expected previous message hash for compare-and-swap (`null`
+   *   means the topic must be empty). Omit to append after whatever is newest,
+   *   retrying on conflict.
    * @returns MessageCreated
    */
   async postEncryptedMessage(
@@ -1238,6 +1288,9 @@ export class Space {
    *
    * **Important**: The caller must already be authenticated to the space. This method
    * registers the current space's keypair and symmetric root under the given username.
+   * The stored record is signed by the current user, which makes them its owner: only
+   * they can later overwrite it (see {@link changeOpaquePassword}). Registering a
+   * username already owned by another user throws an OpaqueError.
    *
    * @param username - Username for OPAQUE login (unique within the space)
    * @param password - Password for OPAQUE login
@@ -1276,58 +1329,37 @@ export class Space {
   }
 
   /**
-   * Register OPAQUE credentials for a new keypair (e.g., for tool accounts or invitations).
+   * Change the OPAQUE password for a username registered by the current user.
    *
-   * This creates a new keypair and registers it with OPAQUE, allowing the recipient
-   * to log in with a username and password. Use this for:
-   * - Creating tool accounts for onboarding
-   * - Inviting new users with password-based access
+   * Re-runs OPAQUE registration for `username` with the new password, wrapping the
+   * current user's keypair and symmetric root, and overwrites the record at
+   * `opaque/users/{username}`. The record is signed by the current user, so this
+   * only succeeds if the existing record was also signed by the current user
+   * (i.e. it was registered with {@link opaqueRegister} by this same account).
+   * The old password stops working once this completes.
    *
-   * @param username - Username for OPAQUE login
-   * @param password - Password for OPAQUE login
-   * @param options - Additional options
-   * @returns Registration result with the new keypair
+   * Requires the space to have OPAQUE enabled with the modify capability
+   * (`cap_modify_opaque_user`, granted by {@link enableOpaque}), or the caller
+   * must otherwise be allowed to modify `data/opaque/users/{username}`.
+   *
+   * @param username - Existing OPAQUE username owned by the current user
+   * @param newPassword - The new password
+   * @returns Registration result with username and public key
+   * @throws OpaqueError if the username is registered by another user
    *
    * @example
    * ```typescript
-   * // Create a tool account for onboarding new users
-   * const { keyPair, result } = await space.opaqueRegisterNewKeypair(
-   *   'onboarding-tool',
-   *   'shared-password-123'
-   * );
-   *
-   * // Grant the tool limited capabilities
-   * await space.grantCapabilityToTool(toToolId(keyPair.publicKey), 'add_users', {
-   *   op: 'create',
-   *   path: 'state/auth/users/{any}',
-   * });
+   * await space.opaqueRegister('alice', 'old-password');
+   * await space.changeOpaquePassword('alice', 'new-password');
    * ```
    */
-  async opaqueRegisterNewKeypair(
+  async changeOpaquePassword(
     username: string,
-    password: string,
-    options?: {
-      /** Optional keypair to register (generates new one if not provided) */
-      keyPair?: KeyPair;
-    }
-  ): Promise<{ keyPair: KeyPair; result: OpaqueRegistrationResult }> {
-    const token = await this.auth.getToken();
-    const keyPair = options?.keyPair ?? await generateKeyPair();
-
-    const result = await performOpaqueRegistration({
-      fetchFn: this.fetchFn,
-      baseUrl: this.baseUrl,
-      token,
-      spaceId: this.spaceId,
-      username,
-      password,
-      keyPair,
-      symmetricRoot: this.symmetricRoot,
-      signingPrivateKey: this.keyPair.privateKey,
-      signerId: this.getUserId(),
-    });
-
-    return { keyPair, result };
+    newPassword: string
+  ): Promise<OpaqueRegistrationResult> {
+    // Same protocol as registration: the server permits re-registering a
+    // username whose existing record is signed by the caller.
+    return this.opaqueRegister(username, newPassword);
   }
 
   /**
@@ -1341,6 +1373,8 @@ export class Space {
    * 1. Creates OPAQUE server setup if it doesn't exist (stored in data)
    * 2. Creates opaque-user role if it doesn't exist (stored in state)
    * 3. Adds CREATE capability for opaque/users/{any} if missing
+   * 4. Adds MODIFY capability (must_be_owner) for opaque/users/{any} if missing,
+   *    so users can change their own OPAQUE password
    *
    * @returns Object indicating what was created
    *
@@ -1358,6 +1392,7 @@ export class Space {
       serverSetupCreated: false,
       roleCreated: false,
       capabilityCreated: false,
+      modifyCapabilityCreated: false,
     };
 
     // Step 1: Check/create OPAQUE server setup (stored in data store)
@@ -1412,6 +1447,26 @@ export class Space {
         }
       );
       result.capabilityCreated = true;
+    }
+
+    // Step 4: Check/create MODIFY capability for opaque/users/{any}.
+    // Overwriting an existing record (password change) is a "modify" operation;
+    // must_be_owner restricts it to records the caller signed.
+    const modifyCapPath = `auth/roles/${OPAQUE_USER_ROLE_ID}/rights/${OPAQUE_USER_MODIFY_CAP_ID}`;
+    try {
+      await this.getPlaintextState(modifyCapPath);
+      // Capability exists
+    } catch (error) {
+      await this.grantCapabilityToRole(
+        OPAQUE_USER_ROLE_ID,
+        OPAQUE_USER_MODIFY_CAP_ID,
+        {
+          op: 'modify',
+          path: 'data/opaque/users/{any}',
+          must_be_owner: true,
+        }
+      );
+      result.modifyCapabilityCreated = true;
     }
 
     return result;

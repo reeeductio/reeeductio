@@ -81,6 +81,14 @@ export const OPAQUE_USER_ROLE_ID = 'opaque-user';
 /** Capability ID for creating OPAQUE user records */
 export const OPAQUE_USER_CAP_ID = 'cap_create_opaque_user';
 
+/**
+ * Capability ID for modifying (overwriting) OPAQUE user records.
+ *
+ * Granted with `must_be_owner: true`, so a user may only overwrite a record
+ * they signed themselves. This is what allows password changes.
+ */
+export const OPAQUE_USER_MODIFY_CAP_ID = 'cap_modify_opaque_user';
+
 // ============================================================
 // Credential Wrapping/Unwrapping
 // ============================================================
@@ -190,6 +198,27 @@ export async function createOpaqueSetup(
 }
 
 /**
+ * Map an error response from the OPAQUE registration endpoints.
+ *
+ * A 409 from register/init or register/finish means the username already has
+ * an OPAQUE record that was signed by a different user. Re-registering a
+ * username you own (e.g. to change the password) is allowed by the server.
+ */
+function opaqueRegistrationError(
+  status: number,
+  username: string,
+  error?: ApiError
+): Error {
+  if (status === 409) {
+    const detail = error?.error ? ` (${error.error})` : '';
+    return new OpaqueError(
+      `OPAQUE username '${username}' is already registered by another user${detail}`
+    );
+  }
+  return createApiError(status, error);
+}
+
+/**
  * Start OPAQUE registration (step 1 of 2).
  *
  * @param fetchFn - Fetch implementation
@@ -229,7 +258,7 @@ export async function opaqueRegisterInit(
     } catch {
       // Ignore JSON parse errors
     }
-    throw createApiError(response.status, error);
+    throw opaqueRegistrationError(response.status, username, error);
   }
 
   return response.json() as Promise<OpaqueRegisterInitResponse>;
@@ -275,7 +304,7 @@ export async function opaqueRegisterFinish(
     } catch {
       // Ignore JSON parse errors
     }
-    throw createApiError(response.status, error);
+    throw opaqueRegistrationError(response.status, username, error);
   }
 
   return response.json() as Promise<OpaqueRegisterFinishResponse>;

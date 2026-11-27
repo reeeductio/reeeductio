@@ -89,6 +89,62 @@ def opaque_enabled_space(unique_space, unique_admin_keypair, opaque_server):
     return space, admin_token, admin_keypair
 
 
+def _opaque_register(space, username, password, token):
+    """Run register/init + register/finish. Returns (password_file_b64, export_key)."""
+    client = OpaqueClient()
+    registration_request, client_reg_state = client.start_registration(password)
+    init_result = space.opaque_register_init(
+        username=username,
+        registration_request_b64=base64.b64encode(registration_request.to_bytes()).decode('ascii'),
+        token=token
+    )
+    registration_response = RegistrationResponse.from_bytes(
+        base64.b64decode(init_result["registration_response"])
+    )
+    registration_result = client.finish_registration(
+        registration_response, client_reg_state, password
+    )
+    finish_result = space.opaque_register_finish(
+        username=username,
+        registration_record_b64=base64.b64encode(registration_result.upload.to_bytes()).decode('ascii'),
+        token=token
+    )
+    return finish_result["password_file"], registration_result.export_key
+
+
+def _store_opaque_record_direct(space, username, password_file_b64, keypair, signed_at=None):
+    """Write an opaque/users/{username} record straight to the data store, signed by keypair."""
+    opaque_record = {
+        "password_file": password_file_b64,
+        "encrypted_credentials": base64.b64encode(b"fake-encrypted-creds").decode('ascii'),
+        "public_key": keypair['user_id']
+    }
+    data_b64 = base64.b64encode(json.dumps(opaque_record).encode()).decode()
+    signed_at = signed_at or int(time.time() * 1000)
+    message = f"{space.space_id}|opaque/users/{username}|{data_b64}|{signed_at}"
+    signature = base64.b64encode(keypair['private'].sign(message.encode('utf-8'))).decode('utf-8')
+    space.data_store.set_data(
+        space_id=space.space_id,
+        path=f"opaque/users/{username}",
+        data=data_b64,
+        signature=signature,
+        signed_by=keypair['user_id'],
+        signed_at=signed_at
+    )
+
+
+def _add_member(space, admin_token, admin_keypair, user_keypair):
+    """Add user_keypair as a space member and return their auth token."""
+    conftest.set_space_state(
+        space=space,
+        path=f"auth/users/{user_keypair['user_id']}",
+        contents={"user_id": user_keypair['user_id']},
+        token=admin_token,
+        keypair=admin_keypair
+    )
+    return authenticate_with_challenge(space, user_keypair['user_id'], user_keypair['private'])
+
+
 # ============================================================================
 # Basic Tests
 # ============================================================================
@@ -257,62 +313,17 @@ class TestOpaqueRegistration:
         password_file = PasswordFile.from_bytes(password_file_bytes)
         assert password_file is not None
 
-    def test_register_duplicate_username_rejected(self, opaque_enabled_space):
-        """Registering the same username twice should fail."""
+    def test_register_duplicate_username_rejected(self, opaque_enabled_space, user_keypair):
+        """A username registered (signed) by one user cannot be re-registered by another."""
         space, admin_token, admin_keypair = opaque_enabled_space
-        password = "test-password"
         username = "duplicate-user"
+        user_token = _add_member(space, admin_token, admin_keypair, user_keypair)
 
-        # Complete first registration
-        client = OpaqueClient()
-        registration_request, client_reg_state = client.start_registration(password)
-        request_b64 = base64.b64encode(registration_request.to_bytes()).decode('ascii')
+        # Admin registers and stores the record (signed by admin)
+        password_file, _ = _opaque_register(space, username, "test-password", admin_token)
+        _store_opaque_record_direct(space, username, password_file, admin_keypair)
 
-        init_result = space.opaque_register_init(
-            username=username,
-            registration_request_b64=request_b64,
-            token=admin_token
-        )
-
-        response_bytes = base64.b64decode(init_result["registration_response"])
-        registration_response = RegistrationResponse.from_bytes(response_bytes)
-        registration_result = client.finish_registration(
-            registration_response, client_reg_state, password
-        )
-        registration_record = registration_result.upload
-        export_key = registration_result.export_key
-
-        record_b64 = base64.b64encode(registration_record.to_bytes()).decode('ascii')
-        finish_result = space.opaque_register_finish(
-            username=username,
-            registration_record_b64=record_b64,
-            token=admin_token
-        )
-
-        # Store the OPAQUE record (simulating client behavior)
-        opaque_record = {
-            "password_file": finish_result["password_file"],
-            "encrypted_credentials": base64.b64encode(b"fake-encrypted-creds").decode('ascii'),
-            "public_key": admin_keypair['user_id']
-        }
-
-        # Store directly to data store
-        record_b64_for_storage = base64.b64encode(json.dumps(opaque_record).encode()).decode()
-        signed_at = int(time.time() * 1000)
-        message = f"{space.space_id}|opaque/users/{username}|{record_b64_for_storage}|{signed_at}"
-        signature_bytes = admin_keypair['private'].sign(message.encode('utf-8'))
-        signature = base64.b64encode(signature_bytes).decode('utf-8')
-
-        space.data_store.set_data(
-            space_id=space.space_id,
-            path=f"opaque/users/{username}",
-            data=record_b64_for_storage,
-            signature=signature,
-            signed_by=admin_keypair['user_id'],
-            signed_at=signed_at
-        )
-
-        # Try to register same username again - should fail at init
+        # A different user tries to register the same username - should fail at init
         client2 = OpaqueClient()
         registration_request2, _ = client2.start_registration("different-password")
         request_b64_2 = base64.b64encode(registration_request2.to_bytes()).decode('ascii')
@@ -321,8 +332,74 @@ class TestOpaqueRegistration:
             space.opaque_register_init(
                 username=username,
                 registration_request_b64=request_b64_2,
+                token=user_token
+            )
+
+    def test_register_init_rejected_when_record_signed_by_other(self, opaque_enabled_space, user_keypair):
+        """Even the space admin cannot re-register a username whose record another user signed."""
+        space, admin_token, admin_keypair = opaque_enabled_space
+        username = "someone-elses-name"
+        user_token = _add_member(space, admin_token, admin_keypair, user_keypair)
+
+        password_file, _ = _opaque_register(space, username, "user-password", user_token)
+        _store_opaque_record_direct(space, username, password_file, user_keypair)
+
+        client = OpaqueClient()
+        registration_request, _ = client.start_registration("admin-password")
+        with pytest.raises(ValueError, match="already registered"):
+            space.opaque_register_init(
+                username=username,
+                registration_request_b64=base64.b64encode(registration_request.to_bytes()).decode('ascii'),
                 token=admin_token
             )
+
+    def test_register_finish_rejected_if_taken_by_other_meanwhile(self, opaque_enabled_space, user_keypair):
+        """If another user stores the record between init and finish, finish fails and clears state."""
+        space, admin_token, admin_keypair = opaque_enabled_space
+        username = "race-user"
+        password = "admin-password"
+        _add_member(space, admin_token, admin_keypair, user_keypair)
+
+        client = OpaqueClient()
+        registration_request, client_reg_state = client.start_registration(password)
+        init_result = space.opaque_register_init(
+            username=username,
+            registration_request_b64=base64.b64encode(registration_request.to_bytes()).decode('ascii'),
+            token=admin_token
+        )
+        registration_result = client.finish_registration(
+            RegistrationResponse.from_bytes(base64.b64decode(init_result["registration_response"])),
+            client_reg_state,
+            password
+        )
+
+        # Another user's record lands before admin calls finish
+        _store_opaque_record_direct(
+            space, username, base64.b64encode(b"other").decode('ascii'), user_keypair
+        )
+
+        with pytest.raises(ValueError, match="already registered"):
+            space.opaque_register_finish(
+                username=username,
+                registration_record_b64=base64.b64encode(registration_result.upload.to_bytes()).decode('ascii'),
+                token=admin_token
+            )
+        assert username not in space._opaque_registration_state
+
+    def test_owner_can_reregister(self, opaque_enabled_space, user_keypair):
+        """The user who signed the existing record can init+finish again (password change)."""
+        space, admin_token, admin_keypair = opaque_enabled_space
+        username = "rereg-user"
+        user_token = _add_member(space, admin_token, admin_keypair, user_keypair)
+
+        old_password_file, _ = _opaque_register(space, username, "old-password", user_token)
+        _store_opaque_record_direct(space, username, old_password_file, user_keypair)
+
+        new_password_file, _ = _opaque_register(space, username, "new-password", user_token)
+
+        assert new_password_file != old_password_file
+        assert PasswordFile.from_bytes(base64.b64decode(new_password_file)) is not None
+        assert username not in space._opaque_registration_state
 
 
 # ============================================================================
@@ -580,6 +657,104 @@ class TestOpaqueFullFlow:
         # Verify we recovered the correct credentials
         assert recovered_private_key == private_key_bytes
         assert recovered_symmetric_root == symmetric_root
+
+
+    def test_change_password_then_login(self, opaque_enabled_space, user_keypair):
+        """Owner re-registers and overwrites their record; new password logs in, old one fails."""
+        from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        space, admin_token, admin_keypair = opaque_enabled_space
+        username = "pw-change-user"
+        old_password = "old-password"
+        new_password = "new-password"
+        user_id = user_keypair['user_id']
+
+        user_token = _add_member(space, admin_token, admin_keypair, user_keypair)
+        # Capabilities the SDK OPAQUE setup grants: create any record, modify only your own
+        for name, cap in {
+            "opaque_create": {"op": "create", "path": "data/opaque/users/{any}"},
+            "opaque_modify": {"op": "modify", "path": "data/opaque/users/{any}", "must_be_owner": True},
+        }.items():
+            conftest.set_space_state(
+                space=space,
+                path=f"auth/users/{user_id}/rights/{name}",
+                contents=cap,
+                token=admin_token,
+                keypair=admin_keypair
+            )
+
+        credentials = user_keypair['private'].private_bytes_raw() + os.urandom(32)
+
+        def wrap(export_key):
+            wrap_key = HKDF(
+                algorithm=hashes.SHA256(), length=32, salt=None,
+                info=b"reeeductio-credential-wrap"
+            ).derive(export_key)
+            nonce = os.urandom(12)
+            return nonce + AESGCM(wrap_key).encrypt(nonce, credentials, None)
+
+        def store(password_file_b64, export_key, signed_at):
+            record = {
+                "password_file": password_file_b64,
+                "encrypted_credentials": base64.b64encode(wrap(export_key)).decode('ascii'),
+                "public_key": user_id
+            }
+            data_b64 = base64.b64encode(json.dumps(record).encode()).decode()
+            message = f"{space.space_id}|opaque/users/{username}|{data_b64}|{signed_at}"
+            signature = base64.b64encode(
+                user_keypair['private'].sign(message.encode('utf-8'))
+            ).decode('utf-8')
+            # Through Space.set_data so authorization (create, then owner-only modify) applies
+            space.set_data(
+                f"opaque/users/{username}", data_b64, signature, user_id, signed_at, user_token
+            )
+
+        def login(password):
+            client = OpaqueClient()
+            credential_request, state = client.start_login(password)
+            init = space.opaque_login_init(
+                username=username,
+                credential_request_b64=base64.b64encode(credential_request.to_bytes()).decode('ascii')
+            )
+            result = client.finish_login(
+                CredentialResponse.from_bytes(base64.b64decode(init["credential_response"])),
+                state,
+                password
+            )
+            finish = space.opaque_login_finish(
+                username=username,
+                credential_finalization_b64=base64.b64encode(result.finalization.to_bytes()).decode('ascii')
+            )
+            wrap_key = HKDF(
+                algorithm=hashes.SHA256(), length=32, salt=None,
+                info=b"reeeductio-credential-wrap"
+            ).derive(result.session_keys.export_key)
+            blob = base64.b64decode(finish["encrypted_credentials"])
+            return AESGCM(wrap_key).decrypt(blob[:12], blob[12:], None)
+
+        now = int(time.time() * 1000)
+
+        # Initial registration (create)
+        old_pf, old_export = _opaque_register(space, username, old_password, user_token)
+        store(old_pf, old_export, now)
+        assert login(old_password) == credentials
+
+        # Password change: re-register same username (modify, owner only)
+        new_pf, new_export = _opaque_register(space, username, new_password, user_token)
+        assert new_pf != old_pf
+        store(new_pf, new_export, now + 1)
+
+        entry = space.data_store.get_data(space.space_id, f"opaque/users/{username}")
+        assert entry["signed_by"] == user_id
+
+        # New password recovers the credentials
+        assert login(new_password) == credentials
+
+        # Old password no longer works (fails client-side in the OPAQUE library)
+        with pytest.raises(Exception):
+            login(old_password)
 
 
 # ============================================================================

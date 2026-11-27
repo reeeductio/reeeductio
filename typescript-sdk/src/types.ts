@@ -497,4 +497,6 @@ export interface EnableOpaqueResult {
   roleCreated: boolean;
   /** True if CREATE capability was added */
   capabilityCreated: boolean;
+  /** True if MODIFY (must_be_owner) capability was added, enabling password changes */
+  modifyCapabilityCreated: boolean;
 }

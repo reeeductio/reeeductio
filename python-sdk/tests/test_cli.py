@@ -606,6 +606,41 @@ class TestOpaqueCommands:
         assert result.exit_code == 0
         assert "enable" in result.output
         assert "register" in result.output
+        assert "change-password" in result.output
+
+    def test_opaque_change_password_missing_username(self, runner):
+        """Test opaque change-password without username."""
+        result = runner.invoke(
+            cli,
+            [
+                "opaque", "change-password", "-k", "ab" * 32, "-s", "cd" * 32,
+                "--old-password", "old", "--new-password", "new",
+            ],
+        )
+
+        assert result.exit_code != 0
+        assert "Missing option" in result.output or "required" in result.output.lower()
+
+    def test_opaque_change_password_missing_space_key(self, runner):
+        """Test opaque change-password without space key."""
+        result = runner.invoke(
+            cli,
+            [
+                "opaque", "change-password", "-s", "cd" * 32, "-n", "testuser",
+                "--old-password", "old", "--new-password", "new",
+            ],
+        )
+
+        assert result.exit_code != 0
+        assert "Missing option" in result.output or "required" in result.output.lower()
+
+    def test_opaque_change_password_help(self, runner):
+        """Test opaque change-password help lists its options."""
+        result = runner.invoke(cli, ["opaque", "change-password", "--help"])
+
+        assert result.exit_code == 0
+        assert "--old-password" in result.output
+        assert "--new-password" in result.output
 
 
 class TestGlobalOptions:

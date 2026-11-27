@@ -10,6 +10,7 @@ exactly, so these tests fail against an unsynchronized session.
 """
 
 import asyncio
+import json
 import threading
 import time
 from datetime import datetime, timezone
@@ -18,7 +19,7 @@ import httpx
 import pytest
 
 from reeeductio.auth import AsyncAuthSession, AuthSession
-from reeeductio.client import AdminClient, AsyncAdminClient
+from reeeductio.client import AdminClient, AsyncAdminClient, AsyncSpace, Space
 from reeeductio.crypto import generate_keypair
 from reeeductio.exceptions import AuthenticationError
 
@@ -338,3 +339,121 @@ class TestAdminClientConcurrency:
         assert server.challenge_calls == 1
         assert server.failed_verifies == 0
         assert len(set(results)) == 1
+
+
+class RecordingBackend:
+    """
+    A real httpx client wired to a MockTransport.
+
+    The header tests need genuine httpx request building (so that `auth=` is
+    honoured), not the hand-rolled fakes above, so this patches the client
+    constructors to inject a MockTransport instead of replacing them.
+    """
+
+    def __init__(self, server: FakeServer):
+        self.server = server
+        self.authorizations: list[str | None] = []
+        self._real_client = httpx.Client
+        self._real_async_client = httpx.AsyncClient
+
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/auth/" in url:
+            body = json.loads(request.content) if request.content else None
+            return self.server.handle(url, body)
+        # A data request: record the token it actually carried.
+        self.authorizations.append(request.headers.get("authorization"))
+        return httpx.Response(200, json={})
+
+    def install(self, monkeypatch):
+        transport = httpx.MockTransport(self._handle)
+
+        def sync_client(**kwargs):
+            kwargs.setdefault("transport", transport)
+            return self._real_client(**kwargs)
+
+        def async_client(**kwargs):
+            kwargs.setdefault("transport", httpx.MockTransport(self._handle))
+            return self._real_async_client(**kwargs)
+
+        monkeypatch.setattr(httpx, "Client", sync_client)
+        monkeypatch.setattr(httpx, "AsyncClient", async_client)
+        return self
+
+
+@pytest.fixture
+def backend(monkeypatch, server) -> RecordingBackend:
+    return RecordingBackend(server).install(monkeypatch)
+
+
+def _space_kwargs() -> dict:
+    keypair = generate_keypair()
+    return {
+        "space_id": "S" + "A" * 43,
+        "member_id": keypair.to_user_id(),
+        "private_key": keypair.private_key,
+        "symmetric_root": b"\x02" * 32,
+    }
+
+
+class TestBearerTokenHeader:
+    """
+    The token must be resolved per request, not written into the shared
+    client's default headers. Publishing it into shared state means a caller
+    preempted between reading the token and writing the header can overwrite a
+    newer token with an older one, and every later request on that client
+    carries the stale value.
+    """
+
+    def test_sync_requests_follow_current_token(self, backend):
+        space = Space(**_space_kwargs())
+
+        client = space.client
+        client.get("/spaces/x/messages")
+        first = backend.authorizations[-1]
+        assert first == f"Bearer {space.auth.token}"
+
+        # The token rotates without the caller going back through `.client`,
+        # exactly as it would when another task refreshes it.
+        space.auth._token = "rotated-token"
+        client.get("/spaces/x/messages")
+        assert backend.authorizations[-1] == "Bearer rotated-token"
+
+    @pytest.mark.asyncio
+    async def test_async_requests_follow_current_token(self, backend):
+        space = AsyncSpace(**_space_kwargs())
+
+        client = await space.get_client()
+        await client.get("/spaces/x/messages")
+        assert backend.authorizations[-1] == f"Bearer {space.auth.token}"
+
+        space.auth._token = "rotated-token"
+        await client.get("/spaces/x/messages")
+        assert backend.authorizations[-1] == "Bearer rotated-token"
+
+    def test_no_stale_token_under_thread_contention(self, backend):
+        space = Space(**_space_kwargs())
+        space.client  # noqa: B018 - force the initial handshake
+
+        threads = 8
+        start = threading.Barrier(threads)
+        errors: list[BaseException] = []
+
+        def worker(n: int):
+            try:
+                start.wait(timeout=5)
+                client = space.client
+                client.get("/spaces/x/messages")
+            except BaseException as e:  # noqa: BLE001 - recorded and re-checked
+                errors.append(e)
+
+        workers = [threading.Thread(target=worker, args=(i,)) for i in range(threads)]
+        for t in workers:
+            t.start()
+        for t in workers:
+            t.join(timeout=10)
+
+        assert errors == []
+        # No request may carry anything but the live token.
+        expected = f"Bearer {space.auth.token}"
+        assert set(backend.authorizations) == {expected}

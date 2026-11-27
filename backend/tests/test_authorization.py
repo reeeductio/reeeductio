@@ -431,6 +431,77 @@ def test_owned_modify_capability(unique_space, unique_admin_keypair, user_keypai
     assert not unique_space.authz.check_permission(space_id, user_id, "modify", "state/docs/admin_doc")
 
 
+def test_owned_modify_capability_on_data_path(unique_space, unique_admin_keypair, user_keypair):
+    """must_be_owner modify on a data path lets a user overwrite only entries they signed.
+
+    Mirrors the OPAQUE record capability {"op": "modify", "path":
+    "data/opaque/users/{any}", "must_be_owner": true} that lets a user change
+    their password by overwriting their own opaque/users/{username} record.
+    """
+    import time
+
+    space_id = unique_admin_keypair['space_id']
+    admin_id = unique_admin_keypair['user_id']
+    admin_private = unique_admin_keypair['private']
+    user_id = user_keypair['user_id']
+    user_private = user_keypair['private']
+
+    admin_token = authenticate_with_challenge(unique_space, admin_id, admin_private)
+
+    set_space_state(
+        space=unique_space,
+        path=f"auth/users/{user_id}",
+        contents={"user_id": user_id},
+        token=admin_token,
+        keypair=unique_admin_keypair
+    )
+    set_space_state(
+        space=unique_space,
+        path=f"auth/users/{user_id}/rights/create_opaque",
+        contents={"op": "create", "path": "data/opaque/users/{any}"},
+        token=admin_token,
+        keypair=unique_admin_keypair
+    )
+    set_space_state(
+        space=unique_space,
+        path=f"auth/users/{user_id}/rights/modify_own_opaque",
+        contents={"op": "modify", "path": "data/opaque/users/{any}", "must_be_owner": True},
+        token=admin_token,
+        keypair=unique_admin_keypair
+    )
+
+    user_token = authenticate_with_challenge(unique_space, user_id, user_private)
+
+    def put(path, contents, keypair, token, signed_at):
+        data_b64 = base64.b64encode(json.dumps(contents).encode()).decode()
+        signature = sign_data_entry(
+            space_id, path, data_b64, keypair['private'], keypair['user_id'], signed_at
+        )
+        unique_space.set_data(path, data_b64, signature, keypair['user_id'], signed_at, token)
+
+    now = int(time.time() * 1000)
+
+    # User creates their own record, admin creates another
+    put("opaque/users/bob", {"v": 1}, user_keypair, user_token, now)
+    put("opaque/users/alice", {"v": 1}, unique_admin_keypair, admin_token, now)
+
+    # User can overwrite (modify) their own record
+    put("opaque/users/bob", {"v": 2}, user_keypair, user_token, now + 1)
+    entry = unique_space.data_store.get_data(space_id, "opaque/users/bob")
+    assert json.loads(base64.b64decode(entry["data"])) == {"v": 2}
+    assert entry["signed_by"] == user_id
+
+    # User cannot overwrite a record signed by someone else
+    with pytest.raises(ValueError, match="permission"):
+        put("opaque/users/alice", {"v": 2}, user_keypair, user_token, now + 1)
+    entry = unique_space.data_store.get_data(space_id, "opaque/users/alice")
+    assert json.loads(base64.b64decode(entry["data"])) == {"v": 1}
+    assert entry["signed_by"] == admin_id
+
+    assert unique_space.authz.check_permission(space_id, user_id, "modify", "data/opaque/users/bob")
+    assert not unique_space.authz.check_permission(space_id, user_id, "modify", "data/opaque/users/alice")
+
+
 def test_owned_delete_capability(unique_space, unique_admin_keypair, user_keypair):
     """Test that must_be_owner=true restricts delete to owned objects"""
     space_id = unique_admin_keypair['space_id']

@@ -222,7 +222,7 @@ reeeductio-admin role grant <ROLE_NAME> \
 ### `opaque` — Password authentication
 
 #### `opaque enable`
-Enable OPAQUE password-based authentication for the space. Must be run once before users can register passwords.
+Enable OPAQUE password-based authentication for the space. Must be run once before users can register passwords. It is idempotent: re-running it adds anything missing, such as the capability that lets users change their own password.
 
 ```bash
 reeeductio-admin opaque enable \
@@ -242,6 +242,22 @@ reeeductio-admin opaque register \
 ```
 
 If `--password` is omitted, the password is prompted interactively (with confirmation).
+
+#### `opaque change-password`
+Change the password for an OPAQUE username. Logs in with the current password to recover the stored credentials, then re-registers the username with the new password, keeping the same keys. Only the user who registered the username can change it.
+
+```bash
+reeeductio-admin opaque change-password \
+  --space-key <HEX> \
+  --symmetric-root <HEX> \
+  --username <USERNAME> \
+  [--old-password <PASSWORD>] \
+  [--new-password <PASSWORD>]
+```
+
+If either password is omitted, it is prompted interactively (the new one with confirmation).
+
+Spaces set up before password changes were supported need `opaque enable` re-run once, which adds the owner-only MODIFY capability to the `opaque-user` role.
 
 ---
 

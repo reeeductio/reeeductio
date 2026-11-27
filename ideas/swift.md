@@ -11,21 +11,21 @@ A native Swift SDK for iOS and tvOS, targeting SwiftUI apps built on the reeeduc
 **Decision: separate repo**, not the monorepo.
 
 Reasons:
-- Swift Package Manager is git-URL-based; iOS devs add dependencies via `https://github.com/org/reeeductio-swift`, not by cloning a monorepo
+- Swift Package Manager is git-URL-based; iOS devs add dependencies via `https://github.com/reeeductio/reeeductio.swift`, not by cloning a monorepo
 - Swift CI requires macOS runners with Xcode; incompatible with the existing Linux-centric backend/Python/TS pipeline
 - Keeps Xcode toolchain noise out of the monorepo
 - Clean version tags (v1.0.0) and small clone footprint for consumers
 
 The canonical [openapi.yaml](../openapi.yaml) stays in the monorepo as the source of truth.
 
-**Repo name:** `reeeductio-swift`
+**Repo name:** `reeeductio.swift`
 
 ---
 
 ## Repo Layout
 
 ```
-reeeductio-swift/
+reeeductio.swift/
   Package.swift
   Sources/
     Reeeductio/          # Swift client SDK
@@ -314,7 +314,7 @@ let package = Package(
 
 | Decision | Choice | Reason |
 |---|---|---|
-| Repo | Separate `reeeductio-swift` | SPM git-URL distribution, clean CI |
+| Repo | Separate `reeeductio.swift` | SPM git-URL distribution, clean CI |
 | Distribution | Swift Package Manager | Standard for iOS |
 | iOS target | 17+ (`@Observable`) | Modern SwiftUI |
 | Observable pattern | `@Observable` macro | Simpler than `ObservableObject` |

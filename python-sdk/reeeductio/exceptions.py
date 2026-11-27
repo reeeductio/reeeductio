@@ -28,13 +28,26 @@ class ValidationError(ReeeductioError):
 
 
 class ChainError(ReeeductioError):
-    """Raised when message chain integrity is violated."""
+    """Raised for message hash chain problems: a conflicting write or a chain that fails validation."""
 
     pass
 
 
 class ConflictError(ReeeductioError):
-    """Raised when a chain conflict occurs (prev_hash mismatch)."""
+    """Raised when a write conflicts with the server's current state."""
+
+    pass
+
+
+class ChainConflictError(ChainError, ConflictError):
+    """
+    The server rejected a write because its prev_hash is not the topic's
+    current chain head (HTTP 409): someone else wrote to the topic first.
+
+    Writes that leave prev_hash to the SDK retry this automatically. Writes
+    with an explicit prev_hash (compare-and-swap) raise it to the caller, who
+    should re-read the topic and decide whether to try again.
+    """
 
     pass
 

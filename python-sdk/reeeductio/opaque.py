@@ -374,7 +374,14 @@ def opaque_register(
     Raises:
         OpaqueNotEnabledError: If OPAQUE is not enabled for this space
         OpaqueError: If registration fails
-        ValidationError: If username already exists or user_id doesn't match private_key
+        ValidationError: If username is already registered by a different user,
+            or user_id doesn't match private_key
+
+    Note:
+        If ``username`` is already registered and its existing record was signed
+        by ``user_id``, the server allows the registration to proceed and the
+        record is overwritten. This is how password changes work; see
+        opaque_change_password().
     """
 
     # Verify user_id matches private_key
@@ -417,7 +424,9 @@ def opaque_register(
         if e.response.status_code == 501:
             raise OpaqueNotEnabledError(f"OPAQUE is not enabled for space {space_id}") from e
         elif e.response.status_code == 409:
-            raise ValidationError(f"Username '{username}' is already registered") from e
+            raise ValidationError(
+                f"Username '{username}' is already registered by another user"
+            ) from e
         elif e.response.status_code == 401:
             raise AuthenticationError(f"Authentication required for OPAQUE registration") from e
         raise OpaqueError(f"OPAQUE register/init failed: {e.response.text}") from e
@@ -456,7 +465,9 @@ def opaque_register(
         elif e.response.status_code == 404:
             raise OpaqueError(f"Registration session expired") from e
         elif e.response.status_code == 409:
-            raise ValidationError(f"Username '{username}' is already registered") from e
+            raise ValidationError(
+                f"Username '{username}' is already registered by another user"
+            ) from e
         raise OpaqueError(f"OPAQUE register/finish failed: {e.response.text}") from e
 
     password_file = finish_data["password_file"]
@@ -543,7 +554,9 @@ async def opaque_register_async(
         if e.response.status_code == 501:
             raise OpaqueNotEnabledError(f"OPAQUE is not enabled for space {space_id}") from e
         elif e.response.status_code == 409:
-            raise ValidationError(f"Username '{username}' is already registered") from e
+            raise ValidationError(
+                f"Username '{username}' is already registered by another user"
+            ) from e
         elif e.response.status_code == 401:
             raise AuthenticationError(f"Authentication required for OPAQUE registration") from e
         raise OpaqueError(f"OPAQUE register/init failed: {e.response.text}") from e
@@ -582,7 +595,9 @@ async def opaque_register_async(
         elif e.response.status_code == 404:
             raise OpaqueError(f"Registration session expired") from e
         elif e.response.status_code == 409:
-            raise ValidationError(f"Username '{username}' is already registered") from e
+            raise ValidationError(
+                f"Username '{username}' is already registered by another user"
+            ) from e
         raise OpaqueError(f"OPAQUE register/finish failed: {e.response.text}") from e
 
     password_file = finish_data["password_file"]
@@ -613,7 +628,94 @@ async def opaque_register_async(
     return username
 
 
+def opaque_change_password(
+    client: httpx.Client,
+    space_id: str,
+    username: str,
+    new_password: str,
+    user_id: str,
+    private_key: bytes,
+    symmetric_root: bytes,
+    user_symmetric_key: bytes,
+) -> str:
+    """
+    Change the password for an existing OPAQUE username.
+
+    Re-runs OPAQUE registration for ``username`` with ``new_password``,
+    replacing the stored record (password_file and encrypted credentials).
+    The old password stops working once the new record is stored.
+
+    The server only allows this when the existing record at
+    ``opaque/users/{username}`` was signed by ``user_id``, i.e. the caller is
+    the user who registered it. The caller also needs the
+    ``cap_modify_opaque_user`` capability (granted to the ``opaque-user`` role
+    by enable_opaque()).
+
+    Pass the same symmetric_root and user_symmetric_key that the user already
+    has, so that logging in with the new password recovers the same keys.
+
+    Args:
+        Same as opaque_register(), with ``new_password`` in place of ``password``.
+
+    Returns:
+        The username whose password was changed
+
+    Raises:
+        OpaqueNotEnabledError: If OPAQUE is not enabled for this space
+        OpaqueError: If the protocol exchange fails
+        ValidationError: If the username is registered by another user,
+            user_id doesn't match private_key, or storing the new record is
+            rejected (e.g. the caller lacks the modify capability)
+    """
+    return opaque_register(
+        client=client,
+        space_id=space_id,
+        username=username,
+        password=new_password,
+        user_id=user_id,
+        private_key=private_key,
+        symmetric_root=symmetric_root,
+        user_symmetric_key=user_symmetric_key,
+    )
+
+
+async def opaque_change_password_async(
+    client: httpx.AsyncClient,
+    space_id: str,
+    username: str,
+    new_password: str,
+    user_id: str,
+    private_key: bytes,
+    symmetric_root: bytes,
+    user_symmetric_key: bytes,
+) -> str:
+    """
+    Async version of opaque_change_password.
+
+    See opaque_change_password for full documentation.
+    """
+    return await opaque_register_async(
+        client=client,
+        space_id=space_id,
+        username=username,
+        password=new_password,
+        user_id=user_id,
+        private_key=private_key,
+        symmetric_root=symmetric_root,
+        user_symmetric_key=user_symmetric_key,
+    )
+
+
 # Constants for OPAQUE setup
 OPAQUE_SERVER_SETUP_PATH = "opaque/server/setup"
 OPAQUE_USER_ROLE_ID = "opaque-user"
 OPAQUE_USER_CAP_ID = "cap_create_opaque_user"
+OPAQUE_USER_CAPABILITY = {"op": "create", "path": "data/opaque/users/{any}"}
+# Overwriting an existing record (password change) is a "modify" operation.
+# must_be_owner restricts it to the user who signed the existing record.
+OPAQUE_USER_MODIFY_CAP_ID = "cap_modify_opaque_user"
+OPAQUE_USER_MODIFY_CAPABILITY = {
+    "op": "modify",
+    "path": "data/opaque/users/{any}",
+    "must_be_owner": True,
+}

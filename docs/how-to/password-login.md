@@ -13,7 +13,7 @@ OPAQUE is an *asymmetric Password Authenticated Key Exchange* (aPAKE) protocol. 
 
 - Your Ed25519 keypair is still randomly generated, not derived from your password.
 - Your password is never sent to the server, not even hashed.
-- If you change your password, your public key and space ID stay the same.
+- You can change your password by re-registering the same username (see [Changing your password](#changing-your-password)). Your public key and space ID stay the same.
 - OPAQUE lets you reconstruct your `privateKey` and `symmetricRoot` from a password, which you can then use for the normal challenge-response login.
 
 ## OPAQUE login flow
@@ -126,6 +126,20 @@ Once registered, a user can recover their credentials and log in using only thei
     // space is now authenticated and ready to use
     ```
 
+## Changing your password
+
+To change your password, re-register the same username with the new password. The SDKs wrap this up as:
+
+- Python: `space.change_opaque_password(username, new_password)`
+- TypeScript: `space.changeOpaquePassword(username, newPassword)`
+
+Both run the normal OPAQUE registration again and overwrite the stored record at `opaque/users/{username}`. The same `privateKey` and `symmetricRoot` are wrapped under the new password, so your public key and space ID do not change. Once the new record is stored, logging in with the new password works and the old password stops working.
+
+Only the user who originally registered the username can change its password. The server checks that the existing record was signed by the authenticated caller. If someone else signed it, registration fails with `409 Conflict` ("already registered"), just as it does for a new registration of a name that is taken.
+
+!!! note "Spaces set up before password change was added"
+    Overwriting your own record needs a `modify` capability on `data/opaque/users/{any}` with `must_be_owner: true`. The OPAQUE setup step grants this, but spaces that were set up before the capability was added do not have it. In those spaces the space admin needs to run the OPAQUE setup again (`enable_opaque()` / `enableOpaque()`) to add it. Until then, password changes are rejected when the new record is written.
+
 ## Security properties
 
 | Property | Guarantee |
@@ -134,7 +148,7 @@ Once registered, a user can recover their credentials and log in using only thei
 | Server compromise | ✅ An attacker who steals the server database cannot recover passwords offline (no password hash to crack) |
 | Credential recovery | ✅ You can recover `privateKey` and `symmetricRoot` from your password alone |
 | Rate limiting | ✅ The server enforces rate limits on OPAQUE login attempts |
-| Password change | ✅ Re-registers with new password; public key and space ID unchanged |
+| Password change | ✅ Re-registers the same username with a new password; only the user who registered it can do this; public key and space ID unchanged |
 
 !!! warning "Not a backup for lost credentials"
     OPAQUE lets you recover credentials *if you registered a password before losing them*. If you never registered a password and lose your private key, the data is unrecoverable — by design.

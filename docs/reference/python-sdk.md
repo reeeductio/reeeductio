@@ -74,16 +74,18 @@ token = space.authenticate()
 
 ## Messages
 
-### `post_message(topic_id, msg_type, data, prev_hash=None) → MessageCreated`
+### `post_message(topic_id, msg_type, data, prev_hash=APPEND) → MessageCreated`
 
 Post raw (unencrypted) bytes to a topic.
+
+Leave `prev_hash` out to append after the newest message, retrying if another writer gets in first. Pass a hash (or `None` for an empty topic) for compare-and-swap, which raises `ChainConflictError` instead of retrying. See [Appending vs. compare-and-swap](../how-to/send-messages.md#appending-vs-compare-and-swap).
 
 ```python
 result = space.post_message('general', 'chat.text', encrypted_bytes)
 print(result.message_hash)  # M...
 ```
 
-### `post_encrypted_message(topic_id, msg_type, data, prev_hash=None) → MessageCreated`
+### `post_encrypted_message(topic_id, msg_type, data, prev_hash=APPEND) → MessageCreated`
 
 Encrypt `data` client-side with the topic key, then post it.
 
@@ -133,7 +135,7 @@ profile = space.get_plaintext_state('profiles/alice')
 
 Get and decrypt the value at a state path.
 
-### `set_plaintext_state(path, data, prev_hash=None) → MessageCreated`
+### `set_plaintext_state(path, data, prev_hash=APPEND) → MessageCreated`
 
 Write a UTF-8 string value to a state path.
 
@@ -141,7 +143,7 @@ Write a UTF-8 string value to a state path.
 space.set_plaintext_state('profiles/alice', '{"name": "Alice"}')
 ```
 
-### `set_encrypted_state(path, data, prev_hash=None, key=None) → MessageCreated`
+### `set_encrypted_state(path, data, prev_hash=APPEND, key=None) → MessageCreated`
 
 Encrypt and write a value to a state path.
 
@@ -277,7 +279,8 @@ Encode as a tool ID (`T...`).
 | `AuthorizationError` | Server returned 403 |
 | `NotFoundError` | Resource does not exist (404) |
 | `ValidationError` | Invalid request or data |
-| `ChainError` | Message chain integrity check failed |
+| `ChainError` | Message chain integrity check failed, or a post failed |
+| `ChainConflictError` | Subclass of `ChainError`: another writer posted first (409). Raised for compare-and-swap writes, or after the append retries run out |
 | `BlobError` | Blob upload or download failed |
 | `OpaqueError` | OPAQUE protocol error |
 

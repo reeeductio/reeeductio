@@ -22,7 +22,9 @@ from reeeductio.opaque import (
     OPAQUE_SERVER_SETUP_PATH,
     OPAQUE_USER_ROLE_ID,
     OPAQUE_USER_CAP_ID,
+    OPAQUE_USER_MODIFY_CAP_ID,
 )
+from reeeductio.exceptions import ValidationError
 
 pytestmark = pytest.mark.e2e
 
@@ -73,6 +75,17 @@ class TestEnableOpaque:
             assert cap["op"] == "create"
             assert cap["path"] == "data/opaque/users/{any}"
 
+            # Verify owner-only modify capability (for password changes)
+            assert result["modify_capability_created"] is True
+            modify_cap = json.loads(
+                space.get_plaintext_state(
+                    f"auth/roles/{OPAQUE_USER_ROLE_ID}/rights/{OPAQUE_USER_MODIFY_CAP_ID}"
+                )
+            )
+            assert modify_cap["op"] == "modify"
+            assert modify_cap["path"] == "data/opaque/users/{any}"
+            assert modify_cap["must_be_owner"] is True
+
     def test_should_be_idempotent_on_second_call(
         self, fresh_keypair, symmetric_root, base_url
     ):
@@ -91,12 +104,14 @@ class TestEnableOpaque:
             assert result1["server_setup_created"] is True
             assert result1["role_created"] is True
             assert result1["capability_created"] is True
+            assert result1["modify_capability_created"] is True
 
             # Second call - should find everything already exists
             result2 = space.enable_opaque()
             assert result2["server_setup_created"] is False
             assert result2["role_created"] is False
             assert result2["capability_created"] is False
+            assert result2["modify_capability_created"] is False
 
 
 class TestOpaqueRegistrationAndLogin:
@@ -254,6 +269,156 @@ class TestOpaqueRegistrationAndLogin:
                     username="non-existent-user",
                     password="any-password",
                 )
+
+
+class TestOpaqueChangePassword:
+    """Tests for changing an OPAQUE password."""
+
+    def test_change_password_then_login(
+        self, fresh_keypair, symmetric_root, user_symmetric_key, base_url
+    ):
+        """After a change, the new password recovers the same keys and the old one fails."""
+        space_id = fresh_keypair.to_space_id()
+        username = random_username()
+        old_password = "old-password-123!"
+        new_password = "new-password-456!"
+
+        with Space(
+            space_id=space_id,
+            member_id=fresh_keypair.to_user_id(),
+            private_key=fresh_keypair.private_key,
+            symmetric_root=symmetric_root,
+            base_url=base_url,
+            user_symmetric_key=user_symmetric_key,
+        ) as space:
+            space.enable_opaque()
+            space.opaque_register(username, old_password)
+
+            result = space.change_opaque_password(username, new_password)
+            assert result == username
+
+        credentials = opaque_login(
+            base_url=base_url,
+            space_id=space_id,
+            username=username,
+            password=new_password,
+        )
+        assert credentials.keypair.to_user_id() == fresh_keypair.to_user_id()
+        assert credentials.keypair.private_key == fresh_keypair.private_key
+        assert credentials.symmetric_root == symmetric_root
+        assert credentials.user_symmetric_key == user_symmetric_key
+
+        with pytest.raises(AuthenticationError):
+            opaque_login(
+                base_url=base_url,
+                space_id=space_id,
+                username=username,
+                password=old_password,
+            )
+
+    def test_change_password_with_recovered_credentials(
+        self, fresh_keypair, symmetric_root, base_url
+    ):
+        """A user who logged in with OPAQUE can change the password from the recovered keys."""
+        space_id = fresh_keypair.to_space_id()
+        username = random_username()
+
+        with Space(
+            space_id=space_id,
+            member_id=fresh_keypair.to_user_id(),
+            private_key=fresh_keypair.private_key,
+            symmetric_root=symmetric_root,
+            base_url=base_url,
+        ) as space:
+            space.enable_opaque()
+            space.opaque_register(username, "first-password")
+
+        creds = opaque_login(base_url, space_id, username, "first-password")
+        with Space(
+            space_id=space_id,
+            member_id=creds.keypair.to_user_id(),
+            private_key=creds.keypair.private_key,
+            symmetric_root=creds.symmetric_root,
+            base_url=base_url,
+            user_symmetric_key=creds.user_symmetric_key,
+        ) as recovered:
+            recovered.change_opaque_password(username, "second-password")
+
+        creds2 = opaque_login(base_url, space_id, username, "second-password")
+        assert creds2.keypair.private_key == creds.keypair.private_key
+        assert creds2.symmetric_root == creds.symmetric_root
+        assert creds2.user_symmetric_key == creds.user_symmetric_key
+
+    def test_rerun_enable_opaque_adds_modify_capability(
+        self, fresh_keypair, symmetric_root, user_symmetric_key, base_url
+    ):
+        """A space set up before password changes existed gets the capability on re-run."""
+        space_id = fresh_keypair.to_space_id()
+
+        with Space(
+            space_id=space_id,
+            member_id=fresh_keypair.to_user_id(),
+            private_key=fresh_keypair.private_key,
+            symmetric_root=symmetric_root,
+            base_url=base_url,
+            user_symmetric_key=user_symmetric_key,
+        ) as space:
+            # Simulate an old-style setup: role + create capability only.
+            space.create_role(OPAQUE_USER_ROLE_ID)
+            space.grant_capability_to_role(
+                OPAQUE_USER_ROLE_ID,
+                OPAQUE_USER_CAP_ID,
+                {"op": "create", "path": "data/opaque/users/{any}"},
+            )
+
+            result = space.enable_opaque()
+            assert result["role_created"] is False
+            assert result["capability_created"] is False
+            assert result["modify_capability_created"] is True
+
+    def test_other_user_cannot_overwrite_username(
+        self, fresh_keypair, symmetric_root, user_symmetric_key, base_url
+    ):
+        """A second user with the opaque-user role cannot take over another user's username."""
+        space_id = fresh_keypair.to_space_id()
+        username = random_username()
+        owner_password = "owner-password"
+
+        with Space(
+            space_id=space_id,
+            member_id=fresh_keypair.to_user_id(),
+            private_key=fresh_keypair.private_key,
+            symmetric_root=symmetric_root,
+            base_url=base_url,
+            user_symmetric_key=user_symmetric_key,
+        ) as owner_space:
+            owner_space.enable_opaque()
+            owner_space.opaque_register(username, owner_password)
+
+            # Add a second member with the opaque-user role
+            other = generate_keypair()
+            other_id = other.to_user_id()
+            owner_space.add_user(other_id, "second user")
+            owner_space.assign_role_to_user(other_id, OPAQUE_USER_ROLE_ID)
+
+        with Space(
+            space_id=space_id,
+            member_id=other.to_user_id(),
+            private_key=other.private_key,
+            symmetric_root=symmetric_root,
+            base_url=base_url,
+            user_symmetric_key=os.urandom(32),
+        ) as other_space:
+            with pytest.raises(ValidationError, match="already registered by another user"):
+                other_space.change_opaque_password(username, "hijacked")
+            with pytest.raises(ValidationError, match="already registered by another user"):
+                other_space.opaque_register(username, "hijacked")
+
+        # The owner's credentials are unaffected
+        creds = opaque_login(base_url, space_id, username, owner_password)
+        assert creds.keypair.to_user_id() == fresh_keypair.to_user_id()
+        with pytest.raises(AuthenticationError):
+            opaque_login(base_url, space_id, username, "hijacked")
 
 
 class TestAuthorizationUtilities:

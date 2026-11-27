@@ -85,6 +85,7 @@ export {
   ValidationError,
   NotFoundError,
   ChainError,
+  ChainConflictError,
   BlobError,
   StreamError,
   ApiRequestError,
@@ -179,6 +180,7 @@ export {
   OPAQUE_SERVER_SETUP_PATH,
   OPAQUE_USER_ROLE_ID,
   OPAQUE_USER_CAP_ID,
+  OPAQUE_USER_MODIFY_CAP_ID,
 } from './opaque.js';
 
 // High-level clients

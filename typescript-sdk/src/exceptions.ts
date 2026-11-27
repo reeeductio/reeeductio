@@ -55,13 +55,28 @@ export class NotFoundError extends ReeeductioError {
 }
 
 /**
- * Error due to chain conflict (409 Conflict).
- * This occurs when prev_hash doesn't match the current head.
+ * Error related to a topic's message hash chain: a conflicting write
+ * (see ChainConflictError) or a chain that fails validation.
  */
 export class ChainError extends ReeeductioError {
   constructor(message: string) {
     super(message);
     this.name = 'ChainError';
+  }
+}
+
+/**
+ * The server rejected a write because its prev_hash is not the topic's
+ * current chain head (HTTP 409): someone else wrote to the topic first.
+ *
+ * Writes that leave prev_hash to the SDK retry this automatically. Writes
+ * with an explicit prev_hash (compare-and-swap) surface it to the caller,
+ * who should re-read the topic and decide whether to try again.
+ */
+export class ChainConflictError extends ChainError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ChainConflictError';
   }
 }
 
@@ -149,7 +164,7 @@ export function createApiError(statusCode: number, apiError?: ApiError): Reeeduc
     case 404:
       return new NotFoundError(message);
     case 409:
-      return new ChainError(message);
+      return new ChainConflictError(message);
     case 413:
       return new BlobError(message);
     case 429: {

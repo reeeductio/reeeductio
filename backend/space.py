@@ -814,8 +814,8 @@ class Space:
             operation = "delete"
 
         # Check permission for this specific data path
-        if not self.check_permission(member["id"], operation, path):
-            raise ValueError(f"No {operation} permission for state path: {path}")
+        if not self.check_permission(member["id"], operation, f"data/{path}"):
+            raise ValueError(f"No {operation} permission for data path: {path}")
         
         # Save the data in the store
         self.data_store.set_data(self.space_id, path, data, signature, signed_by, signed_at)
@@ -842,8 +842,8 @@ class Space:
         member = self.authenticate_request(token)
 
         # Check permission for this specific data path
-        if not self.check_permission(member["id"], "delete", path):
-            raise ValueError(f"No delete permission for state path: {path}")
+        if not self.check_permission(member["id"], "delete", f"data/{path}"):
+            raise ValueError(f"No delete permission for data path: {path}")
         
         # Remove the data from the store
         self.data_store.delete_data(self.space_id, path)
@@ -1311,6 +1311,22 @@ class Space:
         for username in expired_login:
             del self._opaque_login_state[username]
 
+    def _check_opaque_username_available(self, username: str, user_id: str) -> None:
+        """
+        Ensure `user_id` may register `username`.
+
+        A username is available if no OPAQUE record exists for it, or if the
+        existing record was signed by `user_id` (re-registration, i.e. a
+        password change by the record's owner).
+
+        Raises:
+            ValueError: "Username '...' is already registered" if the record
+                exists and was signed by someone else.
+        """
+        existing = self.data_store.get_data(self.space_id, f"opaque/users/{username}")
+        if existing and existing.get("signed_by") != user_id:
+            raise ValueError(f"Username '{username}' is already registered")
+
     def opaque_register_init(
         self,
         username: str,
@@ -1321,6 +1337,8 @@ class Space:
         Start OPAQUE registration (step 1 of 2).
 
         Requires authentication - only space members can register OPAQUE usernames.
+        If the username is already registered, only the user who signed the
+        existing record may re-register it (this is how passwords are changed).
 
         Args:
             username: Human-readable username for this registration
@@ -1331,7 +1349,8 @@ class Space:
             Dictionary with registration_response (base64-encoded)
 
         Raises:
-            ValueError: If auth fails, OPAQUE not available, username taken, or invalid request
+            ValueError: If auth fails, OPAQUE not available, username registered
+                by another user, or invalid request
         """
         # Authenticate - only space members can register OPAQUE usernames
         user = self.authenticate_request(token)
@@ -1340,10 +1359,9 @@ class Space:
 
         server = self._get_opaque_server()
 
-        # Check if username is already registered
-        existing = self.data_store.get_data(self.space_id, f"opaque/users/{username}")
-        if existing:
-            raise ValueError(f"Username '{username}' is already registered")
+        # Reject if the username is registered to someone else. The user who
+        # signed the existing record may re-register to change their password.
+        self._check_opaque_username_available(username, user["id"])
 
         # Check if there's a pending registration for this username
         if username in self._opaque_registration_state:
@@ -1414,11 +1432,12 @@ class Space:
         if pending.get("initiated_by") != user["id"]:
             raise ValueError("Registration must be completed by the same user who initiated it")
 
-        # Check if username was registered while we were waiting
-        existing = self.data_store.get_data(self.space_id, f"opaque/users/{username}")
-        if existing:
+        # Check if username was registered by someone else while we were waiting
+        try:
+            self._check_opaque_username_available(username, user["id"])
+        except ValueError:
             del self._opaque_registration_state[username]
-            raise ValueError(f"Username '{username}' is already registered")
+            raise
 
         # Parse the registration upload
         try:

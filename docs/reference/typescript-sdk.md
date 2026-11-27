@@ -97,6 +97,8 @@ const space = await Space.fromOpaqueLogin({
 
 Post raw (unencrypted) bytes to a topic.
 
+Omit `prevHash` to append after the newest message, retrying if another writer gets in first. Pass a hash (or `null` for an empty topic) for compare-and-swap, which throws `ChainConflictError` instead of retrying. See [Appending vs. compare-and-swap](../how-to/send-messages.md#appending-vs-compare-and-swap).
+
 ```typescript
 const result = await space.postMessage('general', 'chat.text', encryptedBytes);
 console.log(result.message_hash); // M...
@@ -366,7 +368,8 @@ Enable OPAQUE for this space (admin only).
 | `AuthorizationError` | Server returned 403 |
 | `NotFoundError` | Resource does not exist (404) |
 | `ValidationError` | Invalid request or data (400) |
-| `ChainError` | Message chain conflict (409) |
+| `ChainError` | Message chain integrity check failed |
+| `ChainConflictError` | Subclass of `ChainError`: another writer posted first (409). Thrown for compare-and-swap writes, or after the append retries run out |
 | `BlobError` | Blob upload or download failed |
 | `OpaqueError` | OPAQUE protocol error |
 | `OpaqueNotEnabledError` | OPAQUE not enabled on server (501) |

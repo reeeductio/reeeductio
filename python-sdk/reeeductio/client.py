@@ -10,11 +10,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import random
 import threading
+import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Any, Final, TypeVar
 
 import httpx
 import websockets
@@ -23,10 +25,68 @@ from websockets.asyncio.client import ClientConnection
 from . import blobs, kvdata, messages, state
 from .auth import AsyncAuthSession, AuthSession
 from .crypto import Ed25519KeyPair, decrypt_aes_gcm, encrypt_aes_gcm, derive_key, generate_keypair
-from .exceptions import ChainError, NotFoundError, StreamError, ValidationError
+from .exceptions import AuthenticationError, ChainConflictError, ChainError, NotFoundError, StreamError, ValidationError
 from .messages import validate_message_chain_with_anchor, verify_message_hash
 from .local_store import LocalMessageStore
 from .models import BlobCreated, EncryptedBlobCreated, DataEntry, Message, MessageCreated
+
+
+class _AppendType:
+    """Type of APPEND, the default prev_hash meaning "append after whatever is newest"."""
+
+    def __repr__(self) -> str:
+        return "APPEND"
+
+
+APPEND: Final = _AppendType()
+"""
+Default for ``prev_hash`` on writes: append after the topic's current head.
+
+The head is fetched from the server (never the local cache, which can lag
+behind) and the write is retried with a fresh head if another writer gets in
+first. Pass an explicit hash instead for compare-and-swap, or ``None`` to
+require that the topic is still empty.
+"""
+
+PrevHash = str | None | _AppendType
+
+# Query bound for the chain head. Must not come from the client's clock: a
+# client that is behind the server would miss the message just written.
+_CHAIN_HEAD_FROM = 9999999999999
+
+# How many times an append is attempted before a conflict is raised.
+MAX_APPEND_ATTEMPTS: Final = 4
+
+_T = TypeVar("_T")
+
+
+def _append_backoff_seconds(attempt: int) -> float:
+    """Short randomised pause between append attempts, so racing writers spread out."""
+    return (10 * 2**attempt + random.random() * 20) / 1000
+
+
+class _BearerAuth(httpx.Auth):
+    """
+    Attaches the session's current bearer token to each outgoing request.
+
+    Resolving the token per request, rather than writing it into the shared
+    client's default headers, keeps a stale value from being published: the
+    read of the token and the write of the header used to be separate steps,
+    so a thread preempted between them could overwrite a newer token with the
+    older one it had read, and every later request on that client would carry
+    it until the next refresh.
+    """
+
+    def __init__(self, get_token: Callable[[], str | None]):
+        self._get_token = get_token
+
+    def auth_flow(self, request: httpx.Request):
+        token = self._get_token()
+        if token is None:
+            raise AuthenticationError("Not authenticated. Call authenticate() first.")
+        request.headers["Authorization"] = f"Bearer {token}"
+        yield request
+
 
 
 class Space:
@@ -151,21 +211,15 @@ class Space:
             AuthenticationError: If authentication fails
         """
         if self._auto_authenticate:
-            token = self.auth.ensure_authenticated()
-        elif self.auth.token:
-            token = self.auth.token
-        else:
+            self.auth.ensure_authenticated()
+        elif not self.auth.token:
             raise ValueError("Not authenticated. Call authenticate() or set auto_authenticate=True")
 
-        # Create or update client with current token
         if not self._client:
             self._client = httpx.Client(
                 base_url=self.base_url,
-                headers={"Authorization": f"Bearer {token}"},
+                auth=_BearerAuth(lambda: self.auth.token),
             )
-        else:
-            # Update token if changed
-            self._client.headers["Authorization"] = f"Bearer {token}"
 
         return self._client
 
@@ -231,7 +285,7 @@ class Space:
         # Convert to string
         return plaintext_bytes.decode("utf-8")
 
-    def set_plaintext_state(self, path: str, data: str, prev_hash: str | None = None) -> MessageCreated:
+    def set_plaintext_state(self, path: str, data: str, prev_hash: PrevHash = APPEND) -> MessageCreated:
         """
         Set plaintext state value at path.
 
@@ -240,20 +294,19 @@ class Space:
         Args:
             path: State path (e.g., "profiles/alice", "config/settings")
             data: Plaintext string data to store
-            prev_hash: Previous message hash in state topic (optional, fetched if not provided)
+            prev_hash: Omit to append after the current head (retried on conflict).
+                Pass a hash for compare-and-swap, or None to require an empty topic.
+                Either explicit form raises ChainConflictError if the topic has moved on.
 
         Returns:
             MessageCreated with message_hash and server_timestamp
 
-        Note:
-            If prev_hash is not provided, this will fetch the current chain head.
-            This may cause conflicts if multiple clients are writing concurrently.
         """
         # Convert string to bytes and store directly
         data_bytes = data.encode("utf-8")
         return self._set_state(path, data_bytes, prev_hash)
 
-    def set_encrypted_state(self, path: str, data: str, prev_hash: str | None = None, key: bytes | None = None) -> MessageCreated:
+    def set_encrypted_state(self, path: str, data: str, prev_hash: PrevHash = APPEND, key: bytes | None = None) -> MessageCreated:
         """
         Set encrypted state value at path.
 
@@ -263,15 +316,14 @@ class Space:
         Args:
             path: State path (e.g., "auth/users/U_abc123", "profiles/alice")
             data: Plaintext string data to encrypt and store
-            prev_hash: Previous message hash in state topic (optional, fetched if not provided)
+            prev_hash: Omit to append after the current head (retried on conflict).
+                Pass a hash for compare-and-swap, or None to require an empty topic.
+                Either explicit form raises ChainConflictError if the topic has moved on.
             key: Encryption key. Defaults to self.state_key if not provided.
 
         Returns:
             MessageCreated with message_hash and server_timestamp
 
-        Note:
-            If prev_hash is not provided, this will fetch the current chain head.
-            This may cause conflicts if multiple clients are writing concurrently.
         """
         # Convert string to bytes
         plaintext_bytes = data.encode("utf-8")
@@ -282,7 +334,7 @@ class Space:
         # Pass encrypted bytes directly; post_message will base64-encode them
         return self._set_state(path, encrypted_bytes, prev_hash)
 
-    def _set_state(self, path: str, data: bytes, prev_hash: str | None = None) -> MessageCreated:
+    def _set_state(self, path: str, data: bytes, prev_hash: PrevHash = APPEND) -> MessageCreated:
         """
         Set state value at path.
 
@@ -291,30 +343,57 @@ class Space:
         Args:
             path: State path (e.g., "profiles/alice")
             data: Encrypted state data
-            prev_hash: Previous message hash in state topic (optional, fetched if not provided)
+            prev_hash: Omit to append after the current head (retried on conflict).
+                Pass a hash for compare-and-swap, or None to require an empty topic.
+                Either explicit form raises ChainConflictError if the topic has moved on.
 
         Returns:
             MessageCreated with message_hash and server_timestamp
 
-        Note:
-            If prev_hash is not provided, this will fetch the current chain head.
-            This may cause conflicts if multiple clients are writing concurrently.
         """
-        # Fetch prev_hash if not provided — request reverse-chronological to get chain head
-        if prev_hash is None:
-            far_future = 9999999999999
-            msgs = self.get_messages("state", from_timestamp=far_future, to_timestamp=0, limit=1)
-            prev_hash = msgs[0].message_hash if msgs else None
-
-        return state.set_state(
-            client=self.client,
-            space_id=self.space_id,
-            path=path,
-            data=data,
-            prev_hash=prev_hash,
-            sender_public_key_typed=self.member_id,
-            sender_private_key=self.private_key,
+        return self._write_to_chain(
+            "state",
+            prev_hash,
+            lambda prev: state.set_state(
+                client=self.client,
+                space_id=self.space_id,
+                path=path,
+                data=data,
+                prev_hash=prev,
+                sender_public_key_typed=self.member_id,
+                sender_private_key=self.private_key,
+            ),
         )
+
+    def _chain_head(self, topic_id: str) -> str | None:
+        """Fetch a topic's current head hash from the server, bypassing the local cache."""
+        msgs = self.get_messages(
+            topic_id, from_timestamp=_CHAIN_HEAD_FROM, to_timestamp=0, limit=1, use_cache=False
+        )
+        return msgs[0].message_hash if msgs else None
+
+    def _write_to_chain(self, topic_id: str, prev_hash: PrevHash, write: Callable[[str | None], _T]) -> _T:
+        """
+        Run a write against a topic's hash chain.
+
+        - ``prev_hash`` given (a hash, or ``None`` for "the topic must be empty"):
+          compare-and-swap. Tried once; if the topic has moved on, the server's
+          409 is raised as ChainConflictError.
+        - ``prev_hash`` is APPEND: fetch the head from the server and write,
+          retrying with a fresh head if another writer gets in first.
+        """
+        if not isinstance(prev_hash, _AppendType):
+            return write(prev_hash)
+
+        attempt = 1
+        while True:
+            try:
+                return write(self._chain_head(topic_id))
+            except ChainConflictError:
+                if attempt >= MAX_APPEND_ATTEMPTS:
+                    raise
+                time.sleep(_append_backoff_seconds(attempt))
+                attempt += 1
 
     def get_state_history(
         self,
@@ -612,7 +691,7 @@ class Space:
         topic_id: str,
         msg_type: str,
         data: bytes,
-        prev_hash: str | None = None,
+        prev_hash: PrevHash = APPEND,
     ) -> MessageCreated:
         """
         Post a message to a topic.
@@ -621,29 +700,27 @@ class Space:
             topic_id: Topic identifier
             msg_type: Message type/category
             data: Encrypted message data
-            prev_hash: Hash of previous message (optional, fetched if not provided)
+            prev_hash: Omit to append after the current head (retried on conflict).
+                Pass a hash for compare-and-swap, or None to require an empty topic.
+                Either explicit form raises ChainConflictError if the topic has moved on.
 
         Returns:
             MessageCreated with message_hash and server_timestamp
 
-        Note:
-            If prev_hash is not provided, this will fetch the current chain head.
         """
-        # Fetch prev_hash if not provided — request reverse-chronological to get chain head
-        if prev_hash is None:
-            far_future = 9999999999999
-            msgs = self.get_messages(topic_id, from_timestamp=far_future, to_timestamp=0, limit=1)
-            prev_hash = msgs[0].message_hash if msgs else None
-
-        return messages.post_message(
-            client=self.client,
-            space_id=self.space_id,
-            topic_id=topic_id,
-            msg_type=msg_type,
-            data=data,
-            prev_hash=prev_hash,
-            sender_public_key_typed=self.member_id,
-            sender_private_key=self.private_key,
+        return self._write_to_chain(
+            topic_id,
+            prev_hash,
+            lambda prev: messages.post_message(
+                client=self.client,
+                space_id=self.space_id,
+                topic_id=topic_id,
+                msg_type=msg_type,
+                data=data,
+                prev_hash=prev,
+                sender_public_key_typed=self.member_id,
+                sender_private_key=self.private_key,
+            ),
         )
 
     def derive_topic_key(self, topic_id: str) -> bytes:
@@ -663,7 +740,7 @@ class Space:
         topic_id: str,
         msg_type: str,
         data: bytes,
-        prev_hash: str | None = None,
+        prev_hash: PrevHash = APPEND,
     ) -> MessageCreated:
         """
         Encrypt and post a message to a topic.
@@ -675,7 +752,9 @@ class Space:
             topic_id: Topic identifier
             msg_type: Message type/category
             data: Plaintext message data to encrypt
-            prev_hash: Hash of previous message (optional, fetched if not provided)
+            prev_hash: Omit to append after the current head (retried on conflict).
+                Pass a hash for compare-and-swap, or None to require an empty topic.
+                Either explicit form raises ChainConflictError if the topic has moved on.
 
         Returns:
             MessageCreated with message_hash and server_timestamp
@@ -1185,7 +1264,8 @@ class Space:
         Raises:
             OpaqueNotEnabledError: If OPAQUE is not enabled for this space
             OpaqueError: If registration fails
-            ValidationError: If username already exists or user_id doesn't match private_key
+            ValidationError: If username is registered by another user or user_id
+                doesn't match private_key
 
         Example:
             # Register after being added to a space
@@ -1227,6 +1307,77 @@ class Space:
             user_symmetric_key=user_symmetric_key,
         )
 
+    def change_opaque_password(
+        self,
+        username: str,
+        new_password: str,
+        user_id: str | None = None,
+        private_key: bytes | None = None,
+    ) -> str:
+        """
+        Change the password for an OPAQUE username this user registered.
+
+        Re-registers ``username`` with ``new_password`` using this Space's keys
+        (private key, symmetric_root and user_symmetric_key), replacing the
+        stored record. Afterwards, opaque_login() with the new password
+        recovers the same keys, and the old password no longer works.
+
+        The server only allows this if the existing record was signed by
+        ``user_id``; a username registered by someone else is rejected.
+        Requires the ``cap_modify_opaque_user`` capability, which
+        enable_opaque() grants to the ``opaque-user`` role.
+
+        This method requires authentication (auto-authenticates if enabled).
+
+        Args:
+            username: Existing OPAQUE username
+            new_password: The new password
+            user_id: Typed identifier (USER or TOOL) that registered the username.
+                If None, uses self.member_id.
+            private_key: 32-byte Ed25519 private key matching user_id.
+                If None, uses self.private_key.
+
+        Returns:
+            The username whose password was changed
+
+        Raises:
+            ValueError: If this Space has no user_symmetric_key (it is needed so
+                the new record holds the same key as the old one)
+            OpaqueNotEnabledError: If OPAQUE is not enabled for this space
+            OpaqueError: If the protocol exchange fails
+            ValidationError: If the username is registered by another user,
+                user_id doesn't match private_key, or the update is rejected
+
+        Example:
+            credentials = opaque_login(base_url, space_id, "alice", "old-password")
+            space = Space(space_id, credentials.keypair.to_user_id(),
+                          credentials.keypair.private_key, credentials.symmetric_root,
+                          base_url, user_symmetric_key=credentials.user_symmetric_key)
+            space.change_opaque_password("alice", "new-password")
+        """
+        from .opaque import opaque_change_password as _opaque_change_password
+
+        if user_id is None:
+            user_id = self.member_id
+        if private_key is None:
+            private_key = self.private_key
+        if self.user_symmetric_key is None:
+            raise ValueError(
+                "user_symmetric_key is required to change an OPAQUE password; "
+                "without it the user's private key material would be replaced"
+            )
+
+        return _opaque_change_password(
+            client=self.client,
+            space_id=self.space_id,
+            username=username,
+            new_password=new_password,
+            user_id=user_id,
+            private_key=private_key,
+            symmetric_root=self.symmetric_root,
+            user_symmetric_key=self.user_symmetric_key,
+        )
+
     def enable_opaque(self) -> dict[str, bool]:
         """
         Enable OPAQUE for this space.
@@ -1239,12 +1390,18 @@ class Space:
         1. Creates OPAQUE server setup if it doesn't exist (stored in data)
         2. Creates opaque-user role if it doesn't exist (stored in state)
         3. Adds CREATE capability for opaque/users/{any} if missing
+        4. Adds MODIFY capability (must_be_owner) for opaque/users/{any} if
+           missing, so users can change their own password
+
+        Every step is idempotent, so re-running this on a space that was set up
+        by an older version adds any missing capability.
 
         Returns:
             Dict with keys indicating what was created:
             - server_setup_created: True if new server setup was uploaded
             - role_created: True if opaque-user role was created
             - capability_created: True if CREATE capability was added
+            - modify_capability_created: True if MODIFY capability was added
 
         Raises:
             ValidationError: If operation fails (usually due to insufficient permissions)
@@ -1260,6 +1417,9 @@ class Space:
             OPAQUE_SERVER_SETUP_PATH,
             OPAQUE_USER_ROLE_ID,
             OPAQUE_USER_CAP_ID,
+            OPAQUE_USER_CAPABILITY,
+            OPAQUE_USER_MODIFY_CAP_ID,
+            OPAQUE_USER_MODIFY_CAPABILITY,
         )
 
         # Import OpaqueServer only after checking availability
@@ -1269,6 +1429,7 @@ class Space:
             "server_setup_created": False,
             "role_created": False,
             "capability_created": False,
+            "modify_capability_created": False,
         }
 
         # Step 1: Check/create OPAQUE server setup (stored in data store)
@@ -1302,9 +1463,23 @@ class Space:
             self.grant_capability_to_role(
                 OPAQUE_USER_ROLE_ID,
                 OPAQUE_USER_CAP_ID,
-                {"op": "create", "path": "data/opaque/users/{any}"},
+                dict(OPAQUE_USER_CAPABILITY),
             )
             result["capability_created"] = True
+
+        # Step 4: Check/create MODIFY capability for opaque/users/{any}
+        # (needed to overwrite one's own record when changing password)
+        modify_cap_path = f"auth/roles/{OPAQUE_USER_ROLE_ID}/rights/{OPAQUE_USER_MODIFY_CAP_ID}"
+        try:
+            self.get_plaintext_state(modify_cap_path)
+            # Capability exists
+        except NotFoundError:
+            self.grant_capability_to_role(
+                OPAQUE_USER_ROLE_ID,
+                OPAQUE_USER_MODIFY_CAP_ID,
+                dict(OPAQUE_USER_MODIFY_CAPABILITY),
+            )
+            result["modify_capability_created"] = True
 
         return result
 
@@ -1576,19 +1751,15 @@ class AdminClient:
             AuthenticationError: If authentication fails
         """
         if self._auto_authenticate:
-            token = self._ensure_authenticated()
-        elif self._token:
-            token = self._token
-        else:
+            self._ensure_authenticated()
+        elif not self._token:
             raise ValueError("Not authenticated. Call authenticate() or set auto_authenticate=True")
 
         if not self._client:
             self._client = httpx.Client(
                 base_url=self.base_url,
-                headers={"Authorization": f"Bearer {token}"},
+                auth=_BearerAuth(lambda: self._token),
             )
-        else:
-            self._client.headers["Authorization"] = f"Bearer {token}"
 
         return self._client
 
@@ -1809,19 +1980,15 @@ class AsyncAdminClient:
             AuthenticationError: If authentication fails
         """
         if self._auto_authenticate:
-            token = await self._ensure_authenticated()
-        elif self._token:
-            token = self._token
-        else:
+            await self._ensure_authenticated()
+        elif not self._token:
             raise ValueError("Not authenticated. Call authenticate() or set auto_authenticate=True")
 
         if not self._client:
             self._client = httpx.AsyncClient(
                 base_url=self.base_url,
-                headers={"Authorization": f"Bearer {token}"},
+                auth=_BearerAuth(lambda: self._token),
             )
-        else:
-            self._client.headers["Authorization"] = f"Bearer {token}"
 
         return self._client
 
@@ -1997,19 +2164,15 @@ class AsyncSpace:
             AuthenticationError: If authentication fails
         """
         if self._auto_authenticate:
-            token = await self.auth.ensure_authenticated()
-        elif self.auth.token:
-            token = self.auth.token
-        else:
+            await self.auth.ensure_authenticated()
+        elif not self.auth.token:
             raise ValueError("Not authenticated. Call authenticate() or set auto_authenticate=True")
 
         if not self._client:
             self._client = httpx.AsyncClient(
                 base_url=self.base_url,
-                headers={"Authorization": f"Bearer {token}"},
+                auth=_BearerAuth(lambda: self.auth.token),
             )
-        else:
-            self._client.headers["Authorization"] = f"Bearer {token}"
 
         return self._client
 
@@ -2333,7 +2496,7 @@ class AsyncSpace:
         topic_id: str,
         msg_type: str,
         data: bytes,
-        prev_hash: str | None = None,
+        prev_hash: PrevHash = APPEND,
     ) -> MessageCreated:
         """
         Post a message to a topic.
@@ -2342,27 +2505,27 @@ class AsyncSpace:
             topic_id: Topic identifier
             msg_type: Message type/category
             data: Message data (will be base64-encoded)
-            prev_hash: Hash of previous message (optional, fetched if not provided)
+            prev_hash: Omit to append after the current head (retried on conflict).
+                Pass a hash for compare-and-swap, or None to require an empty topic.
+                Either explicit form raises ChainConflictError if the topic has moved on.
 
         Returns:
             MessageCreated with message_hash and server_timestamp
         """
-        if prev_hash is None:
-            far_future = 9999999999999
-            msgs = await self.get_messages(topic_id, from_timestamp=far_future, to_timestamp=0, limit=1)
-            prev_hash = msgs[0].message_hash if msgs else None
+        async def write(prev: str | None) -> MessageCreated:
+            client = await self.get_client()
+            return await messages.post_message_async(
+                client=client,
+                space_id=self.space_id,
+                topic_id=topic_id,
+                msg_type=msg_type,
+                data=data,
+                prev_hash=prev,
+                sender_public_key_typed=self.member_id,
+                sender_private_key=self.private_key,
+            )
 
-        client = await self.get_client()
-        return await messages.post_message_async(
-            client=client,
-            space_id=self.space_id,
-            topic_id=topic_id,
-            msg_type=msg_type,
-            data=data,
-            prev_hash=prev_hash,
-            sender_public_key_typed=self.member_id,
-            sender_private_key=self.private_key,
-        )
+        return await self._write_to_chain(topic_id, prev_hash, write)
 
     def derive_topic_key(self, topic_id: str) -> bytes:
         """
@@ -2381,7 +2544,7 @@ class AsyncSpace:
         topic_id: str,
         msg_type: str,
         data: bytes,
-        prev_hash: str | None = None,
+        prev_hash: PrevHash = APPEND,
     ) -> MessageCreated:
         """
         Encrypt and post a message to a topic.
@@ -2393,7 +2556,9 @@ class AsyncSpace:
             topic_id: Topic identifier
             msg_type: Message type/category
             data: Plaintext message data to encrypt
-            prev_hash: Hash of previous message (optional, fetched if not provided)
+            prev_hash: Omit to append after the current head (retried on conflict).
+                Pass a hash for compare-and-swap, or None to require an empty topic.
+                Either explicit form raises ChainConflictError if the topic has moved on.
 
         Returns:
             MessageCreated with message_hash and server_timestamp
@@ -2458,14 +2623,16 @@ class AsyncSpace:
         plaintext_bytes = decrypt_aes_gcm(encrypted_bytes, key if key is not None else self.state_key)
         return plaintext_bytes.decode("utf-8")
 
-    async def set_plaintext_state(self, path: str, data: str, prev_hash: str | None = None) -> MessageCreated:
+    async def set_plaintext_state(self, path: str, data: str, prev_hash: PrevHash = APPEND) -> MessageCreated:
         """
         Set plaintext state value at path.
 
         Args:
             path: State path
             data: Plaintext string data to store
-            prev_hash: Previous message hash (optional, fetched if not provided)
+            prev_hash: Omit to append after the current head (retried on conflict).
+                Pass a hash for compare-and-swap, or None to require an empty topic.
+                Either explicit form raises ChainConflictError if the topic has moved on.
 
         Returns:
             MessageCreated with message_hash and server_timestamp
@@ -2473,14 +2640,16 @@ class AsyncSpace:
         data_bytes = data.encode("utf-8")
         return await self._set_state(path, data_bytes, prev_hash)
 
-    async def set_encrypted_state(self, path: str, data: str, prev_hash: str | None = None, key: bytes | None = None) -> MessageCreated:
+    async def set_encrypted_state(self, path: str, data: str, prev_hash: PrevHash = APPEND, key: bytes | None = None) -> MessageCreated:
         """
         Set encrypted state value at path.
 
         Args:
             path: State path
             data: Plaintext string data to encrypt and store
-            prev_hash: Previous message hash (optional, fetched if not provided)
+            prev_hash: Omit to append after the current head (retried on conflict).
+                Pass a hash for compare-and-swap, or None to require an empty topic.
+                Either explicit form raises ChainConflictError if the topic has moved on.
             key: Encryption key. Defaults to self.state_key if not provided.
 
         Returns:
@@ -2490,23 +2659,46 @@ class AsyncSpace:
         encrypted_bytes = encrypt_aes_gcm(plaintext_bytes, key if key is not None else self.state_key)
         return await self._set_state(path, encrypted_bytes, prev_hash)
 
-    async def _set_state(self, path: str, data: bytes, prev_hash: str | None = None) -> MessageCreated:
+    async def _set_state(self, path: str, data: bytes, prev_hash: PrevHash = APPEND) -> MessageCreated:
         """Internal: set state value at path."""
-        if prev_hash is None:
-            far_future = 9999999999999
-            msgs = await self.get_messages("state", from_timestamp=far_future, to_timestamp=0, limit=1)
-            prev_hash = msgs[0].message_hash if msgs else None
 
-        client = await self.get_client()
-        return await state.set_state_async(
-            client=client,
-            space_id=self.space_id,
-            path=path,
-            data=data,
-            prev_hash=prev_hash,
-            sender_public_key_typed=self.member_id,
-            sender_private_key=self.private_key,
+        async def write(prev: str | None) -> MessageCreated:
+            client = await self.get_client()
+            return await state.set_state_async(
+                client=client,
+                space_id=self.space_id,
+                path=path,
+                data=data,
+                prev_hash=prev,
+                sender_public_key_typed=self.member_id,
+                sender_private_key=self.private_key,
+            )
+
+        return await self._write_to_chain("state", prev_hash, write)
+
+    async def _chain_head(self, topic_id: str) -> str | None:
+        """Fetch a topic's current head hash from the server, bypassing the local cache."""
+        msgs = await self.get_messages(
+            topic_id, from_timestamp=_CHAIN_HEAD_FROM, to_timestamp=0, limit=1, use_cache=False
         )
+        return msgs[0].message_hash if msgs else None
+
+    async def _write_to_chain(
+        self, topic_id: str, prev_hash: PrevHash, write: Callable[[str | None], Awaitable[_T]]
+    ) -> _T:
+        """Async version of Space._write_to_chain: compare-and-swap if prev_hash is given, else append with retry."""
+        if not isinstance(prev_hash, _AppendType):
+            return await write(prev_hash)
+
+        attempt = 1
+        while True:
+            try:
+                return await write(await self._chain_head(topic_id))
+            except ChainConflictError:
+                if attempt >= MAX_APPEND_ATTEMPTS:
+                    raise
+                await asyncio.sleep(_append_backoff_seconds(attempt))
+                attempt += 1
 
     async def get_state_history(
         self,
@@ -2935,7 +3127,8 @@ class AsyncSpace:
         Raises:
             OpaqueNotEnabledError: If OPAQUE is not enabled for this space
             OpaqueError: If registration fails
-            ValidationError: If username already exists or user_id doesn't match private_key
+            ValidationError: If username is registered by another user or user_id
+                doesn't match private_key
 
         Example:
             async with AsyncSpace(space_id, member_id, private_key, symmetric_root, base_url) as space:
@@ -2950,6 +3143,7 @@ class AsyncSpace:
             from reeeductio import opaque_login_async
             credentials = await opaque_login_async(base_url, space_id, "alice", "my-secure-password")
         """
+        import os
         from .opaque import opaque_register_async as _opaque_register_async
 
         # Use provided values or derive from self
@@ -2957,6 +3151,9 @@ class AsyncSpace:
             user_id = self.member_id
         if private_key is None:
             private_key = self.private_key
+
+        # Same as the sync client: always store a user_symmetric_key in the blob.
+        user_symmetric_key = self.user_symmetric_key or os.urandom(32)
 
         client = await self.get_client()
         return await _opaque_register_async(
@@ -2967,6 +3164,50 @@ class AsyncSpace:
             user_id=user_id,
             private_key=private_key,
             symmetric_root=self.symmetric_root,
+            user_symmetric_key=user_symmetric_key,
+        )
+
+    async def change_opaque_password(
+        self,
+        username: str,
+        new_password: str,
+        user_id: str | None = None,
+        private_key: bytes | None = None,
+    ) -> str:
+        """
+        Change the password for an OPAQUE username this user registered.
+
+        Async version of Space.change_opaque_password(); see it for details.
+
+        Raises:
+            ValueError: If this space has no user_symmetric_key
+            OpaqueNotEnabledError: If OPAQUE is not enabled for this space
+            OpaqueError: If the protocol exchange fails
+            ValidationError: If the username is registered by another user,
+                user_id doesn't match private_key, or the update is rejected
+        """
+        from .opaque import opaque_change_password_async as _opaque_change_password_async
+
+        if user_id is None:
+            user_id = self.member_id
+        if private_key is None:
+            private_key = self.private_key
+        if self.user_symmetric_key is None:
+            raise ValueError(
+                "user_symmetric_key is required to change an OPAQUE password; "
+                "without it the user's private key material would be replaced"
+            )
+
+        client = await self.get_client()
+        return await _opaque_change_password_async(
+            client=client,
+            space_id=self.space_id,
+            username=username,
+            new_password=new_password,
+            user_id=user_id,
+            private_key=private_key,
+            symmetric_root=self.symmetric_root,
+            user_symmetric_key=self.user_symmetric_key,
         )
 
     async def enable_opaque(self) -> dict[str, bool]:
@@ -2981,12 +3222,18 @@ class AsyncSpace:
         1. Creates OPAQUE server setup if it doesn't exist (stored in data)
         2. Creates opaque-user role if it doesn't exist (stored in state)
         3. Adds CREATE capability for opaque/users/{any} if missing
+        4. Adds MODIFY capability (must_be_owner) for opaque/users/{any} if
+           missing, so users can change their own password
+
+        Every step is idempotent, so re-running this on a space that was set up
+        by an older version adds any missing capability.
 
         Returns:
             Dict with keys indicating what was created:
             - server_setup_created: True if new server setup was uploaded
             - role_created: True if opaque-user role was created
             - capability_created: True if CREATE capability was added
+            - modify_capability_created: True if MODIFY capability was added
 
         Raises:
             ValidationError: If operation fails (usually due to insufficient permissions)
@@ -3001,6 +3248,9 @@ class AsyncSpace:
             OPAQUE_SERVER_SETUP_PATH,
             OPAQUE_USER_ROLE_ID,
             OPAQUE_USER_CAP_ID,
+            OPAQUE_USER_CAPABILITY,
+            OPAQUE_USER_MODIFY_CAP_ID,
+            OPAQUE_USER_MODIFY_CAPABILITY,
         )
 
         # Import OpaqueServer only after checking availability
@@ -3010,6 +3260,7 @@ class AsyncSpace:
             "server_setup_created": False,
             "role_created": False,
             "capability_created": False,
+            "modify_capability_created": False,
         }
 
         # Step 1: Check/create OPAQUE server setup (stored in data store)
@@ -3043,9 +3294,23 @@ class AsyncSpace:
             await self.grant_capability_to_role(
                 OPAQUE_USER_ROLE_ID,
                 OPAQUE_USER_CAP_ID,
-                {"op": "create", "path": "data/opaque/users/{any}"},
+                dict(OPAQUE_USER_CAPABILITY),
             )
             result["capability_created"] = True
+
+        # Step 4: Check/create MODIFY capability for opaque/users/{any}
+        # (needed to overwrite one's own record when changing password)
+        modify_cap_path = f"auth/roles/{OPAQUE_USER_ROLE_ID}/rights/{OPAQUE_USER_MODIFY_CAP_ID}"
+        try:
+            await self.get_plaintext_state(modify_cap_path)
+            # Capability exists
+        except NotFoundError:
+            await self.grant_capability_to_role(
+                OPAQUE_USER_ROLE_ID,
+                OPAQUE_USER_MODIFY_CAP_ID,
+                dict(OPAQUE_USER_MODIFY_CAPABILITY),
+            )
+            result["modify_capability_created"] = True
 
         return result
 

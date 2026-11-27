@@ -137,6 +137,51 @@ Filter messages by time range or limit the count:
     });
     ```
 
+## Appending vs. compare-and-swap
+
+Every message names the message before it (`prev_hash`), and the server only accepts a post whose `prev_hash` is the topic's current newest message. Anything else is rejected with `409 Conflict`. The SDK gives you two ways to use this.
+
+**Append (the default).** Leave `prev_hash` out. The SDK asks the server for the newest message and posts after it. If another writer gets in first, the SDK fetches the new head and retries, up to 4 attempts in all. Use this when your message doesn't depend on what came before, as in a chat app.
+
+**Compare-and-swap.** Pass the hash of the last message you actually read. The post succeeds only if nothing has been added since. Otherwise it fails at once with `ChainConflictError` and is not retried. Use this when your message depends on what came before, as in a ledger: re-read the topic, check your entry still makes sense, and try again. Pass `None` / `null` to require that the topic is still empty.
+
+=== "Python"
+
+    ```python
+    from reeeductio import ChainConflictError
+
+    # Append: retried automatically if someone else posts first
+    space.post_message('chat', 'chat.text', b'hi')
+
+    # Compare-and-swap: only post if the newest entry you've read and checked
+    # (`last_seen`, or None for an empty ledger) is still the newest entry
+    try:
+        space.post_message('ledger', 'ledger.entry', entry, prev_hash=last_seen)
+    except ChainConflictError:
+        ...  # the ledger changed: re-read it and decide whether to retry
+    ```
+
+=== "TypeScript"
+
+    ```typescript
+    import { ChainConflictError } from 'reeeductio';
+
+    // Append: retried automatically if someone else posts first
+    await space.postMessage('chat', 'chat.text', bytes);
+
+    // Compare-and-swap: only post if the newest entry you've read and checked
+    // (`lastSeen`, or null for an empty ledger) is still the newest entry
+    try {
+      await space.postMessage('ledger', 'ledger.entry', entry, lastSeen);
+    } catch (e) {
+      if (e instanceof ChainConflictError) {
+        // the ledger changed: re-read it and decide whether to retry
+      } else throw e;
+    }
+    ```
+
+State writes (`set_plaintext_state`, `setPlaintextState`, and so on) work the same way. All state paths share the single `state` topic, though, so a compare-and-swap on state fails if *anything* in state has changed, not just the path you're writing. Give a ledger its own topic.
+
 ## Verifying the message chain
 
 By default, the SDK verifies that `prev_hash` links are intact on every fetch. If the chain is broken, a `ChainError` is raised. You can also validate explicitly:

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { Space, AdminClient } from '../client.js';
 import {
   generateKeyPair,
@@ -11,6 +11,7 @@ import {
   encryptAesGcm,
   decryptAesGcm,
 } from '../crypto.js';
+import { ChainError, ChainConflictError } from '../exceptions.js';
 
 describe('Space', () => {
   let mockFetch = vi.fn();
@@ -448,6 +449,209 @@ describe('Space', () => {
       await space.createInvitation();
 
       expect(createToolSpy).toHaveBeenCalledWith('');
+    });
+  });
+
+  describe('chain head lookup', () => {
+    // The server's head message was written "now" by the server's clock, but
+    // the client's clock is 5 seconds behind. The head lookup must still find it.
+    const SERVER_NOW = 1_700_000_000_000;
+    const CLIENT_NOW = SERVER_NOW - 5000;
+
+    async function makeSpace() {
+      const keyPair = await generateKeyPair();
+      const spaceId = toSpaceId(keyPair.publicKey);
+      const space = new Space({
+        spaceId,
+        keyPair,
+        symmetricRoot: new Uint8Array(32).fill(42),
+        baseUrl: 'https://api.example.com',
+        fetch: mockFetch,
+      });
+      vi.spyOn(space.auth, 'getToken').mockResolvedValue('mock-token');
+
+      // Emulate the server's reverse query: only messages with
+      // server_timestamp <= from are returned.
+      const head = { message_hash: 'server-head-hash', server_timestamp: SERVER_NOW };
+      const getMessagesSpy = vi
+        .spyOn(space, 'getMessages')
+        .mockImplementation(async (_topicId, query) => {
+          const from = query?.from ?? Infinity;
+          const messages = head.server_timestamp <= from ? [head] : [];
+          return { messages, has_more: false } as never;
+        });
+
+      // Capture the prev_hash the client sends on write
+      const sentBodies: Array<Record<string, unknown>> = [];
+      mockFetch.mockImplementation(async (_url: string, init?: RequestInit) => {
+        sentBodies.push(JSON.parse(init?.body as string));
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({ message_hash: 'new-hash', server_timestamp: SERVER_NOW + 1 }),
+        };
+      });
+
+      return { space, getMessagesSpy, sentBodies };
+    }
+
+    beforeEach(() => {
+      vi.spyOn(Date, 'now').mockReturnValue(CLIENT_NOW);
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('postMessage finds the head even when the client clock is behind', async () => {
+      const { space, getMessagesSpy, sentBodies } = await makeSpace();
+
+      await space.postMessage('chat', 'text', new Uint8Array([1, 2, 3]));
+
+      const query = getMessagesSpy.mock.calls[0][1];
+      expect(query?.from).toBeGreaterThan(SERVER_NOW);
+      expect(query?.from).not.toBe(CLIENT_NOW);
+      expect(query?.to).toBe(0);
+      expect(query?.limit).toBe(1);
+      expect(sentBodies).toHaveLength(1);
+      expect(sentBodies[0].prev_hash).toBe('server-head-hash');
+    });
+
+    it('setPlaintextState finds the head even when the client clock is behind', async () => {
+      const { space, getMessagesSpy, sentBodies } = await makeSpace();
+
+      await space.setPlaintextState('profiles/alice', new Uint8Array([1, 2, 3]));
+
+      expect(getMessagesSpy.mock.calls[0][0]).toBe('state');
+      const query = getMessagesSpy.mock.calls[0][1];
+      expect(query?.from).toBeGreaterThan(SERVER_NOW);
+      expect(query?.to).toBe(0);
+      expect(sentBodies).toHaveLength(1);
+      expect(sentBodies[0].prev_hash).toBe('server-head-hash');
+    });
+  });
+
+  describe('append vs compare-and-swap', () => {
+    // A fake server that enforces the hash chain: a write is accepted only if
+    // its prev_hash equals the current head. `racers` simulates other writers
+    // that get in first: before each of the next N writes reaches the server,
+    // another writer appends a message.
+    async function makeServer(racers: number) {
+      const keyPair = await generateKeyPair();
+      const space = new Space({
+        spaceId: toSpaceId(keyPair.publicKey),
+        keyPair,
+        symmetricRoot: new Uint8Array(32).fill(42),
+        baseUrl: 'https://api.example.com',
+        fetch: mockFetch,
+      });
+      vi.spyOn(space.auth, 'getToken').mockResolvedValue('mock-token');
+
+      const server = { head: 'h0' as string | null, n: 0, racersLeft: racers };
+      const getMessagesSpy = vi
+        .spyOn(space, 'getMessages')
+        .mockImplementation(async () => {
+          const messages = server.head ? [{ message_hash: server.head, server_timestamp: 1 }] : [];
+          return { messages, has_more: false } as never;
+        });
+
+      const sentPrevHashes: Array<string | null> = [];
+      mockFetch.mockImplementation(async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(init?.body as string);
+        sentPrevHashes.push(body.prev_hash);
+        if (server.racersLeft > 0) {
+          server.racersLeft--;
+          server.head = `other-${++server.n}`;
+        }
+        if (body.prev_hash !== server.head) {
+          return { ok: false, status: 409, json: async () => ({ error: 'Chain conflict' }) };
+        }
+        server.head = body.message_hash;
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({ message_hash: body.message_hash, server_timestamp: 2 }),
+        };
+      });
+
+      return { space, server, getMessagesSpy, sentPrevHashes };
+    }
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('append (no prevHash) retries with a fresh head after a conflict', async () => {
+      const { space, server, getMessagesSpy, sentPrevHashes } = await makeServer(2);
+
+      const result = await space.postMessage('chat', 'text', new Uint8Array([1]));
+
+      expect(sentPrevHashes).toEqual(['h0', 'other-1', 'other-2']);
+      expect(getMessagesSpy).toHaveBeenCalledTimes(3);
+      for (const call of getMessagesSpy.mock.calls) {
+        expect(call[2]).toEqual({ useCache: false });
+      }
+      expect(server.head).toBe(result.message_hash);
+    });
+
+    it('state setters append with retry too', async () => {
+      const { space, server, sentPrevHashes } = await makeServer(1);
+
+      const result = await space.setPlaintextState('profiles/alice', new Uint8Array([1]));
+
+      expect(sentPrevHashes).toEqual(['h0', 'other-1']);
+      expect(server.head).toBe(result.message_hash);
+    });
+
+    it('append gives up with ChainConflictError after the retry limit', async () => {
+      const { space, sentPrevHashes } = await makeServer(100);
+
+      const err = await space.postMessage('chat', 'text', new Uint8Array([1])).catch((e) => e);
+
+      expect(err).toBeInstanceOf(ChainConflictError);
+      expect(err).toBeInstanceOf(ChainError);
+      expect(sentPrevHashes).toHaveLength(4);
+    });
+
+    it('compare-and-swap (explicit prevHash) is tried once and not retried', async () => {
+      const { space, getMessagesSpy, sentPrevHashes } = await makeServer(1);
+
+      const err = await space
+        .postMessage('ledger', 'entry', new Uint8Array([1]), 'h0')
+        .catch((e) => e);
+
+      expect(err).toBeInstanceOf(ChainConflictError);
+      expect(sentPrevHashes).toEqual(['h0']);
+      expect(getMessagesSpy).not.toHaveBeenCalled();
+    });
+
+    it('compare-and-swap succeeds when the topic has not moved', async () => {
+      const { space, server, sentPrevHashes } = await makeServer(0);
+
+      const result = await space.setPlaintextState('ledger/x', new Uint8Array([1]), 'h0');
+
+      expect(sentPrevHashes).toEqual(['h0']);
+      expect(server.head).toBe(result.message_hash);
+    });
+
+    it('compare-and-swap with null requires an empty topic', async () => {
+      const { space, sentPrevHashes } = await makeServer(0);
+
+      const err = await space.postMessage('ledger', 'entry', new Uint8Array([1]), null).catch((e) => e);
+
+      expect(err).toBeInstanceOf(ChainConflictError);
+      expect(sentPrevHashes).toEqual([null]);
+    });
+
+    it('does not retry errors other than chain conflicts', async () => {
+      const { space, sentPrevHashes } = await makeServer(0);
+      mockFetch.mockImplementation(async (_url: string, init?: RequestInit) => {
+        sentPrevHashes.push(JSON.parse(init?.body as string).prev_hash);
+        return { ok: false, status: 403, json: async () => ({ error: 'No permission' }) };
+      });
+
+      await expect(space.postMessage('chat', 'text', new Uint8Array([1]))).rejects.toThrow('No permission');
+      expect(sentPrevHashes).toHaveLength(1);
     });
   });
 });

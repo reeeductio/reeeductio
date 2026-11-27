@@ -454,6 +454,8 @@ POST /spaces/{space_id}/opaque/register/init
 { "registration_response": "<base64 OPAQUE RegistrationResponse>" }
 ```
 
+If `opaque/users/{username}` already exists, only the user who signed that record may register it again (this is how a password is changed). Anyone else gets **Error 409 Conflict** ("already registered"). `register/finish` repeats this check.
+
 ---
 
 ### Registration (step 2 of 2)
@@ -535,7 +537,7 @@ The client decrypts `encrypted_credentials` with the OPAQUE `export_key`, recove
 | 401 | Unauthorized — missing or invalid token |
 | 403 | Forbidden — insufficient capability |
 | 404 | Not Found |
-| 409 | Conflict — hash chain conflict (`prev_hash` mismatch) |
+| 409 | Conflict — hash chain conflict (`prev_hash` mismatch), or OPAQUE username registered by another user |
 | 413 | Payload Too Large — blob exceeds `max_blob_size` |
 | 429 | Too Many Requests — OPAQUE rate limit |
 | 501 | Not Implemented — feature not enabled (e.g., OPAQUE) |

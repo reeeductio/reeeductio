@@ -18,7 +18,7 @@ from .crypto import (
     sign_data,
     to_message_id,
 )
-from .exceptions import ChainError, ValidationError
+from .exceptions import ChainConflictError, ChainError, ValidationError
 from .models import Message, MessageCreated
 
 
@@ -82,6 +82,7 @@ def post_message(
         MessageCreated with message_hash and server_timestamp
 
     Raises:
+        ChainConflictError: If prev_hash is not the topic's current head (HTTP 409)
         ChainError: If message posting fails
     """
     # Base64-encode data for the request and hash computation
@@ -123,6 +124,8 @@ def post_message(
             server_timestamp=result["server_timestamp"],
         )
     except httpx.HTTPStatusError as e:
+        if e.response.status_code == 409:
+            raise ChainConflictError(f"Chain conflict posting message: {e.response.text}") from e
         raise ChainError(f"Failed to post message: {e.response.text}") from e
     except Exception as e:
         raise ChainError(f"Failed to post message: {e}") from e
@@ -155,6 +158,7 @@ async def post_message_async(
         MessageCreated with message_hash and server_timestamp
 
     Raises:
+        ChainConflictError: If prev_hash is not the topic's current head (HTTP 409)
         ChainError: If message posting fails
     """
     # Base64-encode data for the request and hash computation
@@ -196,6 +200,8 @@ async def post_message_async(
             server_timestamp=result["server_timestamp"],
         )
     except httpx.HTTPStatusError as e:
+        if e.response.status_code == 409:
+            raise ChainConflictError(f"Chain conflict posting message: {e.response.text}") from e
         raise ChainError(f"Failed to post message: {e.response.text}") from e
     except Exception as e:
         raise ChainError(f"Failed to post message: {e}") from e
