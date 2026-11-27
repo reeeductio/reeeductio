@@ -23,7 +23,7 @@
       
       
       <link rel="icon" href="../../assets/images/favicon.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.4">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
     
     
       
@@ -31,10 +31,10 @@
       
     
     
-      <link rel="stylesheet" href="../../assets/stylesheets/main.484c7ddc.min.css">
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
       
         
-        <link rel="stylesheet" href="../../assets/stylesheets/palette.ab4e12ef.min.css">
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
       
       
 
@@ -1821,20 +1821,20 @@
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">reeeductio</span><span class="w"> </span><span class="kn">import</span> <span class="n">Space</span>
 <a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>
 <a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="n">space</span> <span class="o">=</span> <span class="n">Space</span><span class="p">(</span>
-<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">space_id</span><span class="o">=</span><span class="s1">&#39;S...&#39;</span><span class="p">,</span>
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">member_id</span><span class="o">=</span><span class="s1">&#39;U...&#39;</span><span class="p">,</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>    <span class="n">space_id</span><span class="o">=</span><span class="s1">'S...'</span><span class="p">,</span>
+<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>    <span class="n">member_id</span><span class="o">=</span><span class="s1">'U...'</span><span class="p">,</span>
 <a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>    <span class="n">private_key</span><span class="o">=...</span><span class="p">,</span>
 <a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a>    <span class="n">symmetric_root</span><span class="o">=...</span><span class="p">,</span>
-<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">base_url</span><span class="o">=</span><span class="s1">&#39;http://localhost:8000&#39;</span><span class="p">,</span>
+<a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a>    <span class="n">base_url</span><span class="o">=</span><span class="s1">'http://localhost:8000'</span><span class="p">,</span>
 <a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="p">)</span>
 <a id="__codelineno-0-10" name="__codelineno-0-10" href="#__codelineno-0-10"></a>
-<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a><span class="n">space</span><span class="o">.</span><span class="n">create_role</span><span class="p">(</span><span class="s1">&#39;member&#39;</span><span class="p">)</span>
-<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="n">space</span><span class="o">.</span><span class="n">create_role</span><span class="p">(</span><span class="s1">&#39;moderator&#39;</span><span class="p">,</span> <span class="n">description</span><span class="o">=</span><span class="s1">&#39;Can delete messages and manage topics&#39;</span><span class="p">)</span>
+<a id="__codelineno-0-11" name="__codelineno-0-11" href="#__codelineno-0-11"></a><span class="n">space</span><span class="o">.</span><span class="n">create_role</span><span class="p">(</span><span class="s1">'member'</span><span class="p">)</span>
+<a id="__codelineno-0-12" name="__codelineno-0-12" href="#__codelineno-0-12"></a><span class="n">space</span><span class="o">.</span><span class="n">create_role</span><span class="p">(</span><span class="s1">'moderator'</span><span class="p">,</span> <span class="n">description</span><span class="o">=</span><span class="s1">'Can delete messages and manage topics'</span><span class="p">)</span>
 </code></pre></div>
 </div>
 <div class="tabbed-block">
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a>reeeductio-admin<span class="w"> </span>role<span class="w"> </span>create<span class="w"> </span>member
-<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>reeeductio-admin<span class="w"> </span>role<span class="w"> </span>create<span class="w"> </span>moderator<span class="w"> </span>--description<span class="w"> </span><span class="s2">&quot;Can delete messages and manage topics&quot;</span>
+<a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>reeeductio-admin<span class="w"> </span>role<span class="w"> </span>create<span class="w"> </span>moderator<span class="w"> </span>--description<span class="w"> </span><span class="s2">"Can delete messages and manage topics"</span>
 </code></pre></div>
 </div>
 </div>
@@ -1901,30 +1901,30 @@
 <div class="tabbed-block">
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="c1"># Read all topics</span>
 <a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span>
-<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>    <span class="n">role_name</span><span class="o">=</span><span class="s1">&#39;member&#39;</span><span class="p">,</span>
-<a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>    <span class="n">cap_id</span><span class="o">=</span><span class="s1">&#39;read-all-topics&#39;</span><span class="p">,</span>
-<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a>    <span class="n">capability</span><span class="o">=</span><span class="p">{</span><span class="s1">&#39;op&#39;</span><span class="p">:</span> <span class="s1">&#39;read&#39;</span><span class="p">,</span> <span class="s1">&#39;path&#39;</span><span class="p">:</span> <span class="s1">&#39;topics/</span><span class="si">{any}</span><span class="s1">&#39;</span><span class="p">},</span>
+<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a>    <span class="n">role_name</span><span class="o">=</span><span class="s1">'member'</span><span class="p">,</span>
+<a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>    <span class="n">cap_id</span><span class="o">=</span><span class="s1">'read-all-topics'</span><span class="p">,</span>
+<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a>    <span class="n">capability</span><span class="o">=</span><span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'read'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'topics/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">},</span>
 <a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a><span class="p">)</span>
 <a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a>
 <a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a><span class="c1"># Post to all topics</span>
 <a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span>
-<a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>    <span class="n">role_name</span><span class="o">=</span><span class="s1">&#39;member&#39;</span><span class="p">,</span>
-<a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a>    <span class="n">cap_id</span><span class="o">=</span><span class="s1">&#39;post-all-topics&#39;</span><span class="p">,</span>
-<a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a>    <span class="n">capability</span><span class="o">=</span><span class="p">{</span><span class="s1">&#39;op&#39;</span><span class="p">:</span> <span class="s1">&#39;create&#39;</span><span class="p">,</span> <span class="s1">&#39;path&#39;</span><span class="p">:</span> <span class="s1">&#39;topics/</span><span class="si">{any}</span><span class="s1">/messages/</span><span class="si">{any}</span><span class="s1">&#39;</span><span class="p">},</span>
+<a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>    <span class="n">role_name</span><span class="o">=</span><span class="s1">'member'</span><span class="p">,</span>
+<a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a>    <span class="n">cap_id</span><span class="o">=</span><span class="s1">'post-all-topics'</span><span class="p">,</span>
+<a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a>    <span class="n">capability</span><span class="o">=</span><span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'create'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'topics/</span><span class="si">{any}</span><span class="s1">/messages/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">},</span>
 <a id="__codelineno-2-13" name="__codelineno-2-13" href="#__codelineno-2-13"></a><span class="p">)</span>
 <a id="__codelineno-2-14" name="__codelineno-2-14" href="#__codelineno-2-14"></a>
 <a id="__codelineno-2-15" name="__codelineno-2-15" href="#__codelineno-2-15"></a><span class="c1"># Read and write own profile only</span>
 <a id="__codelineno-2-16" name="__codelineno-2-16" href="#__codelineno-2-16"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span>
-<a id="__codelineno-2-17" name="__codelineno-2-17" href="#__codelineno-2-17"></a>    <span class="n">role_name</span><span class="o">=</span><span class="s1">&#39;member&#39;</span><span class="p">,</span>
-<a id="__codelineno-2-18" name="__codelineno-2-18" href="#__codelineno-2-18"></a>    <span class="n">cap_id</span><span class="o">=</span><span class="s1">&#39;own-profile&#39;</span><span class="p">,</span>
-<a id="__codelineno-2-19" name="__codelineno-2-19" href="#__codelineno-2-19"></a>    <span class="n">capability</span><span class="o">=</span><span class="p">{</span><span class="s1">&#39;op&#39;</span><span class="p">:</span> <span class="s1">&#39;write&#39;</span><span class="p">,</span> <span class="s1">&#39;path&#39;</span><span class="p">:</span> <span class="s1">&#39;state/profiles/</span><span class="si">{self}</span><span class="s1">&#39;</span><span class="p">},</span>
+<a id="__codelineno-2-17" name="__codelineno-2-17" href="#__codelineno-2-17"></a>    <span class="n">role_name</span><span class="o">=</span><span class="s1">'member'</span><span class="p">,</span>
+<a id="__codelineno-2-18" name="__codelineno-2-18" href="#__codelineno-2-18"></a>    <span class="n">cap_id</span><span class="o">=</span><span class="s1">'own-profile'</span><span class="p">,</span>
+<a id="__codelineno-2-19" name="__codelineno-2-19" href="#__codelineno-2-19"></a>    <span class="n">capability</span><span class="o">=</span><span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'write'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'state/profiles/</span><span class="si">{self}</span><span class="s1">'</span><span class="p">},</span>
 <a id="__codelineno-2-20" name="__codelineno-2-20" href="#__codelineno-2-20"></a><span class="p">)</span>
 <a id="__codelineno-2-21" name="__codelineno-2-21" href="#__codelineno-2-21"></a>
 <a id="__codelineno-2-22" name="__codelineno-2-22" href="#__codelineno-2-22"></a><span class="c1"># Moderator can delete any message</span>
 <a id="__codelineno-2-23" name="__codelineno-2-23" href="#__codelineno-2-23"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span>
-<a id="__codelineno-2-24" name="__codelineno-2-24" href="#__codelineno-2-24"></a>    <span class="n">role_name</span><span class="o">=</span><span class="s1">&#39;moderator&#39;</span><span class="p">,</span>
-<a id="__codelineno-2-25" name="__codelineno-2-25" href="#__codelineno-2-25"></a>    <span class="n">cap_id</span><span class="o">=</span><span class="s1">&#39;delete-messages&#39;</span><span class="p">,</span>
-<a id="__codelineno-2-26" name="__codelineno-2-26" href="#__codelineno-2-26"></a>    <span class="n">capability</span><span class="o">=</span><span class="p">{</span><span class="s1">&#39;op&#39;</span><span class="p">:</span> <span class="s1">&#39;delete&#39;</span><span class="p">,</span> <span class="s1">&#39;path&#39;</span><span class="p">:</span> <span class="s1">&#39;topics/</span><span class="si">{any}</span><span class="s1">/messages/</span><span class="si">{any}</span><span class="s1">&#39;</span><span class="p">},</span>
+<a id="__codelineno-2-24" name="__codelineno-2-24" href="#__codelineno-2-24"></a>    <span class="n">role_name</span><span class="o">=</span><span class="s1">'moderator'</span><span class="p">,</span>
+<a id="__codelineno-2-25" name="__codelineno-2-25" href="#__codelineno-2-25"></a>    <span class="n">cap_id</span><span class="o">=</span><span class="s1">'delete-messages'</span><span class="p">,</span>
+<a id="__codelineno-2-26" name="__codelineno-2-26" href="#__codelineno-2-26"></a>    <span class="n">capability</span><span class="o">=</span><span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'delete'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'topics/</span><span class="si">{any}</span><span class="s1">/messages/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">},</span>
 <a id="__codelineno-2-27" name="__codelineno-2-27" href="#__codelineno-2-27"></a><span class="p">)</span>
 </code></pre></div>
 </div>
@@ -1932,22 +1932,22 @@
 <div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>reeeductio-admin<span class="w"> </span>role<span class="w"> </span>grant<span class="w"> </span>member<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-3-2" name="__codelineno-3-2" href="#__codelineno-3-2"></a><span class="w">    </span>--cap-id<span class="w"> </span>read-all-topics<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="w">    </span>--op<span class="w"> </span><span class="nb">read</span><span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="w">    </span>--path<span class="w"> </span><span class="s2">&quot;topics/{any}&quot;</span>
+<a id="__codelineno-3-4" name="__codelineno-3-4" href="#__codelineno-3-4"></a><span class="w">    </span>--path<span class="w"> </span><span class="s2">"topics/{any}"</span>
 <a id="__codelineno-3-5" name="__codelineno-3-5" href="#__codelineno-3-5"></a>
 <a id="__codelineno-3-6" name="__codelineno-3-6" href="#__codelineno-3-6"></a>reeeductio-admin<span class="w"> </span>role<span class="w"> </span>grant<span class="w"> </span>member<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-3-7" name="__codelineno-3-7" href="#__codelineno-3-7"></a><span class="w">    </span>--cap-id<span class="w"> </span>post-all-topics<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-3-8" name="__codelineno-3-8" href="#__codelineno-3-8"></a><span class="w">    </span>--op<span class="w"> </span>create<span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a><span class="w">    </span>--path<span class="w"> </span><span class="s2">&quot;topics/{any}/messages/{any}&quot;</span>
+<a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a><span class="w">    </span>--path<span class="w"> </span><span class="s2">"topics/{any}/messages/{any}"</span>
 <a id="__codelineno-3-10" name="__codelineno-3-10" href="#__codelineno-3-10"></a>
 <a id="__codelineno-3-11" name="__codelineno-3-11" href="#__codelineno-3-11"></a>reeeductio-admin<span class="w"> </span>role<span class="w"> </span>grant<span class="w"> </span>member<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-3-12" name="__codelineno-3-12" href="#__codelineno-3-12"></a><span class="w">    </span>--cap-id<span class="w"> </span>own-profile<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-3-13" name="__codelineno-3-13" href="#__codelineno-3-13"></a><span class="w">    </span>--op<span class="w"> </span>write<span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-3-14" name="__codelineno-3-14" href="#__codelineno-3-14"></a><span class="w">    </span>--path<span class="w"> </span><span class="s2">&quot;state/profiles/{self}&quot;</span>
+<a id="__codelineno-3-14" name="__codelineno-3-14" href="#__codelineno-3-14"></a><span class="w">    </span>--path<span class="w"> </span><span class="s2">"state/profiles/{self}"</span>
 <a id="__codelineno-3-15" name="__codelineno-3-15" href="#__codelineno-3-15"></a>
 <a id="__codelineno-3-16" name="__codelineno-3-16" href="#__codelineno-3-16"></a>reeeductio-admin<span class="w"> </span>role<span class="w"> </span>grant<span class="w"> </span>moderator<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-3-17" name="__codelineno-3-17" href="#__codelineno-3-17"></a><span class="w">    </span>--cap-id<span class="w"> </span>delete-messages<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-3-18" name="__codelineno-3-18" href="#__codelineno-3-18"></a><span class="w">    </span>--op<span class="w"> </span>delete<span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-3-19" name="__codelineno-3-19" href="#__codelineno-3-19"></a><span class="w">    </span>--path<span class="w"> </span><span class="s2">&quot;topics/{any}/messages/{any}&quot;</span>
+<a id="__codelineno-3-19" name="__codelineno-3-19" href="#__codelineno-3-19"></a><span class="w">    </span>--path<span class="w"> </span><span class="s2">"topics/{any}/messages/{any}"</span>
 </code></pre></div>
 </div>
 </div>
@@ -1956,8 +1956,8 @@
 <div class="tabbed-set tabbed-alternate" data-tabs="3:2"><input checked="checked" id="__tabbed_3_1" name="__tabbed_3" type="radio" /><input id="__tabbed_3_2" name="__tabbed_3" type="radio" /><div class="tabbed-labels"><label for="__tabbed_3_1">Python</label><label for="__tabbed_3_2">CLI</label></div>
 <div class="tabbed-content">
 <div class="tabbed-block">
-<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="n">space</span><span class="o">.</span><span class="n">assign_role_to_user</span><span class="p">(</span><span class="s1">&#39;U...&#39;</span><span class="p">,</span> <span class="s1">&#39;member&#39;</span><span class="p">)</span>
-<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="n">space</span><span class="o">.</span><span class="n">assign_role_to_user</span><span class="p">(</span><span class="s1">&#39;U...&#39;</span><span class="p">,</span> <span class="s1">&#39;moderator&#39;</span><span class="p">)</span>  <span class="c1"># can have multiple roles</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="n">space</span><span class="o">.</span><span class="n">assign_role_to_user</span><span class="p">(</span><span class="s1">'U...'</span><span class="p">,</span> <span class="s1">'member'</span><span class="p">)</span>
+<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="n">space</span><span class="o">.</span><span class="n">assign_role_to_user</span><span class="p">(</span><span class="s1">'U...'</span><span class="p">,</span> <span class="s1">'moderator'</span><span class="p">)</span>  <span class="c1"># can have multiple roles</span>
 </code></pre></div>
 </div>
 <div class="tabbed-block">
@@ -1973,9 +1973,9 @@
 <div class="tabbed-content">
 <div class="tabbed-block">
 <div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_user</span><span class="p">(</span>
-<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>    <span class="n">user_id</span><span class="o">=</span><span class="s1">&#39;U...&#39;</span><span class="p">,</span>
-<a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>    <span class="n">cap_id</span><span class="o">=</span><span class="s1">&#39;read-audit&#39;</span><span class="p">,</span>
-<a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a>    <span class="n">capability</span><span class="o">=</span><span class="p">{</span><span class="s1">&#39;op&#39;</span><span class="p">:</span> <span class="s1">&#39;read&#39;</span><span class="p">,</span> <span class="s1">&#39;path&#39;</span><span class="p">:</span> <span class="s1">&#39;topics/audit-log&#39;</span><span class="p">},</span>
+<a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>    <span class="n">user_id</span><span class="o">=</span><span class="s1">'U...'</span><span class="p">,</span>
+<a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>    <span class="n">cap_id</span><span class="o">=</span><span class="s1">'read-audit'</span><span class="p">,</span>
+<a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a>    <span class="n">capability</span><span class="o">=</span><span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'read'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'topics/audit-log'</span><span class="p">},</span>
 <a id="__codelineno-6-5" name="__codelineno-6-5" href="#__codelineno-6-5"></a><span class="p">)</span>
 </code></pre></div>
 </div>
@@ -1983,7 +1983,7 @@
 <div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a>reeeductio-admin<span class="w"> </span>user<span class="w"> </span>grant<span class="w"> </span>U...<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="w">    </span>--cap-id<span class="w"> </span>read-audit<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="w">    </span>--op<span class="w"> </span><span class="nb">read</span><span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a><span class="w">    </span>--path<span class="w"> </span><span class="s2">&quot;topics/audit-log&quot;</span>
+<a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a><span class="w">    </span>--path<span class="w"> </span><span class="s2">"topics/audit-log"</span>
 </code></pre></div>
 </div>
 </div>
@@ -1994,32 +1994,32 @@
 <div class="tabbed-content">
 <div class="tabbed-block">
 <div class="highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="c1"># Revoke a role assignment</span>
-<a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="n">space</span><span class="o">.</span><span class="n">set_plaintext_state</span><span class="p">(</span><span class="sa">f</span><span class="s1">&#39;auth/users/</span><span class="si">{</span><span class="n">user_id</span><span class="si">}</span><span class="s1">/roles/member&#39;</span><span class="p">,</span> <span class="s1">&#39;&#39;</span><span class="p">)</span>
+<a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="n">space</span><span class="o">.</span><span class="n">set_plaintext_state</span><span class="p">(</span><span class="sa">f</span><span class="s1">'auth/users/</span><span class="si">{</span><span class="n">user_id</span><span class="si">}</span><span class="s1">/roles/member'</span><span class="p">,</span> <span class="s1">''</span><span class="p">)</span>
 <a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a>
 <a id="__codelineno-8-4" name="__codelineno-8-4" href="#__codelineno-8-4"></a><span class="c1"># Revoke a direct capability</span>
-<a id="__codelineno-8-5" name="__codelineno-8-5" href="#__codelineno-8-5"></a><span class="n">space</span><span class="o">.</span><span class="n">set_plaintext_state</span><span class="p">(</span><span class="sa">f</span><span class="s1">&#39;auth/users/</span><span class="si">{</span><span class="n">user_id</span><span class="si">}</span><span class="s1">/rights/read-audit&#39;</span><span class="p">,</span> <span class="s1">&#39;&#39;</span><span class="p">)</span>
+<a id="__codelineno-8-5" name="__codelineno-8-5" href="#__codelineno-8-5"></a><span class="n">space</span><span class="o">.</span><span class="n">set_plaintext_state</span><span class="p">(</span><span class="sa">f</span><span class="s1">'auth/users/</span><span class="si">{</span><span class="n">user_id</span><span class="si">}</span><span class="s1">/rights/read-audit'</span><span class="p">,</span> <span class="s1">''</span><span class="p">)</span>
 </code></pre></div>
 </div>
 </div>
 </div>
 <h2 id="common-permission-patterns">Common permission patterns<a class="headerlink" href="#common-permission-patterns" title="Permanent link">&para;</a></h2>
 <h3 id="read-only-guest">Read-only guest<a class="headerlink" href="#read-only-guest" title="Permanent link">&para;</a></h3>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="n">space</span><span class="o">.</span><span class="n">create_role</span><span class="p">(</span><span class="s1">&#39;guest&#39;</span><span class="p">)</span>
-<a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">&#39;guest&#39;</span><span class="p">,</span> <span class="s1">&#39;read-topics&#39;</span><span class="p">,</span> <span class="p">{</span><span class="s1">&#39;op&#39;</span><span class="p">:</span> <span class="s1">&#39;read&#39;</span><span class="p">,</span> <span class="s1">&#39;path&#39;</span><span class="p">:</span> <span class="s1">&#39;topics/</span><span class="si">{any}</span><span class="s1">&#39;</span><span class="p">})</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="n">space</span><span class="o">.</span><span class="n">create_role</span><span class="p">(</span><span class="s1">'guest'</span><span class="p">)</span>
+<a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">'guest'</span><span class="p">,</span> <span class="s1">'read-topics'</span><span class="p">,</span> <span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'read'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'topics/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">})</span>
 </code></pre></div>
 <h3 id="full-member-read-post-not-delete">Full member (read + post, not delete)<a class="headerlink" href="#full-member-read-post-not-delete" title="Permanent link">&para;</a></h3>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="n">space</span><span class="o">.</span><span class="n">create_role</span><span class="p">(</span><span class="s1">&#39;member&#39;</span><span class="p">)</span>
-<a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">&#39;member&#39;</span><span class="p">,</span> <span class="s1">&#39;read-topics&#39;</span><span class="p">,</span> <span class="p">{</span><span class="s1">&#39;op&#39;</span><span class="p">:</span> <span class="s1">&#39;read&#39;</span><span class="p">,</span> <span class="s1">&#39;path&#39;</span><span class="p">:</span> <span class="s1">&#39;topics/</span><span class="si">{any}</span><span class="s1">&#39;</span><span class="p">})</span>
-<a id="__codelineno-10-3" name="__codelineno-10-3" href="#__codelineno-10-3"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">&#39;member&#39;</span><span class="p">,</span> <span class="s1">&#39;post-topics&#39;</span><span class="p">,</span> <span class="p">{</span><span class="s1">&#39;op&#39;</span><span class="p">:</span> <span class="s1">&#39;create&#39;</span><span class="p">,</span> <span class="s1">&#39;path&#39;</span><span class="p">:</span> <span class="s1">&#39;topics/</span><span class="si">{any}</span><span class="s1">/messages/</span><span class="si">{any}</span><span class="s1">&#39;</span><span class="p">})</span>
-<a id="__codelineno-10-4" name="__codelineno-10-4" href="#__codelineno-10-4"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">&#39;member&#39;</span><span class="p">,</span> <span class="s1">&#39;own-profile&#39;</span><span class="p">,</span> <span class="p">{</span><span class="s1">&#39;op&#39;</span><span class="p">:</span> <span class="s1">&#39;write&#39;</span><span class="p">,</span> <span class="s1">&#39;path&#39;</span><span class="p">:</span> <span class="s1">&#39;state/profiles/</span><span class="si">{self}</span><span class="s1">&#39;</span><span class="p">})</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="n">space</span><span class="o">.</span><span class="n">create_role</span><span class="p">(</span><span class="s1">'member'</span><span class="p">)</span>
+<a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">'member'</span><span class="p">,</span> <span class="s1">'read-topics'</span><span class="p">,</span> <span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'read'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'topics/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">})</span>
+<a id="__codelineno-10-3" name="__codelineno-10-3" href="#__codelineno-10-3"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">'member'</span><span class="p">,</span> <span class="s1">'post-topics'</span><span class="p">,</span> <span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'create'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'topics/</span><span class="si">{any}</span><span class="s1">/messages/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">})</span>
+<a id="__codelineno-10-4" name="__codelineno-10-4" href="#__codelineno-10-4"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">'member'</span><span class="p">,</span> <span class="s1">'own-profile'</span><span class="p">,</span> <span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'write'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'state/profiles/</span><span class="si">{self}</span><span class="s1">'</span><span class="p">})</span>
 </code></pre></div>
 <h3 id="moderator-read-post-delete-messages">Moderator (read + post + delete messages)<a class="headerlink" href="#moderator-read-post-delete-messages" title="Permanent link">&para;</a></h3>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="n">space</span><span class="o">.</span><span class="n">create_role</span><span class="p">(</span><span class="s1">&#39;moderator&#39;</span><span class="p">)</span>
-<a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">&#39;moderator&#39;</span><span class="p">,</span> <span class="s1">&#39;all-topics&#39;</span><span class="p">,</span> <span class="p">{</span><span class="s1">&#39;op&#39;</span><span class="p">:</span> <span class="s1">&#39;write&#39;</span><span class="p">,</span> <span class="s1">&#39;path&#39;</span><span class="p">:</span> <span class="s1">&#39;topics/</span><span class="si">{any}</span><span class="s1">&#39;</span><span class="p">})</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="n">space</span><span class="o">.</span><span class="n">create_role</span><span class="p">(</span><span class="s1">'moderator'</span><span class="p">)</span>
+<a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">'moderator'</span><span class="p">,</span> <span class="s1">'all-topics'</span><span class="p">,</span> <span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'write'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'topics/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">})</span>
 </code></pre></div>
 <h3 id="service-account-write-only-to-one-topic">Service account (write-only to one topic)<a class="headerlink" href="#service-account-write-only-to-one-topic" title="Permanent link">&para;</a></h3>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a><span class="n">space</span><span class="o">.</span><span class="n">create_tool</span><span class="p">(</span><span class="s1">&#39;T...&#39;</span><span class="p">)</span>
-<a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_tool</span><span class="p">(</span><span class="s1">&#39;T...&#39;</span><span class="p">,</span> <span class="s1">&#39;post-alerts&#39;</span><span class="p">,</span> <span class="p">{</span><span class="s1">&#39;op&#39;</span><span class="p">:</span> <span class="s1">&#39;create&#39;</span><span class="p">,</span> <span class="s1">&#39;path&#39;</span><span class="p">:</span> <span class="s1">&#39;topics/alerts/messages/</span><span class="si">{any}</span><span class="s1">&#39;</span><span class="p">})</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a><span class="n">space</span><span class="o">.</span><span class="n">create_tool</span><span class="p">(</span><span class="s1">'T...'</span><span class="p">)</span>
+<a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_tool</span><span class="p">(</span><span class="s1">'T...'</span><span class="p">,</span> <span class="s1">'post-alerts'</span><span class="p">,</span> <span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'create'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'topics/alerts/messages/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">})</span>
 </code></pre></div>
 <p>See <a href="../tool-accounts/">Tool Accounts</a> for the full guide on service accounts.</p>
 <h2 id="related">Related<a class="headerlink" href="#related" title="Permanent link">&para;</a></h2>
@@ -2083,10 +2083,10 @@
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs", "navigation.sections", "navigation.top", "search.suggest", "search.highlight", "content.code.copy"], "search": "../../assets/javascripts/workers/search.2c215733.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs", "navigation.sections", "navigation.top", "search.suggest", "search.highlight", "content.code.copy"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
     
     
-      <script src="../../assets/javascripts/bundle.79ae519e.min.js"></script>
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
       
     
   </body>

@@ -23,7 +23,7 @@
       
       
       <link rel="icon" href="../../assets/images/favicon.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.4">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
     
     
       
@@ -31,10 +31,10 @@
       
     
     
-      <link rel="stylesheet" href="../../assets/stylesheets/main.484c7ddc.min.css">
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
       
         
-        <link rel="stylesheet" href="../../assets/stylesheets/palette.ab4e12ef.min.css">
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
       
       
 
@@ -1240,10 +1240,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#post_messagetopic_id-msg_type-data-prev_hashnone-messagecreated" class="md-nav__link">
+  <a href="#post_messagetopic_id-msg_type-data-prev_hashappend-messagecreated" class="md-nav__link">
     <span class="md-ellipsis">
       
-        post_message(topic_id, msg_type, data, prev_hash=None) → MessageCreated
+        post_message(topic_id, msg_type, data, prev_hash=APPEND) → MessageCreated
       
     </span>
   </a>
@@ -1251,10 +1251,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#post_encrypted_messagetopic_id-msg_type-data-prev_hashnone-messagecreated" class="md-nav__link">
+  <a href="#post_encrypted_messagetopic_id-msg_type-data-prev_hashappend-messagecreated" class="md-nav__link">
     <span class="md-ellipsis">
       
-        post_encrypted_message(topic_id, msg_type, data, prev_hash=None) → MessageCreated
+        post_encrypted_message(topic_id, msg_type, data, prev_hash=APPEND) → MessageCreated
       
     </span>
   </a>
@@ -1345,10 +1345,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#set_plaintext_statepath-data-prev_hashnone-messagecreated" class="md-nav__link">
+  <a href="#set_plaintext_statepath-data-prev_hashappend-messagecreated" class="md-nav__link">
     <span class="md-ellipsis">
       
-        set_plaintext_state(path, data, prev_hash=None) → MessageCreated
+        set_plaintext_state(path, data, prev_hash=APPEND) → MessageCreated
       
     </span>
   </a>
@@ -1356,10 +1356,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#set_encrypted_statepath-data-prev_hashnone-keynone-messagecreated" class="md-nav__link">
+  <a href="#set_encrypted_statepath-data-prev_hashappend-keynone-messagecreated" class="md-nav__link">
     <span class="md-ellipsis">
       
-        set_encrypted_state(path, data, prev_hash=None, key=None) → MessageCreated
+        set_encrypted_state(path, data, prev_hash=APPEND, key=None) → MessageCreated
       
     </span>
   </a>
@@ -2052,10 +2052,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#post_messagetopic_id-msg_type-data-prev_hashnone-messagecreated" class="md-nav__link">
+  <a href="#post_messagetopic_id-msg_type-data-prev_hashappend-messagecreated" class="md-nav__link">
     <span class="md-ellipsis">
       
-        post_message(topic_id, msg_type, data, prev_hash=None) → MessageCreated
+        post_message(topic_id, msg_type, data, prev_hash=APPEND) → MessageCreated
       
     </span>
   </a>
@@ -2063,10 +2063,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#post_encrypted_messagetopic_id-msg_type-data-prev_hashnone-messagecreated" class="md-nav__link">
+  <a href="#post_encrypted_messagetopic_id-msg_type-data-prev_hashappend-messagecreated" class="md-nav__link">
     <span class="md-ellipsis">
       
-        post_encrypted_message(topic_id, msg_type, data, prev_hash=None) → MessageCreated
+        post_encrypted_message(topic_id, msg_type, data, prev_hash=APPEND) → MessageCreated
       
     </span>
   </a>
@@ -2157,10 +2157,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#set_plaintext_statepath-data-prev_hashnone-messagecreated" class="md-nav__link">
+  <a href="#set_plaintext_statepath-data-prev_hashappend-messagecreated" class="md-nav__link">
     <span class="md-ellipsis">
       
-        set_plaintext_state(path, data, prev_hash=None) → MessageCreated
+        set_plaintext_state(path, data, prev_hash=APPEND) → MessageCreated
       
     </span>
   </a>
@@ -2168,10 +2168,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#set_encrypted_statepath-data-prev_hashnone-keynone-messagecreated" class="md-nav__link">
+  <a href="#set_encrypted_statepath-data-prev_hashappend-keynone-messagecreated" class="md-nav__link">
     <span class="md-ellipsis">
       
-        set_encrypted_state(path, data, prev_hash=None, key=None) → MessageCreated
+        set_encrypted_state(path, data, prev_hash=APPEND, key=None) → MessageCreated
       
     </span>
   </a>
@@ -2551,7 +2551,7 @@
 <a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a>    <span class="n">member_id</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span>
 <a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a>    <span class="n">private_key</span><span class="p">:</span> <span class="nb">bytes</span><span class="p">,</span>
 <a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a>    <span class="n">symmetric_root</span><span class="p">:</span> <span class="nb">bytes</span><span class="p">,</span>
-<a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>    <span class="n">base_url</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">&quot;http://localhost:8000&quot;</span><span class="p">,</span>
+<a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a>    <span class="n">base_url</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"http://localhost:8000"</span><span class="p">,</span>
 <a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a>    <span class="n">auto_authenticate</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
 <a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a>    <span class="n">local_store</span><span class="p">:</span> <span class="n">LocalMessageStore</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 <a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a>    <span class="n">user_symmetric_key</span><span class="p">:</span> <span class="nb">bytes</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
@@ -2610,7 +2610,7 @@
 </table>
 <p>Use as a context manager to ensure the HTTP client is closed:
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="k">with</span> <span class="n">Space</span><span class="p">(</span><span class="o">...</span><span class="p">)</span> <span class="k">as</span> <span class="n">space</span><span class="p">:</span>
-<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>    <span class="n">msgs</span> <span class="o">=</span> <span class="n">space</span><span class="o">.</span><span class="n">get_messages</span><span class="p">(</span><span class="s1">&#39;general&#39;</span><span class="p">)</span>
+<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>    <span class="n">msgs</span> <span class="o">=</span> <span class="n">space</span><span class="o">.</span><span class="n">get_messages</span><span class="p">(</span><span class="s1">'general'</span><span class="p">)</span>
 </code></pre></div></p>
 <h3 id="derived-attributes">Derived attributes<a class="headerlink" href="#derived-attributes" title="Permanent link">&para;</a></h3>
 <table>
@@ -2657,24 +2657,25 @@
 </code></pre></div>
 <hr />
 <h2 id="messages">Messages<a class="headerlink" href="#messages" title="Permanent link">&para;</a></h2>
-<h3 id="post_messagetopic_id-msg_type-data-prev_hashnone-messagecreated"><code>post_message(topic_id, msg_type, data, prev_hash=None) → MessageCreated</code><a class="headerlink" href="#post_messagetopic_id-msg_type-data-prev_hashnone-messagecreated" title="Permanent link">&para;</a></h3>
+<h3 id="post_messagetopic_id-msg_type-data-prev_hashappend-messagecreated"><code>post_message(topic_id, msg_type, data, prev_hash=APPEND) → MessageCreated</code><a class="headerlink" href="#post_messagetopic_id-msg_type-data-prev_hashappend-messagecreated" title="Permanent link">&para;</a></h3>
 <p>Post raw (unencrypted) bytes to a topic.</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="n">result</span> <span class="o">=</span> <span class="n">space</span><span class="o">.</span><span class="n">post_message</span><span class="p">(</span><span class="s1">&#39;general&#39;</span><span class="p">,</span> <span class="s1">&#39;chat.text&#39;</span><span class="p">,</span> <span class="n">encrypted_bytes</span><span class="p">)</span>
+<p>Leave <code>prev_hash</code> out to append after the newest message, retrying if another writer gets in first. Pass a hash (or <code>None</code> for an empty topic) for compare-and-swap, which raises <code>ChainConflictError</code> instead of retrying. See <a href="../../how-to/send-messages/#appending-vs-compare-and-swap">Appending vs. compare-and-swap</a>.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="n">result</span> <span class="o">=</span> <span class="n">space</span><span class="o">.</span><span class="n">post_message</span><span class="p">(</span><span class="s1">'general'</span><span class="p">,</span> <span class="s1">'chat.text'</span><span class="p">,</span> <span class="n">encrypted_bytes</span><span class="p">)</span>
 <a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="nb">print</span><span class="p">(</span><span class="n">result</span><span class="o">.</span><span class="n">message_hash</span><span class="p">)</span>  <span class="c1"># M...</span>
 </code></pre></div>
-<h3 id="post_encrypted_messagetopic_id-msg_type-data-prev_hashnone-messagecreated"><code>post_encrypted_message(topic_id, msg_type, data, prev_hash=None) → MessageCreated</code><a class="headerlink" href="#post_encrypted_messagetopic_id-msg_type-data-prev_hashnone-messagecreated" title="Permanent link">&para;</a></h3>
+<h3 id="post_encrypted_messagetopic_id-msg_type-data-prev_hashappend-messagecreated"><code>post_encrypted_message(topic_id, msg_type, data, prev_hash=APPEND) → MessageCreated</code><a class="headerlink" href="#post_encrypted_messagetopic_id-msg_type-data-prev_hashappend-messagecreated" title="Permanent link">&para;</a></h3>
 <p>Encrypt <code>data</code> client-side with the topic key, then post it.</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="n">result</span> <span class="o">=</span> <span class="n">space</span><span class="o">.</span><span class="n">post_encrypted_message</span><span class="p">(</span><span class="s1">&#39;general&#39;</span><span class="p">,</span> <span class="s1">&#39;chat.text&#39;</span><span class="p">,</span> <span class="sa">b</span><span class="s1">&#39;Hello!&#39;</span><span class="p">)</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="n">result</span> <span class="o">=</span> <span class="n">space</span><span class="o">.</span><span class="n">post_encrypted_message</span><span class="p">(</span><span class="s1">'general'</span><span class="p">,</span> <span class="s1">'chat.text'</span><span class="p">,</span> <span class="sa">b</span><span class="s1">'Hello!'</span><span class="p">)</span>
 </code></pre></div>
 <h3 id="decrypt_message_datamsg-topic_id-bytes"><code>decrypt_message_data(msg, topic_id) → bytes</code><a class="headerlink" href="#decrypt_message_datamsg-topic_id-bytes" title="Permanent link">&para;</a></h3>
 <p>Decrypt the <code>data</code> field of a message returned by <code>get_messages</code>.</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="n">msgs</span> <span class="o">=</span> <span class="n">space</span><span class="o">.</span><span class="n">get_messages</span><span class="p">(</span><span class="s1">&#39;general&#39;</span><span class="p">)</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="n">msgs</span> <span class="o">=</span> <span class="n">space</span><span class="o">.</span><span class="n">get_messages</span><span class="p">(</span><span class="s1">'general'</span><span class="p">)</span>
 <a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="k">for</span> <span class="n">msg</span> <span class="ow">in</span> <span class="n">msgs</span><span class="p">:</span>
-<a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>    <span class="n">plaintext</span> <span class="o">=</span> <span class="n">space</span><span class="o">.</span><span class="n">decrypt_message_data</span><span class="p">(</span><span class="n">msg</span><span class="p">,</span> <span class="s1">&#39;general&#39;</span><span class="p">)</span>
+<a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a>    <span class="n">plaintext</span> <span class="o">=</span> <span class="n">space</span><span class="o">.</span><span class="n">decrypt_message_data</span><span class="p">(</span><span class="n">msg</span><span class="p">,</span> <span class="s1">'general'</span><span class="p">)</span>
 </code></pre></div>
 <h3 id="get_messagestopic_id-from_timestampnone-to_timestampnone-limit100-listmessage"><code>get_messages(topic_id, from_timestamp=None, to_timestamp=None, limit=100) → list[Message]</code><a class="headerlink" href="#get_messagestopic_id-from_timestampnone-to_timestampnone-limit100-listmessage" title="Permanent link">&para;</a></h3>
 <p>Retrieve messages from a topic. Results are ordered by <code>server_timestamp</code> ascending.</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="n">msgs</span> <span class="o">=</span> <span class="n">space</span><span class="o">.</span><span class="n">get_messages</span><span class="p">(</span><span class="s1">&#39;general&#39;</span><span class="p">,</span> <span class="n">limit</span><span class="o">=</span><span class="mi">50</span><span class="p">)</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="n">msgs</span> <span class="o">=</span> <span class="n">space</span><span class="o">.</span><span class="n">get_messages</span><span class="p">(</span><span class="s1">'general'</span><span class="p">,</span> <span class="n">limit</span><span class="o">=</span><span class="mi">50</span><span class="p">)</span>
 </code></pre></div>
 <h3 id="get_messagetopic_id-message_hash-use_cachetrue-message"><code>get_message(topic_id, message_hash, use_cache=True) → Message</code><a class="headerlink" href="#get_messagetopic_id-message_hash-use_cachetrue-message" title="Permanent link">&para;</a></h3>
 <p>Retrieve a single message by its hash.</p>
@@ -2684,15 +2685,15 @@
 <h2 id="state">State<a class="headerlink" href="#state" title="Permanent link">&para;</a></h2>
 <h3 id="get_plaintext_statepath-str"><code>get_plaintext_state(path) → str</code><a class="headerlink" href="#get_plaintext_statepath-str" title="Permanent link">&para;</a></h3>
 <p>Get the current value at a state path as a UTF-8 string.</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="n">profile</span> <span class="o">=</span> <span class="n">space</span><span class="o">.</span><span class="n">get_plaintext_state</span><span class="p">(</span><span class="s1">&#39;profiles/alice&#39;</span><span class="p">)</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="n">profile</span> <span class="o">=</span> <span class="n">space</span><span class="o">.</span><span class="n">get_plaintext_state</span><span class="p">(</span><span class="s1">'profiles/alice'</span><span class="p">)</span>
 </code></pre></div>
 <h3 id="get_encrypted_statepath-keynone-str"><code>get_encrypted_state(path, key=None) → str</code><a class="headerlink" href="#get_encrypted_statepath-keynone-str" title="Permanent link">&para;</a></h3>
 <p>Get and decrypt the value at a state path.</p>
-<h3 id="set_plaintext_statepath-data-prev_hashnone-messagecreated"><code>set_plaintext_state(path, data, prev_hash=None) → MessageCreated</code><a class="headerlink" href="#set_plaintext_statepath-data-prev_hashnone-messagecreated" title="Permanent link">&para;</a></h3>
+<h3 id="set_plaintext_statepath-data-prev_hashappend-messagecreated"><code>set_plaintext_state(path, data, prev_hash=APPEND) → MessageCreated</code><a class="headerlink" href="#set_plaintext_statepath-data-prev_hashappend-messagecreated" title="Permanent link">&para;</a></h3>
 <p>Write a UTF-8 string value to a state path.</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="n">space</span><span class="o">.</span><span class="n">set_plaintext_state</span><span class="p">(</span><span class="s1">&#39;profiles/alice&#39;</span><span class="p">,</span> <span class="s1">&#39;{&quot;name&quot;: &quot;Alice&quot;}&#39;</span><span class="p">)</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="n">space</span><span class="o">.</span><span class="n">set_plaintext_state</span><span class="p">(</span><span class="s1">'profiles/alice'</span><span class="p">,</span> <span class="s1">'{"name": "Alice"}'</span><span class="p">)</span>
 </code></pre></div>
-<h3 id="set_encrypted_statepath-data-prev_hashnone-keynone-messagecreated"><code>set_encrypted_state(path, data, prev_hash=None, key=None) → MessageCreated</code><a class="headerlink" href="#set_encrypted_statepath-data-prev_hashnone-keynone-messagecreated" title="Permanent link">&para;</a></h3>
+<h3 id="set_encrypted_statepath-data-prev_hashappend-keynone-messagecreated"><code>set_encrypted_state(path, data, prev_hash=APPEND, key=None) → MessageCreated</code><a class="headerlink" href="#set_encrypted_statepath-data-prev_hashappend-keynone-messagecreated" title="Permanent link">&para;</a></h3>
 <p>Encrypt and write a value to a state path.</p>
 <h3 id="get_state_historyfrom_timestampnone-to_timestampnone-limit100-listmessage"><code>get_state_history(from_timestamp=None, to_timestamp=None, limit=100) → list[Message]</code><a class="headerlink" href="#get_state_historyfrom_timestampnone-to_timestampnone-limit100-listmessage" title="Permanent link">&para;</a></h3>
 <p>Retrieve the full event log of state changes.</p>
@@ -2700,7 +2701,7 @@
 <h2 id="blobs">Blobs<a class="headerlink" href="#blobs" title="Permanent link">&para;</a></h2>
 <h3 id="encrypt_and_upload_blobdata-encryptedblobcreated"><code>encrypt_and_upload_blob(data) → EncryptedBlobCreated</code><a class="headerlink" href="#encrypt_and_upload_blobdata-encryptedblobcreated" title="Permanent link">&para;</a></h3>
 <p>Encrypt <code>data</code> with a random per-blob DEK and upload it. Returns <code>blob_id</code> and <code>dek</code>.</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="n">result</span> <span class="o">=</span> <span class="n">space</span><span class="o">.</span><span class="n">encrypt_and_upload_blob</span><span class="p">(</span><span class="nb">open</span><span class="p">(</span><span class="s1">&#39;photo.jpg&#39;</span><span class="p">,</span> <span class="s1">&#39;rb&#39;</span><span class="p">)</span><span class="o">.</span><span class="n">read</span><span class="p">())</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="n">result</span> <span class="o">=</span> <span class="n">space</span><span class="o">.</span><span class="n">encrypt_and_upload_blob</span><span class="p">(</span><span class="nb">open</span><span class="p">(</span><span class="s1">'photo.jpg'</span><span class="p">,</span> <span class="s1">'rb'</span><span class="p">)</span><span class="o">.</span><span class="n">read</span><span class="p">())</span>
 <a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a><span class="c1"># Save result.blob_id and result.dek — you need both to download</span>
 </code></pre></div>
 <h3 id="download_and_decrypt_blobblob_id-key-bytes"><code>download_and_decrypt_blob(blob_id, key) → bytes</code><a class="headerlink" href="#download_and_decrypt_blobblob_id-key-bytes" title="Permanent link">&para;</a></h3>
@@ -2788,7 +2789,11 @@
 </tr>
 <tr>
 <td><code>ChainError</code></td>
-<td>Message chain integrity check failed</td>
+<td>Message chain integrity check failed, or a post failed</td>
+</tr>
+<tr>
+<td><code>ChainConflictError</code></td>
+<td>Subclass of <code>ChainError</code>: another writer posted first (409). Raised for compare-and-swap writes, or after the append retries run out</td>
 </tr>
 <tr>
 <td><code>BlobError</code></td>
@@ -2803,9 +2808,9 @@
 <div class="highlight"><pre><span></span><code><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">reeeductio.exceptions</span><span class="w"> </span><span class="kn">import</span> <span class="n">NotFoundError</span><span class="p">,</span> <span class="n">ChainError</span>
 <a id="__codelineno-13-2" name="__codelineno-13-2" href="#__codelineno-13-2"></a>
 <a id="__codelineno-13-3" name="__codelineno-13-3" href="#__codelineno-13-3"></a><span class="k">try</span><span class="p">:</span>
-<a id="__codelineno-13-4" name="__codelineno-13-4" href="#__codelineno-13-4"></a>    <span class="n">data</span> <span class="o">=</span> <span class="n">space</span><span class="o">.</span><span class="n">get_plaintext_state</span><span class="p">(</span><span class="s1">&#39;profiles/alice&#39;</span><span class="p">)</span>
+<a id="__codelineno-13-4" name="__codelineno-13-4" href="#__codelineno-13-4"></a>    <span class="n">data</span> <span class="o">=</span> <span class="n">space</span><span class="o">.</span><span class="n">get_plaintext_state</span><span class="p">(</span><span class="s1">'profiles/alice'</span><span class="p">)</span>
 <a id="__codelineno-13-5" name="__codelineno-13-5" href="#__codelineno-13-5"></a><span class="k">except</span> <span class="n">NotFoundError</span><span class="p">:</span>
-<a id="__codelineno-13-6" name="__codelineno-13-6" href="#__codelineno-13-6"></a>    <span class="nb">print</span><span class="p">(</span><span class="s1">&#39;No profile yet&#39;</span><span class="p">)</span>
+<a id="__codelineno-13-6" name="__codelineno-13-6" href="#__codelineno-13-6"></a>    <span class="nb">print</span><span class="p">(</span><span class="s1">'No profile yet'</span><span class="p">)</span>
 </code></pre></div>
 <hr />
 <h2 id="models">Models<a class="headerlink" href="#models" title="Permanent link">&para;</a></h2>
@@ -2851,9 +2856,9 @@
 <a id="__codelineno-14-6" name="__codelineno-14-6" href="#__codelineno-14-6"></a>reeeductio-admin<span class="w"> </span>user<span class="w"> </span>add<span class="w"> </span>U...<span class="w">         </span><span class="c1"># Add a user</span>
 <a id="__codelineno-14-7" name="__codelineno-14-7" href="#__codelineno-14-7"></a>reeeductio-admin<span class="w"> </span>user<span class="w"> </span>assign-role<span class="w"> </span>U...<span class="w"> </span>--role<span class="w"> </span>member
 <a id="__codelineno-14-8" name="__codelineno-14-8" href="#__codelineno-14-8"></a>reeeductio-admin<span class="w"> </span>role<span class="w"> </span>create<span class="w"> </span>member
-<a id="__codelineno-14-9" name="__codelineno-14-9" href="#__codelineno-14-9"></a>reeeductio-admin<span class="w"> </span>role<span class="w"> </span>grant<span class="w"> </span>member<span class="w"> </span>--cap-id<span class="w"> </span>read-all<span class="w"> </span>--op<span class="w"> </span><span class="nb">read</span><span class="w"> </span>--path<span class="w"> </span><span class="s2">&quot;topics/{any}&quot;</span>
+<a id="__codelineno-14-9" name="__codelineno-14-9" href="#__codelineno-14-9"></a>reeeductio-admin<span class="w"> </span>role<span class="w"> </span>grant<span class="w"> </span>member<span class="w"> </span>--cap-id<span class="w"> </span>read-all<span class="w"> </span>--op<span class="w"> </span><span class="nb">read</span><span class="w"> </span>--path<span class="w"> </span><span class="s2">"topics/{any}"</span>
 <a id="__codelineno-14-10" name="__codelineno-14-10" href="#__codelineno-14-10"></a>reeeductio-admin<span class="w"> </span>tool<span class="w"> </span>add<span class="w"> </span>T...
-<a id="__codelineno-14-11" name="__codelineno-14-11" href="#__codelineno-14-11"></a>reeeductio-admin<span class="w"> </span>tool<span class="w"> </span>grant<span class="w"> </span>T...<span class="w"> </span>--cap-id<span class="w"> </span>post-alerts<span class="w"> </span>--op<span class="w"> </span>create<span class="w"> </span>--path<span class="w"> </span><span class="s2">&quot;topics/alerts/messages/{any}&quot;</span>
+<a id="__codelineno-14-11" name="__codelineno-14-11" href="#__codelineno-14-11"></a>reeeductio-admin<span class="w"> </span>tool<span class="w"> </span>grant<span class="w"> </span>T...<span class="w"> </span>--cap-id<span class="w"> </span>post-alerts<span class="w"> </span>--op<span class="w"> </span>create<span class="w"> </span>--path<span class="w"> </span><span class="s2">"topics/alerts/messages/{any}"</span>
 </code></pre></div>
 
 
@@ -2910,10 +2915,10 @@
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs", "navigation.sections", "navigation.top", "search.suggest", "search.highlight", "content.code.copy"], "search": "../../assets/javascripts/workers/search.2c215733.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs", "navigation.sections", "navigation.top", "search.suggest", "search.highlight", "content.code.copy"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
     
     
-      <script src="../../assets/javascripts/bundle.79ae519e.min.js"></script>
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
       
     
   </body>

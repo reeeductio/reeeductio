@@ -23,7 +23,7 @@
       
       
       <link rel="icon" href="../../assets/images/favicon.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.4">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.8.2">
     
     
       
@@ -31,10 +31,10 @@
       
     
     
-      <link rel="stylesheet" href="../../assets/stylesheets/main.484c7ddc.min.css">
+      <link rel="stylesheet" href="../../assets/stylesheets/main.57a0d79d.min.css">
       
         
-        <link rel="stylesheet" href="../../assets/stylesheets/palette.ab4e12ef.min.css">
+        <link rel="stylesheet" href="../../assets/stylesheets/palette.fb2fffe2.min.css">
       
       
 
@@ -1701,15 +1701,15 @@
 <a id="__codelineno-0-6" name="__codelineno-0-6" href="#__codelineno-0-6"></a>
 <a id="__codelineno-0-7" name="__codelineno-0-7" href="#__codelineno-0-7"></a><span class="n">user_id</span>  <span class="o">=</span> <span class="n">to_user_id</span><span class="p">(</span><span class="n">public_key</span><span class="p">)</span>   <span class="c1"># share this with the space creator</span>
 <a id="__codelineno-0-8" name="__codelineno-0-8" href="#__codelineno-0-8"></a><span class="n">space_id</span> <span class="o">=</span> <span class="n">to_space_id</span><span class="p">(</span><span class="n">public_key</span><span class="p">)</span>  <span class="c1"># their own space ID (for their private space)</span>
-<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="nb">print</span><span class="p">(</span><span class="s1">&#39;My user ID:&#39;</span><span class="p">,</span> <span class="n">user_id</span><span class="p">)</span>
+<a id="__codelineno-0-9" name="__codelineno-0-9" href="#__codelineno-0-9"></a><span class="nb">print</span><span class="p">(</span><span class="s1">'My user ID:'</span><span class="p">,</span> <span class="n">user_id</span><span class="p">)</span>
 </code></pre></div>
 </div>
 <div class="tabbed-block">
-<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">generateKeyPair</span><span class="p">,</span><span class="w"> </span><span class="nx">toUserId</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">&#39;reeeductio&#39;</span><span class="p">;</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">generateKeyPair</span><span class="p">,</span><span class="w"> </span><span class="nx">toUserId</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'reeeductio'</span><span class="p">;</span>
 <a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a>
 <a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="kd">const</span><span class="w"> </span><span class="nx">keyPair</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">generateKeyPair</span><span class="p">();</span>
 <a id="__codelineno-1-4" name="__codelineno-1-4" href="#__codelineno-1-4"></a><span class="kd">const</span><span class="w"> </span><span class="nx">userId</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">toUserId</span><span class="p">(</span><span class="nx">keyPair</span><span class="p">.</span><span class="nx">publicKey</span><span class="p">);</span>
-<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="nx">console</span><span class="p">.</span><span class="nx">log</span><span class="p">(</span><span class="s1">&#39;My user ID:&#39;</span><span class="p">,</span><span class="w"> </span><span class="nx">userId</span><span class="p">);</span><span class="w">  </span><span class="c1">// share this with the space creator</span>
+<a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="nx">console</span><span class="p">.</span><span class="nx">log</span><span class="p">(</span><span class="s1">'My user ID:'</span><span class="p">,</span><span class="w"> </span><span class="nx">userId</span><span class="p">);</span><span class="w">  </span><span class="c1">// share this with the space creator</span>
 </code></pre></div>
 </div>
 </div>
@@ -1722,15 +1722,15 @@
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">reeeductio</span><span class="w"> </span><span class="kn">import</span> <span class="n">Space</span>
 <a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>
 <a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="n">space</span> <span class="o">=</span> <span class="n">Space</span><span class="p">(</span>
-<a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>    <span class="n">space_id</span><span class="o">=</span><span class="s1">&#39;S...&#39;</span><span class="p">,</span>
-<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a>    <span class="n">member_id</span><span class="o">=</span><span class="s1">&#39;U...&#39;</span><span class="p">,</span>   <span class="c1"># your own user ID</span>
+<a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>    <span class="n">space_id</span><span class="o">=</span><span class="s1">'S...'</span><span class="p">,</span>
+<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a>    <span class="n">member_id</span><span class="o">=</span><span class="s1">'U...'</span><span class="p">,</span>   <span class="c1"># your own user ID</span>
 <a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a>    <span class="n">private_key</span><span class="o">=...</span><span class="p">,</span>
 <a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a>    <span class="n">symmetric_root</span><span class="o">=...</span><span class="p">,</span>
-<a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a>    <span class="n">base_url</span><span class="o">=</span><span class="s1">&#39;http://localhost:8000&#39;</span><span class="p">,</span>
+<a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a>    <span class="n">base_url</span><span class="o">=</span><span class="s1">'http://localhost:8000'</span><span class="p">,</span>
 <a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a><span class="p">)</span>
 <a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a>
 <a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a><span class="c1"># Add the new user</span>
-<a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a><span class="n">space</span><span class="o">.</span><span class="n">add_user</span><span class="p">(</span><span class="s1">&#39;U...&#39;</span><span class="p">)</span>   <span class="c1"># their user ID</span>
+<a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a><span class="n">space</span><span class="o">.</span><span class="n">add_user</span><span class="p">(</span><span class="s1">'U...'</span><span class="p">)</span>   <span class="c1"># their user ID</span>
 </code></pre></div>
 </div>
 <div class="tabbed-block">
@@ -1752,20 +1752,20 @@
 <div class="tabbed-set tabbed-alternate" data-tabs="3:2"><input checked="checked" id="__tabbed_3_1" name="__tabbed_3" type="radio" /><input id="__tabbed_3_2" name="__tabbed_3" type="radio" /><div class="tabbed-labels"><label for="__tabbed_3_1">Python</label><label for="__tabbed_3_2">CLI</label></div>
 <div class="tabbed-content">
 <div class="tabbed-block">
-<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="c1"># First create the role if it doesn&#39;t exist yet</span>
-<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="n">space</span><span class="o">.</span><span class="n">create_role</span><span class="p">(</span><span class="s1">&#39;member&#39;</span><span class="p">)</span>
-<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">&#39;member&#39;</span><span class="p">,</span> <span class="s1">&#39;read-topics&#39;</span><span class="p">,</span> <span class="p">{</span><span class="s1">&#39;op&#39;</span><span class="p">:</span> <span class="s1">&#39;read&#39;</span><span class="p">,</span> <span class="s1">&#39;path&#39;</span><span class="p">:</span> <span class="s1">&#39;topics/</span><span class="si">{any}</span><span class="s1">&#39;</span><span class="p">})</span>
-<a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">&#39;member&#39;</span><span class="p">,</span> <span class="s1">&#39;post-topics&#39;</span><span class="p">,</span> <span class="p">{</span><span class="s1">&#39;op&#39;</span><span class="p">:</span> <span class="s1">&#39;create&#39;</span><span class="p">,</span> <span class="s1">&#39;path&#39;</span><span class="p">:</span> <span class="s1">&#39;topics/</span><span class="si">{any}</span><span class="s1">/messages/</span><span class="si">{any}</span><span class="s1">&#39;</span><span class="p">})</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="c1"># First create the role if it doesn't exist yet</span>
+<a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a><span class="n">space</span><span class="o">.</span><span class="n">create_role</span><span class="p">(</span><span class="s1">'member'</span><span class="p">)</span>
+<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">'member'</span><span class="p">,</span> <span class="s1">'read-topics'</span><span class="p">,</span> <span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'read'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'topics/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">})</span>
+<a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">'member'</span><span class="p">,</span> <span class="s1">'post-topics'</span><span class="p">,</span> <span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'create'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'topics/</span><span class="si">{any}</span><span class="s1">/messages/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">})</span>
 <a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>
 <a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a><span class="c1"># Then assign it</span>
-<a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a><span class="n">space</span><span class="o">.</span><span class="n">assign_role_to_user</span><span class="p">(</span><span class="s1">&#39;U...&#39;</span><span class="p">,</span> <span class="s1">&#39;member&#39;</span><span class="p">)</span>
+<a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a><span class="n">space</span><span class="o">.</span><span class="n">assign_role_to_user</span><span class="p">(</span><span class="s1">'U...'</span><span class="p">,</span> <span class="s1">'member'</span><span class="p">)</span>
 </code></pre></div>
 </div>
 <div class="tabbed-block">
 <div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="c1"># Create role and grant capabilities</span>
 <a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>reeeductio-admin<span class="w"> </span>role<span class="w"> </span>create<span class="w"> </span>member
-<a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>reeeductio-admin<span class="w"> </span>role<span class="w"> </span>grant<span class="w"> </span>member<span class="w"> </span>--cap-id<span class="w"> </span>read-topics<span class="w"> </span>--op<span class="w"> </span><span class="nb">read</span><span class="w"> </span>--path<span class="w"> </span><span class="s2">&quot;topics/{any}&quot;</span>
-<a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>reeeductio-admin<span class="w"> </span>role<span class="w"> </span>grant<span class="w"> </span>member<span class="w"> </span>--cap-id<span class="w"> </span>post-topics<span class="w"> </span>--op<span class="w"> </span>create<span class="w"> </span>--path<span class="w"> </span><span class="s2">&quot;topics/{any}/messages/{any}&quot;</span>
+<a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a>reeeductio-admin<span class="w"> </span>role<span class="w"> </span>grant<span class="w"> </span>member<span class="w"> </span>--cap-id<span class="w"> </span>read-topics<span class="w"> </span>--op<span class="w"> </span><span class="nb">read</span><span class="w"> </span>--path<span class="w"> </span><span class="s2">"topics/{any}"</span>
+<a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a>reeeductio-admin<span class="w"> </span>role<span class="w"> </span>grant<span class="w"> </span>member<span class="w"> </span>--cap-id<span class="w"> </span>post-topics<span class="w"> </span>--op<span class="w"> </span>create<span class="w"> </span>--path<span class="w"> </span><span class="s2">"topics/{any}/messages/{any}"</span>
 <a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a>
 <a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a><span class="c1"># Assign to user</span>
 <a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a>reeeductio-admin<span class="w"> </span>user<span class="w"> </span>assign-role<span class="w"> </span>U...<span class="w"> </span>--role<span class="w"> </span>member
@@ -1781,25 +1781,25 @@
 <div class="highlight"><pre><span></span><code><a id="__codelineno-6-1" name="__codelineno-6-1" href="#__codelineno-6-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">reeeductio</span><span class="w"> </span><span class="kn">import</span> <span class="n">Space</span>
 <a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a>
 <a id="__codelineno-6-3" name="__codelineno-6-3" href="#__codelineno-6-3"></a><span class="n">space</span> <span class="o">=</span> <span class="n">Space</span><span class="p">(</span>
-<a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a>    <span class="n">space_id</span><span class="o">=</span><span class="s1">&#39;S...&#39;</span><span class="p">,</span>          <span class="c1"># provided by the space creator</span>
-<a id="__codelineno-6-5" name="__codelineno-6-5" href="#__codelineno-6-5"></a>    <span class="n">member_id</span><span class="o">=</span><span class="s1">&#39;U...&#39;</span><span class="p">,</span>         <span class="c1"># their own user ID</span>
+<a id="__codelineno-6-4" name="__codelineno-6-4" href="#__codelineno-6-4"></a>    <span class="n">space_id</span><span class="o">=</span><span class="s1">'S...'</span><span class="p">,</span>          <span class="c1"># provided by the space creator</span>
+<a id="__codelineno-6-5" name="__codelineno-6-5" href="#__codelineno-6-5"></a>    <span class="n">member_id</span><span class="o">=</span><span class="s1">'U...'</span><span class="p">,</span>         <span class="c1"># their own user ID</span>
 <a id="__codelineno-6-6" name="__codelineno-6-6" href="#__codelineno-6-6"></a>    <span class="n">private_key</span><span class="o">=...</span><span class="p">,</span>          <span class="c1"># their own private key</span>
 <a id="__codelineno-6-7" name="__codelineno-6-7" href="#__codelineno-6-7"></a>    <span class="n">symmetric_root</span><span class="o">=...</span><span class="p">,</span>       <span class="c1"># shared by the space creator</span>
-<a id="__codelineno-6-8" name="__codelineno-6-8" href="#__codelineno-6-8"></a>    <span class="n">base_url</span><span class="o">=</span><span class="s1">&#39;http://localhost:8000&#39;</span><span class="p">,</span>
+<a id="__codelineno-6-8" name="__codelineno-6-8" href="#__codelineno-6-8"></a>    <span class="n">base_url</span><span class="o">=</span><span class="s1">'http://localhost:8000'</span><span class="p">,</span>
 <a id="__codelineno-6-9" name="__codelineno-6-9" href="#__codelineno-6-9"></a><span class="p">)</span>
-<a id="__codelineno-6-10" name="__codelineno-6-10" href="#__codelineno-6-10"></a><span class="n">msgs</span> <span class="o">=</span> <span class="n">space</span><span class="o">.</span><span class="n">get_messages</span><span class="p">(</span><span class="s1">&#39;general&#39;</span><span class="p">)</span>
+<a id="__codelineno-6-10" name="__codelineno-6-10" href="#__codelineno-6-10"></a><span class="n">msgs</span> <span class="o">=</span> <span class="n">space</span><span class="o">.</span><span class="n">get_messages</span><span class="p">(</span><span class="s1">'general'</span><span class="p">)</span>
 </code></pre></div>
 </div>
 <div class="tabbed-block">
-<div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">Space</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">&#39;reeeductio&#39;</span><span class="p">;</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">Space</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'reeeductio'</span><span class="p">;</span>
 <a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a>
 <a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="kd">const</span><span class="w"> </span><span class="nx">space</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">Space</span><span class="p">({</span>
-<a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a><span class="w">  </span><span class="nx">spaceId</span><span class="o">:</span><span class="w"> </span><span class="s1">&#39;S...&#39;</span><span class="p">,</span><span class="w">          </span><span class="c1">// provided by the space creator</span>
+<a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a><span class="w">  </span><span class="nx">spaceId</span><span class="o">:</span><span class="w"> </span><span class="s1">'S...'</span><span class="p">,</span><span class="w">          </span><span class="c1">// provided by the space creator</span>
 <a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a><span class="w">  </span><span class="nx">keyPair</span><span class="p">,</span><span class="w">                  </span><span class="c1">// their own key pair</span>
 <a id="__codelineno-7-6" name="__codelineno-7-6" href="#__codelineno-7-6"></a><span class="w">  </span><span class="nx">symmetricRoot</span><span class="p">,</span><span class="w">            </span><span class="c1">// shared by the space creator</span>
-<a id="__codelineno-7-7" name="__codelineno-7-7" href="#__codelineno-7-7"></a><span class="w">  </span><span class="nx">baseUrl</span><span class="o">:</span><span class="w"> </span><span class="s1">&#39;http://localhost:8000&#39;</span><span class="p">,</span>
+<a id="__codelineno-7-7" name="__codelineno-7-7" href="#__codelineno-7-7"></a><span class="w">  </span><span class="nx">baseUrl</span><span class="o">:</span><span class="w"> </span><span class="s1">'http://localhost:8000'</span><span class="p">,</span>
 <a id="__codelineno-7-8" name="__codelineno-7-8" href="#__codelineno-7-8"></a><span class="p">});</span>
-<a id="__codelineno-7-9" name="__codelineno-7-9" href="#__codelineno-7-9"></a><span class="kd">const</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">messages</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">space</span><span class="p">.</span><span class="nx">getMessages</span><span class="p">(</span><span class="s1">&#39;general&#39;</span><span class="p">);</span>
+<a id="__codelineno-7-9" name="__codelineno-7-9" href="#__codelineno-7-9"></a><span class="kd">const</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">messages</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">space</span><span class="p">.</span><span class="nx">getMessages</span><span class="p">(</span><span class="s1">'general'</span><span class="p">);</span>
 </code></pre></div>
 </div>
 </div>
@@ -1810,7 +1810,7 @@
 <div class="tabbed-content">
 <div class="tabbed-block">
 <div class="highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="c1"># Set their auth entry to empty (marks as removed)</span>
-<a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="n">space</span><span class="o">.</span><span class="n">set_plaintext_state</span><span class="p">(</span><span class="sa">f</span><span class="s1">&#39;auth/users/</span><span class="si">{</span><span class="n">user_id</span><span class="si">}</span><span class="s1">&#39;</span><span class="p">,</span> <span class="s1">&#39;&#39;</span><span class="p">)</span>
+<a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="n">space</span><span class="o">.</span><span class="n">set_plaintext_state</span><span class="p">(</span><span class="sa">f</span><span class="s1">'auth/users/</span><span class="si">{</span><span class="n">user_id</span><span class="si">}</span><span class="s1">'</span><span class="p">,</span> <span class="s1">''</span><span class="p">)</span>
 </code></pre></div>
 </div>
 <div class="tabbed-block">
@@ -1829,9 +1829,9 @@
 <div class="tabbed-content">
 <div class="tabbed-block">
 <div class="highlight"><pre><span></span><code><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_user</span><span class="p">(</span>
-<a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a>    <span class="n">user_id</span><span class="o">=</span><span class="s1">&#39;U...&#39;</span><span class="p">,</span>
-<a id="__codelineno-10-3" name="__codelineno-10-3" href="#__codelineno-10-3"></a>    <span class="n">cap_id</span><span class="o">=</span><span class="s1">&#39;read-audit-log&#39;</span><span class="p">,</span>
-<a id="__codelineno-10-4" name="__codelineno-10-4" href="#__codelineno-10-4"></a>    <span class="n">capability</span><span class="o">=</span><span class="p">{</span><span class="s1">&#39;op&#39;</span><span class="p">:</span> <span class="s1">&#39;read&#39;</span><span class="p">,</span> <span class="s1">&#39;path&#39;</span><span class="p">:</span> <span class="s1">&#39;topics/audit-log&#39;</span><span class="p">},</span>
+<a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a>    <span class="n">user_id</span><span class="o">=</span><span class="s1">'U...'</span><span class="p">,</span>
+<a id="__codelineno-10-3" name="__codelineno-10-3" href="#__codelineno-10-3"></a>    <span class="n">cap_id</span><span class="o">=</span><span class="s1">'read-audit-log'</span><span class="p">,</span>
+<a id="__codelineno-10-4" name="__codelineno-10-4" href="#__codelineno-10-4"></a>    <span class="n">capability</span><span class="o">=</span><span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'read'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'topics/audit-log'</span><span class="p">},</span>
 <a id="__codelineno-10-5" name="__codelineno-10-5" href="#__codelineno-10-5"></a><span class="p">)</span>
 </code></pre></div>
 </div>
@@ -1839,7 +1839,7 @@
 <div class="highlight"><pre><span></span><code><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a>reeeductio-admin<span class="w"> </span>user<span class="w"> </span>grant<span class="w"> </span>U...<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a><span class="w">    </span>--cap-id<span class="w"> </span>read-audit-log<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-11-3" name="__codelineno-11-3" href="#__codelineno-11-3"></a><span class="w">    </span>--op<span class="w"> </span><span class="nb">read</span><span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-11-4" name="__codelineno-11-4" href="#__codelineno-11-4"></a><span class="w">    </span>--path<span class="w"> </span><span class="s2">&quot;topics/audit-log&quot;</span>
+<a id="__codelineno-11-4" name="__codelineno-11-4" href="#__codelineno-11-4"></a><span class="w">    </span>--path<span class="w"> </span><span class="s2">"topics/audit-log"</span>
 </code></pre></div>
 </div>
 </div>
@@ -1905,10 +1905,10 @@
     
       
       
-      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs", "navigation.sections", "navigation.top", "search.suggest", "search.highlight", "content.code.copy"], "search": "../../assets/javascripts/workers/search.2c215733.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+      <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs", "navigation.sections", "navigation.top", "search.suggest", "search.highlight", "content.code.copy"], "search": "../../assets/javascripts/workers/search.a7633da7.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
     
     
-      <script src="../../assets/javascripts/bundle.79ae519e.min.js"></script>
+      <script src="../../assets/javascripts/bundle.a5f9d56c.min.js"></script>
       
     
   </body>
