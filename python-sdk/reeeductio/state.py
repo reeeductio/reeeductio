@@ -2,90 +2,21 @@
 State management helpers for reeeductio.
 
 State is stored as messages in the "state" topic with paths in the type field.
-This module provides helpers for reading and writing state.
+This module provides helpers for writing state and reading its history.
+
+There is deliberately no helper for reading the current value at a path:
+the server's answer can't be trusted on its own. Read state through
+Space.sync_state() / AsyncSpace.sync_state(), which replay the verified
+state chain and check that each change was allowed.
 """
 
 from __future__ import annotations
 
 import httpx
 
-from .exceptions import NotFoundError, ValidationError
+from .exceptions import ValidationError
 from .messages import post_message, post_message_async, verify_message
-from .models import Message, MessageCreated, MessageList
-
-
-def get_state(
-    client: httpx.Client,
-    space_id: str,
-    path: str,
-) -> Message:
-    """
-    Get current state value at path.
-
-    The server computes this by replaying state messages to find the latest value.
-
-    Args:
-        client: Authenticated httpx client
-        space_id: Typed space identifier
-        path: State path (e.g., "auth/users/U_abc123", "profiles/alice")
-
-    Returns:
-        Message containing the current state at this path
-
-    Raises:
-        NotFoundError: If no state exists at this path
-        ChainError: If the message isn't the state at this path, or its hash is wrong
-        SignatureError: If the message's signature is invalid
-        ValidationError: If request fails
-    """
-    try:
-        response = client.get(f"/spaces/{space_id}/state/{path}")
-        response.raise_for_status()
-        message = Message(**response.json())
-    except httpx.HTTPStatusError as e:
-        if e.response.status_code == 404:
-            raise NotFoundError(f"No state found at path: {path}") from e
-        raise ValidationError(f"Failed to get state: {e.response.text}") from e
-    except Exception as e:
-        raise ValidationError(f"Failed to get state: {e}") from e
-    verify_message(space_id, message, topic_id="state", msg_type=path)
-    return message
-
-
-async def get_state_async(
-    client: httpx.AsyncClient,
-    space_id: str,
-    path: str,
-) -> Message:
-    """
-    Async version of get_state.
-
-    Args:
-        client: Authenticated async httpx client
-        space_id: Typed space identifier
-        path: State path
-
-    Returns:
-        Message containing the current state at this path
-
-    Raises:
-        NotFoundError: If no state exists at this path
-        ChainError: If the message isn't the state at this path, or its hash is wrong
-        SignatureError: If the message's signature is invalid
-        ValidationError: If request fails
-    """
-    try:
-        response = await client.get(f"/spaces/{space_id}/state/{path}")
-        response.raise_for_status()
-        message = Message(**response.json())
-    except httpx.HTTPStatusError as e:
-        if e.response.status_code == 404:
-            raise NotFoundError(f"No state found at path: {path}") from e
-        raise ValidationError(f"Failed to get state: {e.response.text}") from e
-    except Exception as e:
-        raise ValidationError(f"Failed to get state: {e}") from e
-    verify_message(space_id, message, topic_id="state", msg_type=path)
-    return message
+from .models import Message, MessageCreated
 
 
 def set_state(
