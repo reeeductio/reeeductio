@@ -49,7 +49,7 @@ The data store now checks signatures on read, in both SDKs:
 - An optional `expected_signer` / `expectedSigner` on the data getters. User-private reads always require that the caller signed the entry.
 - Tests: [test_data_verification.py](../python-sdk/tests/test_data_verification.py) and [kvdata.test.ts](../typescript-sdk/src/__tests__/kvdata.test.ts).
 
-**This alone doesn't stop the data swap attack.** A server can sign account B's ciphertext as a new entry at `accounts/A` with a keypair it made itself. It's only caught where the caller passes `expected_signer`. Step 2 below is the real fix. Keep the signature check anyway: it is the base that step 3 (chain of trust) builds on.
+**This alone doesn't stop the data swap attack.** A server can sign account B's ciphertext as a new entry at `accounts/A` with a keypair it made itself. It's only caught where the caller passes `expected_signer`. Step 2 below (now done) fixes it for encrypted data. Keep the signature check anyway: it is the base that step 3 (chain of trust) builds on.
 
 ## Plan
 
@@ -65,11 +65,15 @@ Tests: [test_message_verification.py](../python-sdk/tests/test_message_verificat
 - Verify messages before writing them to the local store.
 - Error type: `ChainError` for hash and chain failures, `SignatureError` for signature failures.
 
-### Step 2: bind every ciphertext with AAD (both SDKs)
+### Step 2: bind every ciphertext with AAD (both SDKs) — done 2026-11-27
+
+Built as `message_aad` / `messageAad` and `data_aad` / `dataAad` in each SDK's crypto module. Tests: [test_aad_binding.py](../python-sdk/tests/test_aad_binding.py) and [aadBinding.test.ts](../typescript-sdk/src/__tests__/aadBinding.test.ts), which include a format vector shared by both SDKs. Change from the table below: state uses the message AAD (topic `state`, path as the type) instead of a separate state label, since state messages are just messages. The OPAQUE credential wrap is unchanged. Each user's wrap key comes from their own password, so swapped blobs can't decrypt.
+
+**Not yet done:** wipe and re-import the Absurd Music space. Its existing ciphertexts won't decrypt with the new SDKs.
 
 The server holds no symmetric keys, so a ciphertext tied to its context can't be moved or re-signed by the server. This is the real fix for every piece of encrypted content: data, state and messages.
 
-Suggested AAD strings. The leading label separates the cases and gives room for future versions:
+AAD strings as planned. The leading label separates the cases and gives room for future versions:
 
 | Content | AAD |
 |---|---|

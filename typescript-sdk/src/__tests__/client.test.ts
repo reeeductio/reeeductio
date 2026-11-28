@@ -10,6 +10,7 @@ import {
   deriveKey,
   encryptAesGcm,
   decryptAesGcm,
+  dataAad,
 } from '../crypto.js';
 import { ChainError, ChainConflictError } from '../exceptions.js';
 import { computeDataSignature } from '../kvdata.js';
@@ -237,7 +238,7 @@ describe('Space', () => {
       const symmetricRoot = new Uint8Array(32).fill(42);
       const customKey = new Uint8Array(32).fill(9);
       const plaintext = new Uint8Array([1, 2, 3, 4]);
-      const encrypted = encryptAesGcm(plaintext, customKey);
+      const encrypted = encryptAesGcm(plaintext, customKey, dataAad(spaceId, 'some/path', toUserId(keyPair.publicKey)));
       const signature = await computeDataSignature(spaceId, 'some/path', encrypted, 123, keyPair.privateKey);
       const entry = {
         data: encodeBase64(encrypted),
@@ -285,7 +286,7 @@ describe('Space', () => {
       const body = JSON.parse(sentBody!);
       const stored = decodeBase64(body.data);
       // Must decrypt with the custom key, not the space data key
-      expect(decryptAesGcm(stored, customKey)).toEqual(plaintext);
+      expect(decryptAesGcm(stored, customKey, dataAad(spaceId, 'some/path', toUserId(keyPair.publicKey)))).toEqual(plaintext);
     });
 
     it('user data round trips through the user namespace path', async () => {
@@ -317,7 +318,7 @@ describe('Space', () => {
       await space.setEncryptedUserData('notes', plaintext);
       expect(putUrl).toContain(`/data/user/${userId}/notes`);
       // Stored ciphertext must decrypt with the user data key only
-      expect(decryptAesGcm(stored!, space.userDataKey!)).toEqual(plaintext);
+      expect(decryptAesGcm(stored!, space.userDataKey!, dataAad(spaceId, `user/${userId}/notes`, userId))).toEqual(plaintext);
 
       const result = await space.getEncryptedUserData('notes');
       expect(result).toEqual(plaintext);

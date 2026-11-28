@@ -24,7 +24,15 @@ from websockets.asyncio.client import ClientConnection
 
 from . import blobs, kvdata, messages, state
 from .auth import AsyncAuthSession, AuthSession
-from .crypto import Ed25519KeyPair, decrypt_aes_gcm, encrypt_aes_gcm, derive_key, generate_keypair
+from .crypto import (
+    Ed25519KeyPair,
+    data_aad,
+    decrypt_aes_gcm,
+    derive_key,
+    encrypt_aes_gcm,
+    generate_keypair,
+    message_aad,
+)
 from .exceptions import AuthenticationError, ChainConflictError, ChainError, NotFoundError, StreamError, ValidationError
 from .messages import validate_message_chain_with_anchor, verify_message
 from .local_store import LocalMessageStore
@@ -280,7 +288,11 @@ class Space:
         encrypted_bytes = base64.b64decode(encrypted_b64)
 
         # Decrypt using provided key or fall back to state key
-        plaintext_bytes = decrypt_aes_gcm(encrypted_bytes, key if key is not None else self.state_key)
+        plaintext_bytes = decrypt_aes_gcm(
+            encrypted_bytes,
+            key if key is not None else self.state_key,
+            message_aad(self.space_id, "state", path, message.sender),
+        )
 
         # Convert to string
         return plaintext_bytes.decode("utf-8")
@@ -329,7 +341,11 @@ class Space:
         plaintext_bytes = data.encode("utf-8")
 
         # Encrypt using provided key or fall back to state key
-        encrypted_bytes = encrypt_aes_gcm(plaintext_bytes, key if key is not None else self.state_key)
+        encrypted_bytes = encrypt_aes_gcm(
+            plaintext_bytes,
+            key if key is not None else self.state_key,
+            message_aad(self.space_id, "state", path, self.member_id),
+        )
 
         # Pass encrypted bytes directly; post_message will base64-encode them
         return self._set_state(path, encrypted_bytes, prev_hash)
@@ -756,7 +772,7 @@ class Space:
             MessageCreated with message_hash and server_timestamp
         """
         topic_key = self.derive_topic_key(topic_id)
-        encrypted = encrypt_aes_gcm(data, topic_key)
+        encrypted = encrypt_aes_gcm(data, topic_key, message_aad(self.space_id, topic_id, msg_type, self.member_id))
         return self.post_message(topic_id, msg_type, encrypted, prev_hash)
 
     def decrypt_message_data(self, msg: Message, topic_id: str) -> bytes:
@@ -773,7 +789,9 @@ class Space:
             Decrypted plaintext bytes
         """
         topic_key = self.derive_topic_key(topic_id)
-        return messages.decrypt_message_data(msg, topic_key)
+        return messages.decrypt_message_data(
+            msg, topic_key, message_aad(self.space_id, topic_id, msg.type, msg.sender)
+        )
 
     # ============================================================
     # Blob Management
@@ -907,7 +925,11 @@ class Space:
         encrypted_bytes = base64.b64decode(entry.data)
 
         # Decrypt using provided key or fall back to data key
-        return decrypt_aes_gcm(encrypted_bytes, key if key is not None else self.data_key)
+        return decrypt_aes_gcm(
+            encrypted_bytes,
+            key if key is not None else self.data_key,
+            data_aad(self.space_id, path, entry.signed_by),
+        )
 
     def set_plaintext_data(self, path: str, data: bytes) -> int:
         """
@@ -940,7 +962,7 @@ class Space:
             Timestamp when the data was signed (milliseconds)
         """
         # Encrypt using provided key or fall back to data key
-        encrypted_bytes = encrypt_aes_gcm(data, key if key is not None else self.data_key)
+        encrypted_bytes = encrypt_aes_gcm(data, key if key is not None else self.data_key, data_aad(self.space_id, path, self.member_id))
 
         return self._set_data(path, encrypted_bytes)
 
@@ -2573,7 +2595,7 @@ class AsyncSpace:
             MessageCreated with message_hash and server_timestamp
         """
         topic_key = self.derive_topic_key(topic_id)
-        encrypted = encrypt_aes_gcm(data, topic_key)
+        encrypted = encrypt_aes_gcm(data, topic_key, message_aad(self.space_id, topic_id, msg_type, self.member_id))
         return await self.post_message(topic_id, msg_type, encrypted, prev_hash)
 
     def decrypt_message_data(self, msg: Message, topic_id: str) -> bytes:
@@ -2590,7 +2612,9 @@ class AsyncSpace:
             Decrypted plaintext bytes
         """
         topic_key = self.derive_topic_key(topic_id)
-        return messages.decrypt_message_data(msg, topic_key)
+        return messages.decrypt_message_data(
+            msg, topic_key, message_aad(self.space_id, topic_id, msg.type, msg.sender)
+        )
 
     # ============================================================
     # Async State Operations
@@ -2629,7 +2653,11 @@ class AsyncSpace:
             return ""
 
         encrypted_bytes = base64.b64decode(encrypted_b64)
-        plaintext_bytes = decrypt_aes_gcm(encrypted_bytes, key if key is not None else self.state_key)
+        plaintext_bytes = decrypt_aes_gcm(
+            encrypted_bytes,
+            key if key is not None else self.state_key,
+            message_aad(self.space_id, "state", path, message.sender),
+        )
         return plaintext_bytes.decode("utf-8")
 
     async def set_plaintext_state(self, path: str, data: str, prev_hash: PrevHash = APPEND) -> MessageCreated:
@@ -2665,7 +2693,11 @@ class AsyncSpace:
             MessageCreated with message_hash and server_timestamp
         """
         plaintext_bytes = data.encode("utf-8")
-        encrypted_bytes = encrypt_aes_gcm(plaintext_bytes, key if key is not None else self.state_key)
+        encrypted_bytes = encrypt_aes_gcm(
+            plaintext_bytes,
+            key if key is not None else self.state_key,
+            message_aad(self.space_id, "state", path, self.member_id),
+        )
         return await self._set_state(path, encrypted_bytes, prev_hash)
 
     async def _set_state(self, path: str, data: bytes, prev_hash: PrevHash = APPEND) -> MessageCreated:
@@ -2819,7 +2851,11 @@ class AsyncSpace:
         client = await self.get_client()
         entry = await kvdata.get_data_async(client, self.space_id, path, expected_signer)
         encrypted_bytes = base64.b64decode(entry.data)
-        return decrypt_aes_gcm(encrypted_bytes, key if key is not None else self.data_key)
+        return decrypt_aes_gcm(
+            encrypted_bytes,
+            key if key is not None else self.data_key,
+            data_aad(self.space_id, path, entry.signed_by),
+        )
 
     async def set_plaintext_data(self, path: str, data: bytes) -> int:
         """Set plaintext data value at path."""
@@ -2834,7 +2870,7 @@ class AsyncSpace:
             data: Plaintext data bytes to encrypt and store
             key: Encryption key. Defaults to self.data_key if not provided.
         """
-        encrypted_bytes = encrypt_aes_gcm(data, key if key is not None else self.data_key)
+        encrypted_bytes = encrypt_aes_gcm(data, key if key is not None else self.data_key, data_aad(self.space_id, path, self.member_id))
         return await self._set_data(path, encrypted_bytes)
 
     async def get_encrypted_user_data(self, path: str) -> bytes:

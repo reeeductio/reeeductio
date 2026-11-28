@@ -10,6 +10,8 @@ import {
   deriveKey,
   encryptAesGcm,
   decryptAesGcm,
+  messageAad,
+  dataAad,
   decodeBase64,
   toUserId,
   toToolId,
@@ -226,7 +228,11 @@ export class Space {
     const encryptedBytes = decodeBase64(message.data);
 
     // Decrypt using state key
-    const plaintextBytes = decryptAesGcm(encryptedBytes, this.stateKey);
+    const plaintextBytes = decryptAesGcm(
+      encryptedBytes,
+      this.stateKey,
+      messageAad(this.spaceId, 'state', path, message.sender)
+    );
 
     return plaintextBytes;
   }
@@ -265,7 +271,7 @@ export class Space {
     prevHash?: string | null
   ): Promise<MessageCreated> {
     // Encrypt using state key
-    const encryptedBytes = encryptAesGcm(data, this.stateKey);
+    const encryptedBytes = encryptAesGcm(data, this.stateKey, messageAad(this.spaceId, 'state', path, this.getUserId()));
 
     // Pass encrypted bytes directly - postMessage handles base64 encoding
     return this._setState(path, encryptedBytes, prevHash);
@@ -632,7 +638,7 @@ export class Space {
     prevHash?: string | null
   ): Promise<MessageCreated> {
     const topicKey = this.deriveTopicKey(topicId);
-    const encrypted = encryptAesGcm(plaintext, topicKey);
+    const encrypted = encryptAesGcm(plaintext, topicKey, messageAad(this.spaceId, topicId, msgType, this.getUserId()));
     return this.postMessage(topicId, msgType, encrypted, prevHash);
   }
 
@@ -648,7 +654,7 @@ export class Space {
   decryptMessageData(msg: Message, topicId: string): Uint8Array {
     const topicKey = this.deriveTopicKey(topicId);
     const encryptedBytes = decodeBase64(msg.data);
-    return decryptAesGcm(encryptedBytes, topicKey);
+    return decryptAesGcm(encryptedBytes, topicKey, messageAad(this.spaceId, topicId, msg.type, msg.sender));
   }
 
   // ============================================================
@@ -748,7 +754,7 @@ export class Space {
     const token = await this.auth.getToken();
     const entry = await getData(this.fetchFn, this.baseUrl, token, this.spaceId, path, expectedSigner);
     const encryptedBytes = decodeBase64(entry.data);
-    return decryptAesGcm(encryptedBytes, key ?? this.dataKey);
+    return decryptAesGcm(encryptedBytes, key ?? this.dataKey, dataAad(this.spaceId, path, entry.signed_by));
   }
 
   /**
@@ -781,7 +787,7 @@ export class Space {
    * @returns DataSetResponse with path and timestamp
    */
   async setEncryptedData(path: string, data: Uint8Array, key?: Uint8Array): Promise<DataSetResponse> {
-    const encryptedBytes = encryptAesGcm(data, key ?? this.dataKey);
+    const encryptedBytes = encryptAesGcm(data, key ?? this.dataKey, dataAad(this.spaceId, path, this.getUserId()));
     const token = await this.auth.getToken();
     return setData(
       this.fetchFn,

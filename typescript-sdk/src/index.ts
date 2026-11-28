@@ -105,6 +105,8 @@ export {
   deriveKey,
   encryptAesGcm,
   decryptAesGcm,
+  messageAad,
+  dataAad,
   encodeBase64,
   decodeBase64,
   encodeUrlSafeBase64,

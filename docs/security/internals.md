@@ -45,11 +45,23 @@ All data is encrypted with **AES-256-GCM**:
 
 AES-GCM provides both confidentiality and integrity — a corrupted or tampered ciphertext will fail to decrypt.
 
+### Binding ciphertexts to their context
+
+Every ciphertext is encrypted with AES-GCM **associated data** (AAD) that names where it belongs. A ciphertext moved somewhere else, or re-sent under another sender, fails to decrypt. The server holds no symmetric keys, so it can't make a new ciphertext for the new place.
+
+| Content | Associated data |
+|---|---|
+| Messages | `reeeductio message v1\|{spaceId}\|{topicId}\|{type}\|{sender}` |
+| State | Same as messages, with topic `state` and the state path as the type |
+| Data (shared and user-private) | `reeeductio data v1\|{spaceId}\|{path}\|{signedBy}` |
+
+Topic IDs and paths are slugs, and space and user IDs are fixed length, so the fields can't run together. Blobs take optional AAD from the app. Their keys live inside messages or data entries, which are already bound.
+
 ## Message integrity: hash chains
 
 Every message in a topic has:
 
-- `message_hash`: SHA-256 of `{spaceId}|{topicId}|{prevHash}|{type}|{data}|{sender}|{signature}`
+- `message_hash`: SHA-256 of `{spaceId}|{topicId}|{type}|{prevHash}|{data}|{sender}`, where `prevHash` is `null` for the first message
 - `prev_hash`: the `message_hash` of the previous message (or `null` for the first)
 - `signature`: Ed25519 signature by the sender over the message hash
 

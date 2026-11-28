@@ -21,7 +21,7 @@ A server that follows the protocol correctly but reads everything it can.
 - **Message content**: Server sees only AES-GCM ciphertext. Without the `symmetricRoot`, content cannot be decrypted.
 - **State content**: Same — encrypted at rest.
 - **Blob content**: Encrypted with a per-blob DEK. The server stores ciphertext only.
-- **Forgery**: The server cannot forge messages or state entries because it doesn't have users' Ed25519 private keys.
+- **Forgery**: The server cannot forge messages or state entries *from existing members*, because it doesn't have their Ed25519 private keys. Clients check every message's hash and signature. They don't yet check that the signer is a member of the space, so a server could present plaintext signed by a keypair it made itself. It can't do this for encrypted content: the server has no keys to make ciphertexts, and moved ciphertexts fail to decrypt (see [associated data](internals.md#binding-ciphertexts-to-their-context)).
 
 ### Message tampering
 

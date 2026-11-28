@@ -349,6 +349,46 @@ def derive_key(root_key: bytes, info: str, length: int = 32) -> bytes:
     return hkdf.derive(root_key)
 
 
+def message_aad(space_id: str, topic_id: str, msg_type: str, sender: str) -> bytes:
+    """
+    Associated data that binds a message's ciphertext to where it belongs.
+
+    Used for encrypted messages and encrypted state (topic "state", with the
+    state path as the type). A ciphertext moved to another space, topic, type
+    or sender fails to decrypt. Topic IDs are slugs, and the space ID and sender
+    are fixed length, so the fields can't run together.
+
+    Args:
+        space_id: Typed space identifier
+        topic_id: Topic identifier ("state" for state)
+        msg_type: Message type (the path, for state)
+        sender: Typed ID of the message's sender
+
+    Returns:
+        AAD bytes for encrypt_aes_gcm / decrypt_aes_gcm
+    """
+    return f"reeeductio message v1|{space_id}|{topic_id}|{msg_type}|{sender}".encode()
+
+
+def data_aad(space_id: str, path: str, signed_by: str) -> bytes:
+    """
+    Associated data that binds a data entry's ciphertext to its path and writer.
+
+    A ciphertext moved to another space or path, or re-signed by another key,
+    fails to decrypt. Paths are slugs, and the space ID and signer are fixed
+    length, so the fields can't run together.
+
+    Args:
+        space_id: Typed space identifier
+        path: Data path
+        signed_by: Typed ID of the entry's signer
+
+    Returns:
+        AAD bytes for encrypt_aes_gcm / decrypt_aes_gcm
+    """
+    return f"reeeductio data v1|{space_id}|{path}|{signed_by}".encode()
+
+
 def encrypt_aes_gcm(plaintext: bytes, key: bytes, associated_data: bytes | None = None) -> bytes:
     """
     Encrypt data using AES-GCM-256.

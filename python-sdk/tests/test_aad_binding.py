@@ -1,0 +1,219 @@
+"""
+Unit tests for binding ciphertexts to their context with AES-GCM associated data.
+
+Signature checks alone can't stop a malicious server from moving a ciphertext:
+it can re-sign the ciphertext with a keypair it made up. The server holds no
+symmetric keys, though, so if every ciphertext is bound to its space, path or
+topic, type and writer, a moved or re-signed ciphertext fails to decrypt.
+"""
+
+import base64
+
+import pytest
+from cryptography.exceptions import InvalidTag
+
+from reeeductio.crypto import data_aad, decrypt_aes_gcm, encrypt_aes_gcm, generate_keypair, message_aad
+
+from .test_chain_writes import FakeChainServer
+from .test_chain_writes import make_space as make_chain_space
+from .test_data_verification import FakeDataServer
+from .test_data_verification import _patch_clients  # noqa: F401  (autouse fixture)
+from .test_data_verification import make_space as make_data_space
+from .test_message_verification import FakeServer, make_msg
+from .test_message_verification import make_space as make_msg_space
+
+
+@pytest.fixture
+def owner():
+    return generate_keypair()
+
+
+# ------------------------------------------------------------------
+# Data
+# ------------------------------------------------------------------
+
+
+def test_encrypted_data_is_bound_to_path_and_writer(owner):
+    server = FakeDataServer()
+    space = make_data_space(server, owner, space_id=owner.to_space_id())
+    space.set_encrypted_data("accounts/a", b"account A")
+    stored = base64.b64decode(server.entries[(space.space_id, "accounts/a")]["data"])
+
+    sid, me = space.space_id, space.member_id
+    assert decrypt_aes_gcm(stored, space.data_key, data_aad(sid, "accounts/a", me)) == b"account A"
+    for aad in (
+        None,
+        data_aad(sid, "accounts/b", me),
+        data_aad(sid, "accounts/a", generate_keypair().to_user_id()),
+        data_aad(generate_keypair().to_space_id(), "accounts/a", me),
+    ):
+        with pytest.raises(InvalidTag):
+            decrypt_aes_gcm(stored, space.data_key, aad)
+
+
+def test_swap_resigned_by_server_key_fails_to_decrypt(owner):
+    """The attack that signature checks alone missed.
+
+    The server takes account B's ciphertext and signs it as a new entry at
+    accounts/a with a keypair it made up. The signature is valid, so the
+    signature check passes, but the ciphertext is bound to accounts/b and to
+    the real writer, so decryption fails.
+    """
+    server = FakeDataServer()
+    space = make_data_space(server, owner, space_id=owner.to_space_id())
+    space.set_encrypted_data("accounts/a", b"account A")
+    space.set_encrypted_data("accounts/b", b"account B")
+    b_ciphertext = base64.b64decode(server.entries[(space.space_id, "accounts/b")]["data"])
+
+    server_key = make_data_space(server, generate_keypair(), space_id=space.space_id)
+    server_key.set_plaintext_data("accounts/a", b_ciphertext)
+
+    with pytest.raises(InvalidTag):
+        space.get_encrypted_data("accounts/a")
+
+
+def test_user_private_data_round_trips_with_aad(owner):
+    server = FakeDataServer()
+    alice = make_data_space(server, generate_keypair(), space_id=owner.to_space_id(), user_symmetric_key=b"\x02" * 32)
+    alice.set_encrypted_user_data("notes", b"notes")
+    assert alice.get_encrypted_user_data("notes") == b"notes"
+
+    stored = base64.b64decode(server.entries[(alice.space_id, f"user/{alice.member_id}/notes")]["data"])
+    with pytest.raises(InvalidTag):
+        decrypt_aes_gcm(stored, alice.user_data_key)
+
+
+# ------------------------------------------------------------------
+# Messages and state, written through the SDK
+# ------------------------------------------------------------------
+
+
+def test_encrypted_message_round_trip_and_binding(owner):
+    server = FakeChainServer()
+    space = make_chain_space(server, owner)
+    space.post_encrypted_message("chat", "chat.text", b"hello")
+
+    [msg] = space.get_messages("chat", use_cache=False)
+    assert space.decrypt_message_data(msg, "chat") == b"hello"
+
+    stored = base64.b64decode(msg.data)
+    key = space.derive_topic_key("chat")
+    sid, me = space.space_id, space.member_id
+    assert decrypt_aes_gcm(stored, key, message_aad(sid, "chat", "chat.text", me)) == b"hello"
+    for aad in (
+        None,
+        message_aad(sid, "chat", "chat.other", me),
+        message_aad(sid, "chat", "chat.text", generate_keypair().to_user_id()),
+    ):
+        with pytest.raises(InvalidTag):
+            decrypt_aes_gcm(stored, key, aad)
+
+
+def test_encrypted_state_written_with_state_aad(owner):
+    server = FakeChainServer()
+    space = make_chain_space(server, owner)
+    space.set_encrypted_state("profiles/alice", "secret")
+
+    stored = base64.b64decode(server.topics["state"][-1]["data"])
+    aad = message_aad(space.space_id, "state", "profiles/alice", space.member_id)
+    assert decrypt_aes_gcm(stored, space.state_key, aad) == b"secret"
+    with pytest.raises(InvalidTag):
+        decrypt_aes_gcm(stored, space.state_key)
+
+
+# ------------------------------------------------------------------
+# Messages and state, moved by a malicious server
+# ------------------------------------------------------------------
+
+
+def _ciphertext(space, key, topic, msg_type, plaintext):
+    return encrypt_aes_gcm(plaintext, key, message_aad(space.space_id, topic, msg_type, space.member_id))
+
+
+def test_encrypted_state_honest_read(owner):
+    server = FakeServer()
+    space = make_msg_space(server, owner)
+    ct = _ciphertext(space, space.state_key, "state", "profiles/alice", b"alice")
+    server.routes["state/profiles/alice"] = make_msg(space.space_id, "state", "profiles/alice", None, ct, owner)
+    assert space.get_encrypted_state("profiles/alice") == "alice"
+
+
+def test_state_moved_to_another_path_fails_to_decrypt(owner):
+    """Alice's ciphertext, re-signed by a server key as a valid state message at bob's path."""
+    server = FakeServer()
+    space = make_msg_space(server, owner)
+    ct = _ciphertext(space, space.state_key, "state", "profiles/alice", b"alice")
+    server.routes["state/profiles/alice"] = make_msg(space.space_id, "state", "profiles/alice", None, ct, owner)
+    assert space.get_encrypted_state("profiles/alice") == "alice"
+    server.routes["state/profiles/bob"] = make_msg(
+        space.space_id, "state", "profiles/bob", None, ct, generate_keypair()
+    )
+    with pytest.raises(InvalidTag):
+        space.get_encrypted_state("profiles/bob")
+
+
+def test_state_resigned_at_same_path_fails_to_decrypt(owner):
+    """Same path, but re-sent from a server key: the sender is in the AAD."""
+    server = FakeServer()
+    space = make_msg_space(server, owner)
+    ct = _ciphertext(space, space.state_key, "state", "profiles/alice", b"alice")
+    server.routes["state/profiles/alice"] = make_msg(space.space_id, "state", "profiles/alice", None, ct, owner)
+    assert space.get_encrypted_state("profiles/alice") == "alice"
+    server.routes["state/profiles/alice"] = make_msg(
+        space.space_id, "state", "profiles/alice", None, ct, generate_keypair()
+    )
+    with pytest.raises(InvalidTag):
+        space.get_encrypted_state("profiles/alice")
+
+
+@pytest.mark.parametrize(
+    "topic,msg_type,resign",
+    [
+        ("chat", "chat.text", True),  # same place, server's key as sender
+        ("chat", "chat.other", False),  # different type
+    ],
+)
+def test_message_moved_or_resigned_fails_to_decrypt(owner, topic, msg_type, resign):
+    server = FakeServer()
+    space = make_msg_space(server, owner)
+    ct = _ciphertext(space, space.derive_topic_key("chat"), "chat", "chat.text", b"hi")
+    honest = make_msg(space.space_id, "chat", "chat.text", None, ct, owner)
+    assert space.decrypt_message_data(honest, "chat") == b"hi"
+    sender = generate_keypair() if resign else owner
+    msg = make_msg(space.space_id, topic, msg_type, None, ct, sender)
+    with pytest.raises(InvalidTag):
+        space.decrypt_message_data(msg, topic)
+
+
+def test_message_from_another_topic_fails_to_decrypt_even_with_its_key(owner):
+    """Topic keys differ, but even with the right key the topic is in the AAD."""
+    server = FakeServer()
+    space = make_msg_space(server, owner)
+    key = space.derive_topic_key("secret")
+    ct = _ciphertext(space, key, "secret", "chat.text", b"hi")
+    honest = make_msg(space.space_id, "secret", "chat.text", None, ct, owner)
+    assert space.decrypt_message_data(honest, "secret") == b"hi"
+    msg = make_msg(space.space_id, "chat", "chat.text", None, ct, owner)
+    aad = message_aad(space.space_id, "chat", "chat.text", owner.to_user_id())
+    with pytest.raises(InvalidTag):
+        decrypt_aes_gcm(base64.b64decode(msg.data), key, aad)
+
+
+# ------------------------------------------------------------------
+# Format, shared with the TypeScript SDK (src/__tests__/aadBinding.test.ts)
+# ------------------------------------------------------------------
+
+VECTOR_SPACE = "S" + "A" * 43
+VECTOR_USER = "U" + "B" * 43
+
+
+def test_aad_format_matches_typescript_sdk():
+    assert message_aad(VECTOR_SPACE, "chat", "chat.text", VECTOR_USER) == (
+        f"reeeductio message v1|{VECTOR_SPACE}|chat|chat.text|{VECTOR_USER}".encode()
+    )
+    assert message_aad(VECTOR_SPACE, "state", "profiles/alice", VECTOR_USER) == (
+        f"reeeductio message v1|{VECTOR_SPACE}|state|profiles/alice|{VECTOR_USER}".encode()
+    )
+    assert data_aad(VECTOR_SPACE, "accounts/a", VECTOR_USER) == (
+        f"reeeductio data v1|{VECTOR_SPACE}|accounts/a|{VECTOR_USER}".encode()
+    )

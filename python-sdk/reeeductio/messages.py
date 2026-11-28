@@ -401,7 +401,7 @@ def validate_message_chain_with_anchor(
     return True
 
 
-def decrypt_message_data(msg: Message, key: bytes) -> bytes:
+def decrypt_message_data(msg: Message, key: bytes, associated_data: bytes) -> bytes:
     """
     Decrypt the data payload of an encrypted message.
 
@@ -411,6 +411,7 @@ def decrypt_message_data(msg: Message, key: bytes) -> bytes:
     Args:
         msg: Message whose data field contains base64-encoded ciphertext
         key: 32-byte AES-256 topic key (derived via derive_topic_key)
+        associated_data: AAD the message was encrypted with (see crypto.message_aad)
 
     Returns:
         Decrypted plaintext bytes
@@ -422,7 +423,7 @@ def decrypt_message_data(msg: Message, key: bytes) -> bytes:
     if not msg.data:
         raise ValueError(f"Message {msg.message_hash} has no data to decrypt")
     encrypted_bytes = base64.b64decode(msg.data)
-    return decrypt_aes_gcm(encrypted_bytes, key)
+    return decrypt_aes_gcm(encrypted_bytes, key, associated_data)
 
 
 class MessageEncryption:

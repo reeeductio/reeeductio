@@ -75,6 +75,40 @@ export function deriveKey(rootKey: Uint8Array, info: string, length: number = 32
 }
 
 /**
+ * Associated data that binds a message's ciphertext to where it belongs.
+ *
+ * Used for encrypted messages and encrypted state (topic "state", with the
+ * state path as the type). A ciphertext moved to another space, topic, type or
+ * sender fails to decrypt. Topic IDs are slugs, and the space ID and sender are
+ * fixed length, so the fields can't run together.
+ *
+ * @param spaceId - Typed space identifier
+ * @param topicId - Topic identifier ("state" for state)
+ * @param msgType - Message type (the path, for state)
+ * @param sender - Typed ID of the message's sender
+ * @returns AAD bytes for encryptAesGcm / decryptAesGcm
+ */
+export function messageAad(spaceId: string, topicId: string, msgType: string, sender: string): Uint8Array {
+  return stringToBytes(`reeeductio message v1|${spaceId}|${topicId}|${msgType}|${sender}`);
+}
+
+/**
+ * Associated data that binds a data entry's ciphertext to its path and writer.
+ *
+ * A ciphertext moved to another space or path, or re-signed by another key,
+ * fails to decrypt. Paths are slugs, and the space ID and signer are fixed
+ * length, so the fields can't run together.
+ *
+ * @param spaceId - Typed space identifier
+ * @param path - Data path
+ * @param signedBy - Typed ID of the entry's signer
+ * @returns AAD bytes for encryptAesGcm / decryptAesGcm
+ */
+export function dataAad(spaceId: string, path: string, signedBy: string): Uint8Array {
+  return stringToBytes(`reeeductio data v1|${spaceId}|${path}|${signedBy}`);
+}
+
+/**
  * Encrypt data using AES-GCM-256.
  *
  * The output format is: IV (12 bytes) + ciphertext + tag (16 bytes)
