@@ -37,8 +37,13 @@ class DataStore(ABC):
         space_id: str,
         entry: Dict[str, Any]
     ) -> bool:
-        """Verify the Ed25519 signature on a data entry"""
-        message = f"{space_id}|{entry['path']}|{entry['data']}|{entry['signed_at']}".encode('utf-8')
+        """Verify the Ed25519 signature on a data entry
+
+        Signed over space_id|path|data|signed_at|state_head, where state_head
+        is the state chain head the writer saw ("null" for an empty chain).
+        """
+        state_head = entry.get('state_head') or 'null'
+        message = f"{space_id}|{entry['path']}|{entry['data']}|{entry['signed_at']}|{state_head}".encode('utf-8')
         signature_bytes = base64.b64decode(entry['signature'])
         public_key_bytes = extract_public_key(entry['signed_by'])
         return self._crypto.verify_signature(message, signature_bytes, public_key_bytes)
@@ -60,9 +65,10 @@ class DataStore(ABC):
             Dictionary containing:
                 - path: The data path
                 - data: The data value (base64-encoded string)
-                - signature: Ed25519 signature over (path + data + signed_at)
+                - signature: Ed25519 signature over (space_id|path|data|signed_at|state_head)
                 - signed_by: Public key of who signed this entry
                 - signed_at: Unix timestamp in milliseconds when entry was signed
+                - state_head: State chain head the writer saw (None if empty)
             None if entry doesn't exist
         """
         pass
@@ -75,7 +81,8 @@ class DataStore(ABC):
         data: str,
         signature: str,
         signed_by: str,
-        signed_at: int
+        signed_at: int,
+        state_head: Optional[str] = None
     ) -> None:
         """
         Set data value (create or update)
@@ -84,9 +91,10 @@ class DataStore(ABC):
             space_id: Space identifier
             path: Data path
             data: Data value (base64-encoded string)
-            signature: Ed25519 signature over (path + data + signed_at)
+            signature: Ed25519 signature over (space_id|path|data|signed_at|state_head)
             signed_by: Public key of who signed this entry
             signed_at: Unix timestamp in milliseconds when entry was signed
+            state_head: Hash of the state chain head the writer saw (None if empty)
         """
         pass
 
@@ -121,9 +129,10 @@ class DataStore(ABC):
             List of dictionaries, each containing:
                 - path: Full data path
                 - data: The data value (base64-encoded string)
-                - signature: Ed25519 signature over (path + data + signed_at)
+                - signature: Ed25519 signature over (space_id|path|data|signed_at|state_head)
                 - signed_by: Public key of who signed this entry
                 - signed_at: Unix timestamp in milliseconds when entry was signed
+                - state_head: State chain head the writer saw (None if empty)
             Results are ordered by path lexicographically
         """
         pass

@@ -272,7 +272,7 @@ Returns **204 No Content**.
 
 ## Data (KV store)
 
-The data store is a simple signed key-value store. Unlike state, it has no hash chain; each entry is independently signed.
+The data store is a simple signed key-value store. Unlike state, it has no hash chain; each entry is independently signed. Each entry is also anchored to the state chain: `state_head` is the head of the state chain when it was written, so readers can check the writer's rights as of that point.
 
 ### Get a value
 
@@ -289,7 +289,8 @@ GET /spaces/{space_id}/data/{path}
   "data": "<base64>",
   "signature": "<base64 Ed25519 signature>",
   "signed_by": "U...",
-  "signed_at": 1700000000000
+  "signed_at": 1700000000000,
+  "state_head": "M..."
 }
 ```
 
@@ -308,11 +309,14 @@ PUT /spaces/{space_id}/data/{path}
 ```json
 {
   "data": "<base64>",
-  "signature": "<Ed25519 signature over space_id|path|data|signed_at>",
+  "signature": "<Ed25519 signature over space_id|path|data|signed_at|state_head>",
   "signed_by": "U...",
-  "signed_at": 1700000000000
+  "signed_at": 1700000000000,
+  "state_head": "M..."
 }
 ```
+
+`state_head` must be the current head of the state chain (`null`, and `null` in the signature, if the chain is empty). If state has moved on, the server responds `409`. Fetch the new head, sign again and retry. The SDKs do this for you.
 
 **Response:**
 

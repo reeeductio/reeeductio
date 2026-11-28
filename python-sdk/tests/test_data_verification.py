@@ -34,6 +34,9 @@ class FakeDataServer:
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         parts = request.url.path.strip("/").split("/", 3)
+        if parts[2] == "topics" and request.method == "GET":
+            # State head lookup before a write: this fake has no state, so the head is null
+            return httpx.Response(200, json={"messages": [], "has_more": False})
         assert parts[0] == "spaces" and parts[2] == "data", request.url.path
         key = (parts[1], parts[3])
 
@@ -156,6 +159,7 @@ def test_entry_from_another_space_rejected(server, owner):
         ("signature", base64.b64encode(b"\x00" * 64).decode()),
         ("signature", "not base64!!"),
         ("signed_by", "not-a-typed-id"),
+        ("state_head", "M" + "A" * 43),
     ],
 )
 def test_tampered_entry_rejected(space, server, field, value):
@@ -243,3 +247,40 @@ async def test_async_user_private_data_must_be_signed_by_self(server, owner):
     await mallory.set_plaintext_data(f"user/{alice.member_id}/notes", b"overwritten")
     with pytest.raises(SignatureError):
         await alice.get_encrypted_user_data("notes")
+
+
+# ------------------------------------------------------------------
+# Anchoring writes to the state head
+# ------------------------------------------------------------------
+
+
+def test_write_retries_with_fresh_state_head(server, owner, monkeypatch):
+    """The server rejects a stale state head with 409; the SDK re-signs with the new head."""
+    import dataclasses
+
+    from .test_message_verification import make_msg
+
+    sid = owner.to_space_id()
+    m0 = make_msg(sid, "state", "profiles/a", None, b"a", owner, ts=1)
+    m1 = make_msg(sid, "state", "profiles/b", m0.message_hash, b"b", owner, ts=2)
+    heads = iter([m0, m1])
+    puts = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        parts = request.url.path.strip("/").split("/", 3)
+        if parts[2] == "topics":
+            return httpx.Response(200, json={"messages": [dataclasses.asdict(next(heads))], "has_more": False})
+        body = json.loads(request.content)
+        puts.append(body["state_head"])
+        if len(puts) == 1:
+            return httpx.Response(409, json={"detail": "State head conflict"})
+        server.entries[(parts[1], parts[3])] = body
+        return httpx.Response(200, json={"path": parts[3], "signed_at": body["signed_at"]})
+
+    space = make_space(server, owner, space_id=sid)
+    space._test_client = httpx.Client(base_url=BASE_URL, transport=httpx.MockTransport(handler))
+    monkeypatch.setattr("reeeductio.kvdata._head_backoff_seconds", lambda attempt: 0)
+
+    space.set_plaintext_data("notes/a", b"hello")
+    assert puts == [m0.message_hash, m1.message_hash]
+    assert server.entries[(sid, "notes/a")]["state_head"] == m1.message_hash

@@ -474,10 +474,12 @@ def test_owned_modify_capability_on_data_path(unique_space, unique_admin_keypair
 
     def put(path, contents, keypair, token, signed_at):
         data_b64 = base64.b64encode(json.dumps(contents).encode()).decode()
+        head = unique_space.message_store.get_chain_head(space_id, "state")
+        state_head = head["message_hash"] if head else None
         signature = sign_data_entry(
-            space_id, path, data_b64, keypair['private'], keypair['user_id'], signed_at
+            space_id, path, data_b64, keypair['private'], keypair['user_id'], signed_at, state_head
         )
-        unique_space.set_data(path, data_b64, signature, keypair['user_id'], signed_at, token)
+        unique_space.set_data(path, data_b64, signature, keypair['user_id'], signed_at, state_head, token)
 
     now = int(time.time() * 1000)
 

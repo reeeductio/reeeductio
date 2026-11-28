@@ -1023,6 +1023,7 @@ class Space:
         Returns:
             Timestamp when the data was signed (milliseconds)
         """
+        # kvdata anchors the entry to the current state head, retrying if it moves
         return kvdata.set_data(
             client=self.client,
             space_id=self.space_id,
@@ -2920,7 +2921,7 @@ class AsyncSpace:
         return await self.set_encrypted_data(f"user/{self.member_id}/{path}", data, key=self.user_data_key)
 
     async def _set_data(self, path: str, data: bytes) -> int:
-        """Internal: set data value at path."""
+        """Internal: set data value at path, anchored to the current state head."""
         client = await self.get_client()
         return await kvdata.set_data_async(
             client=client,

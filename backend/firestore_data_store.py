@@ -83,7 +83,8 @@ class FirestoreDataStore(DataStore):
             'data': data['data'],
             'signature': data['signature'],
             'signed_by': data['signed_by'],
-            'signed_at': data['signed_at']
+            'signed_at': data['signed_at'],
+            'state_head': data.get('state_head')
         }
 
         VERIFY_SIGNATURE_ON_READ = False
@@ -100,7 +101,8 @@ class FirestoreDataStore(DataStore):
         data: str,
         signature: str,
         signed_by: str,
-        signed_at: int
+        signed_at: int,
+        state_head: Optional[str] = None
     ) -> None:
         """Set data value in Firestore (signature required)"""
         entry = {
@@ -108,7 +110,8 @@ class FirestoreDataStore(DataStore):
             'data': data,
             'signature': signature,
             'signed_by': signed_by,
-            'signed_at': signed_at
+            'signed_at': signed_at,
+            'state_head': state_head
         }
         if not self._verify_data_signature(space_id, entry):
             raise ValueError(f"Invalid signature on data for path {path}")
@@ -122,7 +125,8 @@ class FirestoreDataStore(DataStore):
             'data': data,
             'signature': signature,
             'signed_by': signed_by,
-            'signed_at': signed_at
+            'signed_at': signed_at,
+            'state_head': state_head
         })
 
     def delete_data(self, space_id: str, path: str) -> bool:
@@ -171,7 +175,8 @@ class FirestoreDataStore(DataStore):
                 'data': data['data'],
                 'signature': data['signature'],
                 'signed_by': data['signed_by'],
-                'signed_at': data['signed_at']
+                'signed_at': data['signed_at'],
+                'state_head': data.get('state_head')
             })
 
         return results

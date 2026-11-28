@@ -25,7 +25,7 @@ from identifiers import encode_space_id, encode_user_id
 from filesystem_blob_store import FilesystemBlobStore
 from sqlite_blob_store import SqliteBlobStore
 from space import Space
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 
 # ============================================================================
@@ -225,7 +225,8 @@ def sign_data_entry(
     data: str,
     signer_private_key,
     signer_user_id: str,
-    signed_at: int
+    signed_at: int,
+    state_head: Optional[str] = None
 ) -> str:
     """
     Convenience function to create a signed state entry for tests.
@@ -237,6 +238,7 @@ def sign_data_entry(
         signer_private_key: Ed25519 private key of signer
         signer_user_id: User ID of signer (must match private key's public key)
         signed_at: Unix timestamp in milliseconds when entry was signed
+        state_head: State chain head the entry is anchored to (None if empty)
 
     Returns:
         Dictionary with keys: data, signature, signed_by, signed_at
@@ -255,8 +257,8 @@ def sign_data_entry(
             f"signer_user_id ({signer_user_id}) does not match the provided private key's public key"
         )
 
-    # Create signature message: space_id|path|data|signed_at
-    message = f"{space_id}|{path}|{data}|{signed_at}".encode('utf-8')
+    # Create signature message: space_id|path|data|signed_at|state_head
+    message = f"{space_id}|{path}|{data}|{signed_at}|{state_head or 'null'}".encode('utf-8')
     signature_bytes = signer_private_key.sign(message)
     signature = base64.b64encode(signature_bytes).decode('utf-8')
 
@@ -270,7 +272,8 @@ def sign_and_store_data(
     contents: object,
     signer_private_key,
     signer_user_id: str,
-    signed_at: int
+    signed_at: int,
+    state_head: Optional[str] = None
 ) -> None:
     """
     Convenience function to create a signed data entry and store it in the data store.
@@ -297,7 +300,8 @@ def sign_and_store_data(
         data_b64,
         signer_private_key,
         signer_user_id,
-        signed_at
+        signed_at,
+        state_head
     )
 
     print(f"Saving signed data in {path}")
@@ -308,7 +312,8 @@ def sign_and_store_data(
         data_b64,
         signature,
         signer_user_id,
-        signed_at
+        signed_at,
+        state_head
     )
 
 def set_space_state(space, path, contents, token, keypair):

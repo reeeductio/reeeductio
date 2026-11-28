@@ -614,7 +614,7 @@ paths:
                 signature:
                   type: string
                   format: base64
-                  description: Ed25519 signature over (space_id|path|data|signed_at) by signer (REQUIRED for all data writes)
+                  description: Ed25519 signature over (space_id|path|data|signed_at|state_head) by signer, with state_head "null" if empty (REQUIRED for all data writes)
                 signed_by:
                   type: string
                   pattern: '^[A-Za-z0-9_-]{44}$'
@@ -625,6 +625,15 @@ paths:
                   type: integer
                   format: int64
                   description: Unix timestamp in milliseconds when entry was signed (REQUIRED for all data writes)
+                state_head:
+                  type: string
+                  nullable: true
+                  pattern: '^[A-Za-z0-9_-]{44}$'
+                  description: |
+                    Hash of the current state chain head (null if the state chain is empty),
+                    covered by the signature. The server rejects a head that isn't current
+                    with 409; fetch the new head, re-sign and retry. Readers check the
+                    signer's rights as of this point in state.
       responses:
         '200':
           description: Data updated successfully
@@ -1557,7 +1566,7 @@ components:
         signature:
           type: string
           format: base64
-          description: Ed25519 signature over the data entry (space_id|path|data|signed_at) by signer
+          description: Ed25519 signature over the data entry (space_id|path|data|signed_at|state_head) by signer, with state_head "null" if empty
         signed_by:
           type: string
           pattern: '^[A-Za-z0-9_-]{44}$'
@@ -1568,6 +1577,10 @@ components:
           type: integer
           format: int64
           description: Unix timestamp in milliseconds when entry was signed
+        state_head:
+          type: string
+          nullable: true
+          description: State chain head the writer saw (null if the chain was empty), covered by the signature
 
     StateEntry:
       description: |

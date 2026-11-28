@@ -197,9 +197,14 @@ class TokenResponse(BaseModel):
 class KVData(BaseModel):
     """Data item for use with /data endpoints."""
     data: str = Field(..., description="Base64-encoded state data")
-    signature: str = Field(..., description="Ed25519 signature over (space_id|path|data|signed_at)")
+    signature: str = Field(..., description="Ed25519 signature over (space_id|path|data|signed_at|state_head), with state_head 'null' if empty")
     signed_by: str = Field(..., description="Typed user/tool identifier of signer")
     signed_at: int = Field(..., description="Unix timestamp in milliseconds when entry was signed")
+    state_head: Optional[str] = Field(
+        None,
+        description="Hash of the state chain head the writer saw (null if the state chain is empty). "
+                    "Must be the current head on write; readers authorize the entry as of this point in state."
+    )
 
 
 class MessagePost(BaseModel):
@@ -582,11 +587,14 @@ async def put_data(
             kv_data.signature,
             kv_data.signed_by,
             kv_data.signed_at,
+            kv_data.state_head,
             credentials.credentials
         )
         return {"path": path, "signed_at": updated_at}
     except ValueError as e:
         error_msg = str(e)
+        if "conflict" in error_msg.lower():
+            raise HTTPException(status_code=409, detail=error_msg)
         if "permission" in error_msg.lower():
             raise HTTPException(status_code=403, detail=error_msg)
         elif "required" in error_msg.lower() or "must be" in error_msg.lower() or "invalid" in error_msg.lower() or "signature" in error_msg.lower():

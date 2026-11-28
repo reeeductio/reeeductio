@@ -6,13 +6,54 @@ Provides utilities for reading and writing signed data entries.
 
 from __future__ import annotations
 
+import asyncio
+import random
+import time
 from datetime import datetime, timezone
+from typing import Final
 
 import httpx
 
 from .crypto import Ed25519KeyPair, decode_base64, encode_base64, sign_data, verify_signature
-from .exceptions import NotFoundError, SignatureError, ValidationError
-from .models import DataEntry
+from .exceptions import ChainConflictError, NotFoundError, SignatureError, ValidationError
+from .messages import verify_message
+from .models import DataEntry, Message
+
+# Pass as state_head to fetch the current state head (and retry if it moves)
+CURRENT_HEAD: Final = object()
+
+# Attempts at a data write whose state head moves on before it lands
+MAX_STATE_HEAD_ATTEMPTS: Final = 4
+
+# Newest-first query for the state chain head
+_HEAD_PARAMS: Final = {"from": 9999999999999, "to": 0, "limit": 1}
+
+
+def _head_backoff_seconds(attempt: int) -> float:
+    return (10 * 2**attempt + random.random() * 20) / 1000
+
+
+def _head_from_response(space_id: str, response: httpx.Response) -> str | None:
+    if response.status_code == 404:
+        return None  # Empty topic
+    if response.is_error:
+        raise ValidationError(f"Failed to get state head: {response.text}")
+    msgs = [Message(**m) for m in response.json().get("messages", [])]
+    if not msgs:
+        return None
+    verify_message(space_id, msgs[0], topic_id="state")
+    return msgs[0].message_hash
+
+
+def fetch_state_head(client: httpx.Client, space_id: str) -> str | None:
+    """Fetch and verify the current head of the state chain (None if empty)."""
+    return _head_from_response(space_id, client.get(f"/spaces/{space_id}/topics/state/messages", params=_HEAD_PARAMS))
+
+
+async def fetch_state_head_async(client: httpx.AsyncClient, space_id: str) -> str | None:
+    """Async version of fetch_state_head."""
+    response = await client.get(f"/spaces/{space_id}/topics/state/messages", params=_HEAD_PARAMS)
+    return _head_from_response(space_id, response)
 
 
 def compute_data_signature(
@@ -21,11 +62,13 @@ def compute_data_signature(
     data: bytes,
     signed_at: int,
     private_key: bytes,
+    state_head: str | None = None,
 ) -> bytes:
     """
     Compute signature for data entry.
 
-    Signature is over: space_id|path|base64(data)|signed_at
+    Signature is over: space_id|path|base64(data)|signed_at|state_head,
+    with state_head "null" if the state chain was empty.
 
     Args:
         space_id: Typed space identifier
@@ -33,16 +76,19 @@ def compute_data_signature(
         data: Data bytes
         signed_at: Unix timestamp in milliseconds
         private_key: Signer's Ed25519 private key
+        state_head: State chain head the entry is anchored to
 
     Returns:
         64-byte signature
     """
-    # Signature is over: space_id|path|base64(data)|signed_at
     # The server verifies against the base64-encoded data string from the JSON body,
     # so we must sign over the same base64 representation.
     data_b64 = encode_base64(data)
-    sig_input = f"{space_id}|{path}|{data_b64}|{signed_at}".encode()
-    return sign_data(sig_input, private_key)
+    return sign_data(_data_sig_input(space_id, path, data_b64, signed_at, state_head), private_key)
+
+
+def _data_sig_input(space_id: str, path: str, data_b64: str, signed_at: int, state_head: str | None) -> bytes:
+    return f"{space_id}|{path}|{data_b64}|{signed_at}|{state_head or 'null'}".encode()
 
 
 def verify_data_entry(
@@ -77,7 +123,7 @@ def verify_data_entry(
     except Exception as e:
         raise SignatureError(f"Data at {path} has a malformed signer or signature: {e}") from e
     # Sign input uses the base64 data string exactly as stored (see compute_data_signature)
-    sig_input = f"{space_id}|{path}|{entry.data}|{entry.signed_at}".encode()
+    sig_input = _data_sig_input(space_id, path, entry.data, entry.signed_at, entry.state_head)
     if not verify_signature(sig_input, signature, public_key):
         raise SignatureError(f"Data at {path} failed signature verification")
 
@@ -163,9 +209,14 @@ def set_data(
     data: bytes,
     signed_by: str,
     private_key: bytes,
+    state_head: object = CURRENT_HEAD,
 ) -> int:
     """
-    Set data value at path with cryptographic signature.
+    Set data value at path with cryptographic signature, anchored to a state head.
+
+    By default the current state head is fetched and signed, and the write is
+    retried with a fresh head if state moves on first. Pass state_head (a
+    hash, or None for an empty chain) to make exactly one attempt with it.
 
     Args:
         client: Authenticated httpx client
@@ -174,11 +225,56 @@ def set_data(
         data: Data to store
         signed_by: Typed user/tool identifier of signer
         private_key: Signer's Ed25519 private key
+        state_head: CURRENT_HEAD (default), or an explicit state head
 
     Returns:
         Timestamp when the data was signed (milliseconds)
 
     Raises:
+        ChainConflictError: If the state head moved (on every attempt)
+        ValidationError: If request fails or signature is invalid
+    """
+    if state_head is not CURRENT_HEAD:
+        return _put_data(client, space_id, path, data, signed_by, private_key, state_head)  # type: ignore[arg-type]
+    for attempt in range(1, MAX_STATE_HEAD_ATTEMPTS + 1):
+        try:
+            head = fetch_state_head(client, space_id)
+            return _put_data(client, space_id, path, data, signed_by, private_key, head)
+        except ChainConflictError:
+            if attempt == MAX_STATE_HEAD_ATTEMPTS:
+                raise
+            time.sleep(_head_backoff_seconds(attempt))
+    raise AssertionError("unreachable")
+
+
+def _put_data(
+    client: httpx.Client,
+    space_id: str,
+    path: str,
+    data: bytes,
+    signed_by: str,
+    private_key: bytes,
+    state_head: str | None,
+) -> int:
+    """
+    Send one data write anchored to state_head.
+
+    Args:
+        client: Authenticated httpx client
+        space_id: Typed space identifier
+        path: Data path
+        data: Data to store
+        signed_by: Typed user/tool identifier of signer
+        private_key: Signer's Ed25519 private key
+        state_head: Current state chain head (None if empty). The server
+            requires the current head; readers check the writer's rights as
+            of this point in state.
+
+    Returns:
+        Timestamp when the data was signed (milliseconds)
+
+    Raises:
+        ChainConflictError: If state_head is no longer the state chain head (HTTP 409)
         ValidationError: If request fails or signature is invalid
     """
     # Current timestamp in milliseconds
@@ -191,6 +287,7 @@ def set_data(
         data=data,
         signed_at=signed_at,
         private_key=private_key,
+        state_head=state_head,
     )
 
     # Create request body
@@ -199,6 +296,7 @@ def set_data(
         "signature": encode_base64(signature),
         "signed_by": signed_by,
         "signed_at": signed_at,
+        "state_head": state_head,
     }
 
     try:
@@ -207,6 +305,8 @@ def set_data(
         result = response.json()
         return result["signed_at"]
     except httpx.HTTPStatusError as e:
+        if e.response.status_code == 409:
+            raise ChainConflictError(f"State head moved while setting data: {e.response.text}") from e
         raise ValidationError(f"Failed to set data: {e.response.text}") from e
     except Exception as e:
         raise ValidationError(f"Failed to set data: {e}") from e
@@ -219,9 +319,33 @@ async def set_data_async(
     data: bytes,
     signed_by: str,
     private_key: bytes,
+    state_head: object = CURRENT_HEAD,
+) -> int:
+    """Async version of set_data (fetches the current state head by default)."""
+    if state_head is not CURRENT_HEAD:
+        return await _put_data_async(client, space_id, path, data, signed_by, private_key, state_head)  # type: ignore[arg-type]
+    for attempt in range(1, MAX_STATE_HEAD_ATTEMPTS + 1):
+        try:
+            head = await fetch_state_head_async(client, space_id)
+            return await _put_data_async(client, space_id, path, data, signed_by, private_key, head)
+        except ChainConflictError:
+            if attempt == MAX_STATE_HEAD_ATTEMPTS:
+                raise
+            await asyncio.sleep(_head_backoff_seconds(attempt))
+    raise AssertionError("unreachable")
+
+
+async def _put_data_async(
+    client: httpx.AsyncClient,
+    space_id: str,
+    path: str,
+    data: bytes,
+    signed_by: str,
+    private_key: bytes,
+    state_head: str | None,
 ) -> int:
     """
-    Async version of set_data.
+    Send one data write anchored to state_head.
 
     Args:
         client: Authenticated async httpx client
@@ -230,11 +354,15 @@ async def set_data_async(
         data: Data to store
         signed_by: Typed user/tool identifier of signer
         private_key: Signer's Ed25519 private key
+        state_head: Current state chain head (None if empty). The server
+            requires the current head; readers check the writer's rights as
+            of this point in state.
 
     Returns:
         Timestamp when the data was signed (milliseconds)
 
     Raises:
+        ChainConflictError: If state_head is no longer the state chain head (HTTP 409)
         ValidationError: If request fails or signature is invalid
     """
     # Current timestamp in milliseconds
@@ -247,6 +375,7 @@ async def set_data_async(
         data=data,
         signed_at=signed_at,
         private_key=private_key,
+        state_head=state_head,
     )
 
     # Create request body
@@ -255,6 +384,7 @@ async def set_data_async(
         "signature": encode_base64(signature),
         "signed_by": signed_by,
         "signed_at": signed_at,
+        "state_head": state_head,
     }
 
     try:
@@ -263,6 +393,8 @@ async def set_data_async(
         result = response.json()
         return result["signed_at"]
     except httpx.HTTPStatusError as e:
+        if e.response.status_code == 409:
+            raise ChainConflictError(f"State head moved while setting data: {e.response.text}") from e
         raise ValidationError(f"Failed to set data: {e.response.text}") from e
     except Exception as e:
         raise ValidationError(f"Failed to set data: {e}") from e

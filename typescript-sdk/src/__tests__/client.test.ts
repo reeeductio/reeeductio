@@ -271,6 +271,8 @@ describe('Space', () => {
       mockFetch
         .mockResolvedValueOnce({ ok: true, json: async () => ({ challenge: encodeBase64(new Uint8Array(32).fill(1)) }) })
         .mockResolvedValueOnce({ ok: true, json: async () => ({ token: 'mock-token', expires_at: Date.now() + 3600000 }) })
+        // State head lookup: no state yet
+        .mockResolvedValueOnce({ ok: true, json: async () => ({ messages: [], has_more: false }) })
         .mockImplementationOnce(async (_url: string, init: { body: string }) => {
           sentBody = init.body;
           return { ok: true, json: async () => ({ path: 'some/path', signed_at: 123 }) };
@@ -307,6 +309,8 @@ describe('Space', () => {
       mockFetch
         .mockResolvedValueOnce({ ok: true, json: async () => ({ challenge: encodeBase64(new Uint8Array(32).fill(1)) }) })
         .mockResolvedValueOnce({ ok: true, json: async () => ({ token: 'mock-token', expires_at: Date.now() + 3600000 }) })
+        // State head lookup: no state yet
+        .mockResolvedValueOnce({ ok: true, json: async () => ({ messages: [], has_more: false }) })
         .mockImplementationOnce(async (url: string, init: { body: string }) => {
           putUrl = url;
           storedEntry = JSON.parse(init.body);

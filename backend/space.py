@@ -778,6 +778,7 @@ class Space:
             signature: str,
             signed_by: str,
             signed_at: int,
+            state_head: Optional[str],
             token: str
     ):
         """
@@ -789,6 +790,10 @@ class Space:
             signature: Sender's signature
             signed_by: ID of sender
             signed_at: Signature timestamp
+            state_head: State chain head the writer saw. Must be the current
+                head, so the write is authorized against exactly the state
+                readers will check it against. A stale head is a conflict:
+                the client gets the new head and signs again.
             token: JWT authentication token
 
         Returns:
@@ -812,6 +817,16 @@ class Space:
         if signed_at - server_timestamp > CLOCK_SKEW_THRESHOLD:
             raise ValueError("Signature is too far in the future")
 
+        # The entry must be anchored to the current state head. Readers check
+        # the writer's rights as of state_head; the server checks them against
+        # current state. Requiring the two to be the same keeps them in step.
+        head = self.message_store.get_chain_head(self.space_id, "state")
+        current_head = head["message_hash"] if head else None
+        if state_head != current_head:
+            raise ValueError(
+                f"State head conflict: entry is anchored to {state_head}, current state head is {current_head}"
+            )
+
         # Fetch the current data (if any) and verify that we're not replacing a newer version with an older one
         current_data = self.data_store.get_data(self.space_id, path)
         if current_data:
@@ -833,7 +848,7 @@ class Space:
             raise ValueError(f"No {operation} permission for data path: {path}")
         
         # Save the data in the store
-        self.data_store.set_data(self.space_id, path, data, signature, signed_by, signed_at)
+        self.data_store.set_data(self.space_id, path, data, signature, signed_by, signed_at, state_head)
 
         return server_timestamp
     

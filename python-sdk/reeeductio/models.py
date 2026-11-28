@@ -113,6 +113,7 @@ class DataEntry:
     signature: str  # base64-encoded Ed25519 signature
     signed_by: str  # 44-char base64 user/tool ID
     signed_at: int  # Unix timestamp in milliseconds
+    state_head: str | None = None  # State chain head the writer saw (None if the chain was empty)
 
 
 @dataclass

@@ -74,6 +74,7 @@ class SqlDataStore(DataStore):
                     signature TEXT NOT NULL,
                     signed_by TEXT NOT NULL,
                     signed_at INTEGER NOT NULL,
+                    state_head TEXT,
                     PRIMARY KEY (space_id, path)
                 )
             """)
@@ -85,6 +86,15 @@ class SqlDataStore(DataStore):
             """)
 
             conn.commit()
+
+        # Databases created before state_head existed: add the column
+        try:
+            with self.get_connection() as conn:
+                conn.cursor().execute("SELECT state_head FROM kv_data LIMIT 0")
+        except Exception:
+            with self.get_connection() as conn:
+                conn.cursor().execute("ALTER TABLE kv_data ADD COLUMN state_head TEXT")
+                conn.commit()
 
     def get_data(
         self,
@@ -104,7 +114,7 @@ class SqlDataStore(DataStore):
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(f"""
-                SELECT path, data, signature, signed_by, signed_at
+                SELECT path, data, signature, signed_by, signed_at, state_head
                 FROM kv_data
                 WHERE space_id = {ph(0)} AND path = {ph(1)}
             """, (space_id, path))
@@ -118,7 +128,8 @@ class SqlDataStore(DataStore):
                 "data": row["data"],
                 "signature": row["signature"],
                 "signed_by": row["signed_by"],
-                "signed_at": row["signed_at"]
+                "signed_at": row["signed_at"],
+                "state_head": row["state_head"]
             }
 
             # Store in cache if present
@@ -135,7 +146,8 @@ class SqlDataStore(DataStore):
         data: str,
         signature: str,
         signed_by: str,
-        signed_at: int
+        signed_at: int,
+        state_head: Optional[str] = None
     ) -> None:
         """Set state value (data should be base64-encoded string, signature required)"""
         entry = {
@@ -143,7 +155,8 @@ class SqlDataStore(DataStore):
             'data': data,
             'signature': signature,
             'signed_by': signed_by,
-            'signed_at': signed_at
+            'signed_at': signed_at,
+            'state_head': state_head
         }
         if not self._verify_data_signature(space_id, entry):
             raise ValueError(f"Invalid signature on data for path {path}")
@@ -156,18 +169,18 @@ class SqlDataStore(DataStore):
             # Try to update first
             cursor.execute(f"""
                 UPDATE kv_data
-                SET data = {ph(0)}, signature = {ph(1)}, signed_by = {ph(2)}, signed_at = {ph(3)}
-                WHERE space_id = {ph(4)} AND path = {ph(5)}
-            """, (data, signature, signed_by, signed_at, space_id, path))
+                SET data = {ph(0)}, signature = {ph(1)}, signed_by = {ph(2)}, signed_at = {ph(3)}, state_head = {ph(4)}
+                WHERE space_id = {ph(5)} AND path = {ph(6)}
+            """, (data, signature, signed_by, signed_at, state_head, space_id, path))
 
             # If no rows were updated, insert a new row
             if cursor.rowcount == 0:
-                placeholders = ", ".join([ph(i) for i in range(6)])
+                placeholders = ", ".join([ph(i) for i in range(7)])
                 cursor.execute(f"""
                     INSERT INTO kv_data
-                    (space_id, path, data, signature, signed_by, signed_at)
+                    (space_id, path, data, signature, signed_by, signed_at, state_head)
                     VALUES ({placeholders})
-                """, (space_id, path, data, signature, signed_by, signed_at))
+                """, (space_id, path, data, signature, signed_by, signed_at, state_head))
 
         # Invalidate cache if present
         if self._cache is not None:
@@ -204,7 +217,7 @@ class SqlDataStore(DataStore):
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(f"""
-                SELECT path, data, signature, signed_by, signed_at
+                SELECT path, data, signature, signed_by, signed_at, state_head
                 FROM kv_data
                 WHERE space_id = {ph(0)} AND path LIKE {ph(1)}
                 ORDER BY path
@@ -217,7 +230,8 @@ class SqlDataStore(DataStore):
                     "data": row["data"],
                     "signature": row["signature"],
                     "signed_by": row["signed_by"],
-                    "signed_at": row["signed_at"]
+                    "signed_at": row["signed_at"],
+                    "state_head": row["state_head"]
                 })
 
             return results

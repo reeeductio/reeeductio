@@ -70,7 +70,7 @@ def opaque_enabled_space(unique_space, unique_admin_keypair, opaque_server):
     # Use data_store.set_data directly to avoid JSON encoding issues
     # The setup is stored as raw base64 bytes
     signed_at = int(time.time() * 1000)
-    message = f"{space.space_id}|opaque/server/setup|{setup_b64}|{signed_at}"
+    message = f"{space.space_id}|opaque/server/setup|{setup_b64}|{signed_at}|null"
     signature_bytes = admin_keypair['private'].sign(message.encode('utf-8'))
     signature = base64.b64encode(signature_bytes).decode('utf-8')
 
@@ -121,7 +121,7 @@ def _store_opaque_record_direct(space, username, password_file_b64, keypair, sig
     }
     data_b64 = base64.b64encode(json.dumps(opaque_record).encode()).decode()
     signed_at = signed_at or int(time.time() * 1000)
-    message = f"{space.space_id}|opaque/users/{username}|{data_b64}|{signed_at}"
+    message = f"{space.space_id}|opaque/users/{username}|{data_b64}|{signed_at}|null"
     signature = base64.b64encode(keypair['private'].sign(message.encode('utf-8'))).decode('utf-8')
     space.data_store.set_data(
         space_id=space.space_id,
@@ -474,7 +474,7 @@ class TestOpaqueLogin:
         }
         record_b64_for_storage = base64.b64encode(json.dumps(opaque_record).encode()).decode()
         signed_at = int(time.time() * 1000)
-        message = f"{space.space_id}|opaque/users/{username}|{record_b64_for_storage}|{signed_at}"
+        message = f"{space.space_id}|opaque/users/{username}|{record_b64_for_storage}|{signed_at}|null"
         signature_bytes = admin_keypair['private'].sign(message.encode('utf-8'))
         signature = base64.b64encode(signature_bytes).decode('utf-8')
 
@@ -588,7 +588,7 @@ class TestOpaqueFullFlow:
         }
         record_b64_for_storage = base64.b64encode(json.dumps(opaque_record).encode()).decode()
         signed_at = int(time.time() * 1000)
-        message = f"{space.space_id}|opaque/users/{username}|{record_b64_for_storage}|{signed_at}"
+        message = f"{space.space_id}|opaque/users/{username}|{record_b64_for_storage}|{signed_at}|null"
         signature_bytes = admin_keypair['private'].sign(message.encode('utf-8'))
         signature = base64.b64encode(signature_bytes).decode('utf-8')
 
@@ -702,13 +702,15 @@ class TestOpaqueFullFlow:
                 "public_key": user_id
             }
             data_b64 = base64.b64encode(json.dumps(record).encode()).decode()
-            message = f"{space.space_id}|opaque/users/{username}|{data_b64}|{signed_at}"
+            head = space.message_store.get_chain_head(space.space_id, "state")
+            state_head = head["message_hash"] if head else None
+            message = f"{space.space_id}|opaque/users/{username}|{data_b64}|{signed_at}|{state_head or 'null'}"
             signature = base64.b64encode(
                 user_keypair['private'].sign(message.encode('utf-8'))
             ).decode('utf-8')
             # Through Space.set_data so authorization (create, then owner-only modify) applies
             space.set_data(
-                f"opaque/users/{username}", data_b64, signature, user_id, signed_at, user_token
+                f"opaque/users/{username}", data_b64, signature, user_id, signed_at, state_head, user_token
             )
 
         def login(password):
@@ -834,7 +836,7 @@ class TestOpaqueStateExpiration:
         }
         record_b64_for_storage = base64.b64encode(json.dumps(opaque_record).encode()).decode()
         signed_at = int(time.time() * 1000)
-        message = f"{space.space_id}|opaque/users/{username}|{record_b64_for_storage}|{signed_at}"
+        message = f"{space.space_id}|opaque/users/{username}|{record_b64_for_storage}|{signed_at}|null"
         signature_bytes = admin_keypair['private'].sign(message.encode('utf-8'))
         signature = base64.b64encode(signature_bytes).decode('utf-8')
 
@@ -953,7 +955,7 @@ class TestOpaqueInvalidInput:
         }
         record_b64_for_storage = base64.b64encode(json.dumps(opaque_record).encode()).decode()
         signed_at = int(time.time() * 1000)
-        message = f"{space.space_id}|opaque/users/{username}|{record_b64_for_storage}|{signed_at}"
+        message = f"{space.space_id}|opaque/users/{username}|{record_b64_for_storage}|{signed_at}|null"
         signature_bytes = admin_keypair['private'].sign(message.encode('utf-8'))
         signature = base64.b64encode(signature_bytes).decode('utf-8')
 
@@ -1013,7 +1015,7 @@ class TestOpaqueInvalidInput:
         }
         record_b64_for_storage = base64.b64encode(json.dumps(opaque_record).encode()).decode()
         signed_at = int(time.time() * 1000)
-        message = f"{space.space_id}|opaque/users/{username}|{record_b64_for_storage}|{signed_at}"
+        message = f"{space.space_id}|opaque/users/{username}|{record_b64_for_storage}|{signed_at}|null"
         signature_bytes = admin_keypair['private'].sign(message.encode('utf-8'))
         signature = base64.b64encode(signature_bytes).decode('utf-8')
 

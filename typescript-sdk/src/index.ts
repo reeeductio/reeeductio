@@ -143,7 +143,7 @@ export {
 export { getState, setState, getStateHistory } from './state.js';
 
 // Data operations
-export { computeDataSignature, verifyDataEntry, getData, setData } from './kvdata.js';
+export { computeDataSignature, verifyDataEntry, fetchStateHead, getData, setData } from './kvdata.js';
 
 // Blob operations
 export { computeBlobId, uploadBlob, downloadBlob, deleteBlob } from './blobs.js';

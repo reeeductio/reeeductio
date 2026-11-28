@@ -131,12 +131,14 @@ export interface DataEntry {
   path?: string;
   /** Base64-encoded data */
   data: string;
-  /** Ed25519 signature over (space_id|path|data|signed_at) */
+  /** Ed25519 signature over (space_id|path|data|signed_at|state_head), state_head "null" if empty */
   signature: string;
   /** Typed user/tool identifier of signer */
   signed_by: string;
   /** Unix timestamp in milliseconds when entry was signed */
   signed_at: number;
+  /** State chain head the writer saw (null if the chain was empty). Covered by the signature. */
+  state_head?: string | null;
 }
 
 /**

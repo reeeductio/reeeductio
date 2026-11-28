@@ -14,6 +14,7 @@ import { generateKeyPair, toSpaceId, encodeBase64 } from '../crypto.js';
 import { SignatureError, ValidationError } from '../exceptions.js';
 import { verifyDataEntry, computeDataSignature } from '../kvdata.js';
 import type { KeyPair } from '../types.js';
+import { makeSignedMessage } from './messageFixtures.js';
 
 const BASE_URL = 'https://fake-backend';
 
@@ -37,6 +38,10 @@ class FakeDataServer {
     }
     if (parts[2] === 'auth' && parts[3] === 'verify') {
       return json(200, { token: 'mock-token', expires_at: Date.now() + 3_600_000 });
+    }
+    if (parts[2] === 'topics' && (init?.method ?? 'GET') === 'GET') {
+      // State head lookup before a write: this fake has no state, so the head is null
+      return json(200, { messages: [], has_more: false });
     }
     if (parts[0] !== 'spaces' || parts[2] !== 'data') {
       throw new Error(`unexpected request ${url.pathname}`);
@@ -137,6 +142,7 @@ describe('data entry verification', () => {
       ['signature', encodeBase64(new Uint8Array(64))],
       ['signature', 'not base64!!'],
       ['signed_by', 'not-a-typed-id'],
+      ['state_head', 'M' + 'A'.repeat(43)],
     ])('rejects an entry with tampered %s', async (field, value) => {
       const { server, space, spaceId } = await setup();
       await space.setPlaintextData('profiles/alice', new Uint8Array([1]));
@@ -205,6 +211,36 @@ describe('data entry verification', () => {
 
     it('SignatureError is a ValidationError', () => {
       expect(new SignatureError('x')).toBeInstanceOf(ValidationError);
+    });
+  });
+
+  describe('anchoring writes to the state head', () => {
+    it('signs the current state head and retries with a fresh one after a 409', async () => {
+      const owner = await generateKeyPair();
+      const spaceId = toSpaceId(owner.publicKey);
+      const m0 = await makeSignedMessage(spaceId, 'state', 'profiles/a', null, 'a', owner, { serverTimestamp: 1 });
+      const m1 = await makeSignedMessage(spaceId, 'state', 'profiles/b', m0.message_hash, 'b', owner, { serverTimestamp: 2 });
+      const heads = [m0, m1];
+      const puts: (string | null)[] = [];
+      const json = (status: number, body: unknown) =>
+        new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+      const fetchFn = (async (input: string | URL | Request, init?: RequestInit) => {
+        const route = new URL(input.toString()).pathname.replace(/^\/spaces\/[^/]+\//, '');
+        if (route === 'auth/challenge') return json(200, { challenge: encodeBase64(new Uint8Array(32)), expires_at: Date.now() + 60_000 });
+        if (route === 'auth/verify') return json(200, { token: 't', expires_at: Date.now() + 3_600_000 });
+        if (route.startsWith('topics/state/messages')) return json(200, { messages: [heads.shift()], has_more: false });
+        const body = JSON.parse(init!.body as string);
+        puts.push(body.state_head);
+        if (puts.length === 1) return json(409, { detail: 'State head conflict' });
+        return json(200, { path: 'notes/a', signed_at: body.signed_at });
+      }) as typeof fetch;
+
+      const space = new Space({
+        spaceId, keyPair: owner, symmetricRoot: new Uint8Array(32).fill(1), baseUrl: BASE_URL, fetch: fetchFn,
+      });
+      await space.setPlaintextData('notes/a', new Uint8Array([1]));
+      expect(puts).toEqual([m0.message_hash, m1.message_hash]);
     });
   });
 });

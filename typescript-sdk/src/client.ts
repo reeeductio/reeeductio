@@ -765,17 +765,7 @@ export class Space {
    * @returns DataSetResponse with path and timestamp
    */
   async setPlaintextData(path: string, data: Uint8Array): Promise<DataSetResponse> {
-    const token = await this.auth.getToken();
-    return setData(
-      this.fetchFn,
-      this.baseUrl,
-      token,
-      this.spaceId,
-      path,
-      data,
-      this.getUserId(),
-      this.keyPair.privateKey
-    );
+    return this._setData(path, data);
   }
 
   /**
@@ -788,6 +778,14 @@ export class Space {
    */
   async setEncryptedData(path: string, data: Uint8Array, key?: Uint8Array): Promise<DataSetResponse> {
     const encryptedBytes = encryptAesGcm(data, key ?? this.dataKey, dataAad(this.spaceId, path, this.getUserId()));
+    return this._setData(path, encryptedBytes);
+  }
+
+  /**
+   * Internal: write a data entry. setData anchors it to the current state
+   * head, retrying with a fresh head if state moves on before the write lands.
+   */
+  private async _setData(path: string, data: Uint8Array): Promise<DataSetResponse> {
     const token = await this.auth.getToken();
     return setData(
       this.fetchFn,
@@ -795,7 +793,7 @@ export class Space {
       token,
       this.spaceId,
       path,
-      encryptedBytes,
+      data,
       this.getUserId(),
       this.keyPair.privateKey
     );
