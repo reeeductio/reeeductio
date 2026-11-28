@@ -12,6 +12,7 @@ import {
   decryptAesGcm,
 } from '../crypto.js';
 import { ChainError, ChainConflictError } from '../exceptions.js';
+import { computeDataSignature } from '../kvdata.js';
 
 describe('Space', () => {
   let mockFetch = vi.fn();
@@ -237,11 +238,18 @@ describe('Space', () => {
       const customKey = new Uint8Array(32).fill(9);
       const plaintext = new Uint8Array([1, 2, 3, 4]);
       const encrypted = encryptAesGcm(plaintext, customKey);
+      const signature = await computeDataSignature(spaceId, 'some/path', encrypted, 123, keyPair.privateKey);
+      const entry = {
+        data: encodeBase64(encrypted),
+        signature: encodeBase64(signature),
+        signed_by: toUserId(keyPair.publicKey),
+        signed_at: 123,
+      };
 
       mockFetch
         .mockResolvedValueOnce({ ok: true, json: async () => ({ challenge: encodeBase64(new Uint8Array(32).fill(1)) }) })
         .mockResolvedValueOnce({ ok: true, json: async () => ({ token: 'mock-token', expires_at: Date.now() + 3600000 }) })
-        .mockResolvedValueOnce({ ok: true, json: async () => ({ data: encodeBase64(encrypted) }) });
+        .mockResolvedValueOnce({ ok: true, json: async () => entry });
 
       const space = new Space({
         spaceId, keyPair, symmetricRoot, baseUrl: 'https://api.example.com', fetch: mockFetch,
@@ -293,16 +301,18 @@ describe('Space', () => {
       const userId = space.getUserId();
       let putUrl: string | undefined;
       let stored: Uint8Array | undefined;
+      let storedEntry: unknown;
 
       mockFetch
         .mockResolvedValueOnce({ ok: true, json: async () => ({ challenge: encodeBase64(new Uint8Array(32).fill(1)) }) })
         .mockResolvedValueOnce({ ok: true, json: async () => ({ token: 'mock-token', expires_at: Date.now() + 3600000 }) })
         .mockImplementationOnce(async (url: string, init: { body: string }) => {
           putUrl = url;
-          stored = decodeBase64(JSON.parse(init.body).data);
+          storedEntry = JSON.parse(init.body);
+          stored = decodeBase64((storedEntry as { data: string }).data);
           return { ok: true, json: async () => ({ path: `user/${userId}/notes`, signed_at: 123 }) };
         })
-        .mockImplementationOnce(async () => ({ ok: true, json: async () => ({ data: encodeBase64(stored!) }) }));
+        .mockImplementationOnce(async () => ({ ok: true, json: async () => storedEntry }));
 
       await space.setEncryptedUserData('notes', plaintext);
       expect(putUrl).toContain(`/data/user/${userId}/notes`);

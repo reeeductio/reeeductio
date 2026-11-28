@@ -193,13 +193,15 @@ The general-purpose store for application records. Each path holds one signed va
 
 Non-admin members need a capability on `data/{path}` to read or write. See [Granting access to data](../concepts/state-and-data.md#granting-access-to-data).
 
-### `get_plaintext_data(path) → bytes`
+### `get_plaintext_data(path, expected_signer=None) → bytes`
 
 Get a value from the key-value store. Raises `NotFoundError` if nothing is stored at `path`.
 
-### `get_encrypted_data(path, key=None) → bytes`
+The SDK checks the entry's signature against this space and `path`, so the server can't hand you a value written somewhere else. Raises `SignatureError` if the check fails. Pass `expected_signer` (a typed user or tool ID) to also require that a particular member wrote the value.
 
-Get and decrypt a value. Decrypts with `data_key` (shared by all space members) unless you pass `key`.
+### `get_encrypted_data(path, key=None, expected_signer=None) → bytes`
+
+Get and decrypt a value. Decrypts with `data_key` (shared by all space members) unless you pass `key`. The signature is checked as for `get_plaintext_data` before decrypting.
 
 ### `set_plaintext_data(path, data) → int`
 
@@ -304,6 +306,7 @@ Encode as a tool ID (`T...`).
 | `AuthorizationError` | Server returned 403 |
 | `NotFoundError` | Resource does not exist (404) |
 | `ValidationError` | Invalid request or data |
+| `SignatureError` | Subclass of `ValidationError`: a data entry's signature doesn't match the requested space and path, or it wasn't signed by `expected_signer` |
 | `ChainError` | Message chain integrity check failed, or a post failed |
 | `ChainConflictError` | Subclass of `ChainError`: another writer posted first (409). Raised for compare-and-swap writes, or after the append retries run out |
 | `BlobError` | Blob upload or download failed |

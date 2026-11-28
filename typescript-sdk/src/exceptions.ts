@@ -45,6 +45,18 @@ export class ValidationError extends ReeeductioError {
 }
 
 /**
+ * Error when a signed entry from the server fails verification: for example, a
+ * data entry whose signature does not cover the requested space and path, or
+ * that was signed by someone other than the expected signer.
+ */
+export class SignatureError extends ValidationError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SignatureError';
+  }
+}
+
+/**
  * Error when a resource is not found (404 Not Found).
  */
 export class NotFoundError extends ReeeductioError {

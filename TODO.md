@@ -54,3 +54,7 @@
     - Suspects: client-side key stretching settings (`keyStretching`), client/server identity values, or the base64 conversion between the two libraries (`urlSafeToStandardBase64` in `typescript-sdk/src/opaque.ts`)
     - Start with a test that registers through one library and logs in through the other, using fixed inputs
     - Once it works, remove the warning in `docs/how-to/password-login.md`
+27. Client SDKs must verify what the server returns (URGENT). See [docs-internal/CLIENT_VERIFICATION_PLAN.md](docs-internal/CLIENT_VERIFICATION_PLAN.md)
+    - Small holes: hashes, signatures, topic/path checks on every read path
+    - AAD-bind every ciphertext to its context (clean break; wipe the Absurd Music space)
+    - Client-side chain of trust back to the space key

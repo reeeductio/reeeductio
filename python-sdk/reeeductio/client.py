@@ -858,43 +858,54 @@ class Space:
     # Key-Value Data Management
     # ============================================================
 
-    def get_plaintext_data(self, path: str) -> bytes:
+    def get_plaintext_data(self, path: str, expected_signer: str | None = None) -> bytes:
         """
         Get plaintext data value at path.
 
+        The entry's signature is verified against this space and path.
+
         Args:
             path: Data path (e.g., "profiles/alice", "settings/theme")
+            expected_signer: If given, require the entry to be signed by this typed ID
 
         Returns:
             Plaintext data bytes
 
         Raises:
             NotFoundError: If no data exists at this path
+            SignatureError: If the signature does not verify, or the signer is not expected_signer
         """
-        entry = kvdata.get_data(self.client, self.space_id, path)
+        entry = kvdata.get_data(self.client, self.space_id, path, expected_signer)
 
         # Data is stored as base64-encoded
         return base64.b64decode(entry.data)
 
-    def get_encrypted_data(self, path: str, key: bytes | None = None) -> bytes:
+    def get_encrypted_data(
+        self, path: str, key: bytes | None = None, expected_signer: str | None = None
+    ) -> bytes:
         """
         Get encrypted data value at path and decrypt it.
 
         The data is stored as base64-encoded AES-GCM-256 encrypted data.
         Format: IV (12 bytes) + ciphertext + tag (16 bytes)
 
+        The entry's signature is verified against this space and path before
+        decrypting, so the server cannot substitute another path's ciphertext.
+
         Args:
             path: Data path (e.g., "profiles/alice", "settings/theme")
             key: Decryption key. Defaults to self.data_key if not provided.
+            expected_signer: If given, require the entry to be signed by this typed ID
 
         Returns:
             Decrypted plaintext data bytes
 
         Raises:
             NotFoundError: If no data exists at this path
+            SignatureError: If the signature does not verify, or the signer is not expected_signer
             cryptography.exceptions.InvalidTag: If decryption fails (wrong key or corrupted data)
         """
-        entry = kvdata.get_data(self.client, self.space_id, path)
+        entry = kvdata.get_data(self.client, self.space_id, path, expected_signer)
 
         # Base64 decode
         encrypted_bytes = base64.b64decode(entry.data)
@@ -953,11 +964,14 @@ class Space:
         Raises:
             ValueError: If user_symmetric_key was not provided to the Space constructor
             NotFoundError: If no data exists at this path
+            SignatureError: If the entry was not signed by this user for this path
             cryptography.exceptions.InvalidTag: If decryption fails
         """
         if self.user_data_key is None:
             raise ValueError("user_symmetric_key is required for user-private encryption")
-        return self.get_encrypted_data(f"user/{self.member_id}/{path}", key=self.user_data_key)
+        return self.get_encrypted_data(
+            f"user/{self.member_id}/{path}", key=self.user_data_key, expected_signer=self.member_id
+        )
 
     def set_encrypted_user_data(self, path: str, data: bytes) -> int:
         """
@@ -2773,22 +2787,42 @@ class AsyncSpace:
     # Async Key-Value Data Operations
     # ============================================================
 
-    async def get_plaintext_data(self, path: str) -> bytes:
-        """Get plaintext data value at path."""
+    async def get_plaintext_data(self, path: str, expected_signer: str | None = None) -> bytes:
+        """
+        Get plaintext data value at path, verifying its signature.
+
+        Args:
+            path: Data path
+            expected_signer: If given, require the entry to be signed by this typed ID
+
+        Raises:
+            NotFoundError: If no data exists at this path
+            SignatureError: If the signature does not verify, or the signer is not expected_signer
+        """
         client = await self.get_client()
-        entry = await kvdata.get_data_async(client, self.space_id, path)
+        entry = await kvdata.get_data_async(client, self.space_id, path, expected_signer)
         return base64.b64decode(entry.data)
 
-    async def get_encrypted_data(self, path: str, key: bytes | None = None) -> bytes:
+    async def get_encrypted_data(
+        self, path: str, key: bytes | None = None, expected_signer: str | None = None
+    ) -> bytes:
         """
         Get encrypted data value at path and decrypt it.
+
+        The entry's signature is verified against this space and path before
+        decrypting, so the server cannot substitute another path's ciphertext.
 
         Args:
             path: Data path
             key: Decryption key. Defaults to self.data_key if not provided.
+            expected_signer: If given, require the entry to be signed by this typed ID
+
+        Raises:
+            NotFoundError: If no data exists at this path
+            SignatureError: If the signature does not verify, or the signer is not expected_signer
         """
         client = await self.get_client()
-        entry = await kvdata.get_data_async(client, self.space_id, path)
+        entry = await kvdata.get_data_async(client, self.space_id, path, expected_signer)
         encrypted_bytes = base64.b64decode(entry.data)
         return decrypt_aes_gcm(encrypted_bytes, key if key is not None else self.data_key)
 
@@ -2824,11 +2858,14 @@ class AsyncSpace:
         Raises:
             ValueError: If user_symmetric_key was not provided to the Space constructor
             NotFoundError: If no data exists at this path
+            SignatureError: If the entry was not signed by this user for this path
             cryptography.exceptions.InvalidTag: If decryption fails
         """
         if self.user_data_key is None:
             raise ValueError("user_symmetric_key is required for user-private encryption")
-        return await self.get_encrypted_data(f"user/{self.member_id}/{path}", key=self.user_data_key)
+        return await self.get_encrypted_data(
+            f"user/{self.member_id}/{path}", key=self.user_data_key, expected_signer=self.member_id
+        )
 
     async def set_encrypted_user_data(self, path: str, data: bytes) -> int:
         """

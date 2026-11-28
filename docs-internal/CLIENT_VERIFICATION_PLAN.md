@@ -1,0 +1,129 @@
+# Client-side verification plan
+
+Status: in progress (opened 2026-11-27)
+
+## Problem
+
+The SDKs are meant to protect users from a malicious or compromised server. Today they mostly don't. The backend checks signatures, hashes and authorization on write, but the Python and TypeScript clients accept almost anything the server sends back. A server that misbehaves can:
+
+- serve one path's encrypted value in place of another's (data and state). Everything under the same key decrypts cleanly, because no ciphertext is bound to its context
+- invent messages or state from any sender, with valid hashes. The hash covers the sender but needs no key to compute, and no client checks message signatures
+- make up `auth/` state (members, capabilities, roles), which is plaintext
+
+The key fact behind the whole plan: **a valid signature proves nothing unless the client also checks that the signer is a real member.** The server can generate keypairs of its own. That leaves two real defenses:
+
+1. **Symmetric keys the server doesn't hold.** If every ciphertext is bound to its context with AES-GCM associated data (AAD), the server can't move old ciphertexts or make new ones.
+2. **A chain of trust the client checks.** `space_id` is the creator's public key, so a client can check that a signer reaches it through `auth/users/...` (or `auth/tools/...`) entries.
+
+### Out of scope
+
+A removed member working with a malicious server can still backdate data writes. See the known limit under step 3.
+
+For state and messages, the goal is **fork detection**, not fork prevention. A malicious server can always drop the end of a chain, and a member working with it can then append a different history. A client with a local store has a head it has already seen, so a chain that doesn't contain that head proves a fork or rollback. That is a hard failure. A brand-new client can't detect this. Closing that gap would need clients to compare heads with each other (for example signed checkpoints passed between them), which is future work.
+
+Rollback and omission are accepted for the data store. A server can serve an older signed value at the same path, or answer 404. Data is plain signed key-value storage. State exists for anything that needs client-checkable history.
+
+## What the clients do today
+
+Python ([client.py](../python-sdk/reeeductio/client.py), [state.py](../python-sdk/reeeductio/state.py), [messages.py](../python-sdk/reeeductio/messages.py)) and TypeScript ([client.ts](../typescript-sdk/src/client.ts), [state.ts](../typescript-sdk/src/state.ts), [messages.ts](../typescript-sdk/src/messages.ts)) behave the same way unless noted.
+
+| Read path | Hash | Signature | Other gaps |
+|---|---|---|---|
+| `get_messages` / `getMessages` | yes | no | With no cache, the chain is anchored to its own first message. The returned `topic_id` is never compared with the topic requested, so another topic's chain also passes |
+| `get_message` (single) | no (Python) | no | Unverified messages are written to the local store |
+| `stream_messages` | no | no | |
+| `get_state(path)` | no | no | Never checks that `type == path` or `topic_id == "state"`, so any state message can be served for any path |
+| `get_state_history` | no | no | |
+| Chain validation helpers | | | Skip the hash check when `data` is missing. Python skips on `None`, TS on any falsy value, **including `""`** |
+| Data (`get_*_data`) | n/a | yes (see below) | No AAD |
+
+### `data: null` vs `data: ""`
+
+No message is ever created with `data: null`. The backend requires the field ([main.py](../backend/main.py) `MessagePost`, `Message`), and SQL stores it as `TEXT NOT NULL`. **Empty data (`""`) means a state delete.** See [space.py](../backend/space.py) `operation = "delete"`, and the CLI's user and tool removal, which calls `set_plaintext_state(path, "")`. These delete messages carry a normal hash over the empty string, so they need no special case: always verify the hash, and reject a message whose `data` is missing.
+
+## Already done (uncommitted as of 2026-11-27)
+
+The data store now checks signatures on read, in both SDKs:
+
+- `verify_data_entry` / `verifyDataEntry` checks the signature against the space and the path *requested*. It raises or throws `SignatureError`, a subclass of `ValidationError`.
+- An optional `expected_signer` / `expectedSigner` on the data getters. User-private reads always require that the caller signed the entry.
+- Tests: [test_data_verification.py](../python-sdk/tests/test_data_verification.py) and [kvdata.test.ts](../typescript-sdk/src/__tests__/kvdata.test.ts).
+
+**This alone doesn't stop the data swap attack.** A server can sign account B's ciphertext as a new entry at `accounts/A` with a keypair it made itself. It's only caught where the caller passes `expected_signer`. Step 2 below is the real fix. Keep the signature check anyway: it is the base that step 3 (chain of trust) builds on.
+
+## Plan
+
+### Step 1: small holes (both SDKs)
+
+- Verify hashes everywhere a message comes in: `get_state`, `get_state_history`, `get_message`, gap fill, `stream_messages`, plus the existing `get_messages`.
+- Check the returned `topic_id` against the topic requested. In `get_state`, also check `type == path` and `topic_id == "state"`.
+- Remove the missing-data skip in the chain helpers. Reject `data` that is `None` or `undefined`, and hash `""` like any other value.
+- Verify message signatures: Ed25519 over the decoded `message_hash`, with the key taken from `sender`. On its own this only proves the sender's key signed. It matters once steps 2 and 3 are in.
+- Verify messages before writing them to the local store.
+- Error type: `ChainError` for hash and chain failures, `SignatureError` for signature failures.
+
+### Step 2: bind every ciphertext with AAD (both SDKs)
+
+The server holds no symmetric keys, so a ciphertext tied to its context can't be moved or re-signed by the server. This is the real fix for every piece of encrypted content: data, state and messages.
+
+Suggested AAD strings. The leading label separates the cases and gives room for future versions:
+
+| Content | AAD |
+|---|---|
+| Data, shared | `reeeductio data v1\|{space_id}\|{path}\|{signed_by}` |
+| Data, user-private | same as shared, under the user data key |
+| State | `reeeductio state v1\|{space_id}\|{path}\|{sender}` |
+| Messages | `reeeductio message v1\|{space_id}\|{topic_id}\|{type}\|{sender}` |
+
+The writer's ID is in the AAD so the server can't re-sign the same ciphertext under a keypair it made itself. Leave `prev_hash` out, since the AAD has to be fixed before the append-retry loop knows the head. An insider who holds the key can still forge content. Step 3 handles insiders for plaintext. For encrypted content, insiders are out of scope.
+
+**Migration: clean break.** The only deployed instance is one Absurd Music space with a handful of albums, and all of it can be re-imported from a laptop. Losing play counts is acceptable. No support for reading old ciphertexts. Wipe and re-import after shipping.
+
+Blobs already accept optional AAD, and their DEKs live inside encrypted data or messages that step 2 already binds. No change is needed unless an app wants blob-level binding.
+
+### Step 3: client-side authorization (both SDKs)
+
+This protects plaintext content, above all `auth/` state and state deletes (which have empty data and so no ciphertext). It also replaces `expected_signer` as the general check on who wrote something. The client checks capabilities, not just membership.
+
+#### State: replay forward, once
+
+- The client replays the `state` topic forward from `prev_hash = null`, never from a starting point the server picks. It keeps the result in its local store. The only starting trust is the root key, which is `space_id`. The first message needs no special rule: the general rule below applies to the empty state, in which only the root key has any rights, so only the root key can write it.
+- Each new state message is checked against the state just before it: valid hash and signature, a trusted sender, and the capability for that operation (`create`, `modify` or `delete` on `state/{path}`).
+- The rules are ported from the backend's [authorization.py](../backend/authorization.py): the chain of trust back to the creator's public key, plus capability and role evaluation. They must match exactly. An honest server applies the same rules on write, so any message the client rejects means the server misbehaved. That is a hard failure, not a fork to resolve.
+- Order comes from the hash chain only. `server_timestamp` is not covered by the hash, so it is never used to decide anything.
+- This is state resolution, but done once and only forward. Nothing ever re-resolves the past.
+- The same replayed state is used to authorize message senders on other topics.
+
+#### Data: authorize against a point in state
+
+The data store has no order the client can check against state, so each entry carries its own anchor:
+
+- **New field `state_head`:** the hash of the newest state message the writer had seen. It is covered by the signature: `space_id|path|base64(data)|signed_at|state_head`.
+- **Reader:** require `state_head` to be in the reader's verified state chain, syncing state first if the head is newer than the local copy. Then check that at that point in the chain, `signed_by` was a trusted member and held `write` on `data/{path}`. Reject the entry if `state_head` isn't in the chain.
+- **Writer:** use the local state head when there is one, or fetch it.
+- **Backend:** add `state_head` to `KVData`, the stored entry and signature verification. Optionally, check that the head is in the space's state chain and authorize the write as of that head. This changes the format, so it is a clean break like step 2.
+
+This avoids comparing timestamps: `signed_at` is the writer's clock and state times are the server's.
+
+#### Known limit: ex-members working with a malicious server
+
+A removed member still holds their key. Working with a malicious server, they can write a data entry anchored to a `state_head` from before their removal, and readers will accept it. No scheme inside the data store can prevent this. The only real defense for encrypted data is to rotate the data key when a member is removed, so their new ciphertexts won't decrypt. Today the space's symmetric root never changes, so key rotation is future work. Until then, this limit is accepted.
+
+## Testing
+
+Use the same approach as the data tests: an in-memory fake server that can be told to misbehave. Each step should cover at least:
+
+- swapped, spliced or retargeted messages and state, including entries from another topic or path
+- a nulled `data` field, an altered `type` or `topic_id`, a bad signature
+- a message signed by a keypair the server made itself, with a valid hash and signature
+- for step 2: a ciphertext moved to another path or topic, and a ciphertext re-signed under a new sender
+- for step 3:
+  - a chain of trust broken at each link
+  - a state change the prior state doesn't allow
+  - a removed member (a delete) who then writes state
+  - a tool created by an untrusted user
+  - data whose `state_head` isn't in the chain
+  - data from a signer without `write` at its `state_head`
+  - data anchored before the signer joined
+
+Run the e2e suites against the local stack after each step (`restart_e2e_containers.sh`).

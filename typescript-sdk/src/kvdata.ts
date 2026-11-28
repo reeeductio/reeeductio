@@ -6,7 +6,10 @@
 
 import {
   signData,
+  verifySignature,
+  extractPublicKey,
   encodeBase64,
+  decodeBase64,
   stringToBytes,
 } from './crypto.js';
 import { debugLog, errorLog } from './debug.js';
@@ -15,7 +18,7 @@ import type {
   DataSetResponse,
   ApiError,
 } from './types.js';
-import { createApiError, NotFoundError } from './exceptions.js';
+import { createApiError, NotFoundError, SignatureError } from './exceptions.js';
 
 /**
  * Compute signature for data entry.
@@ -45,6 +48,45 @@ export async function computeDataSignature(
 }
 
 /**
+ * Verify that a data entry was signed for this space and path.
+ *
+ * The signature is checked against the space and path the caller asked for,
+ * not anything the server reports, so the server cannot serve one path's
+ * value in place of another's.
+ *
+ * @param spaceId - Typed space identifier the entry was requested from
+ * @param path - Data path the entry was requested from
+ * @param entry - Entry returned by the server
+ * @param expectedSigner - If given, the entry must be signed by this typed ID
+ * @throws SignatureError if the signature is invalid or the signer is unexpected
+ */
+export async function verifyDataEntry(
+  spaceId: string,
+  path: string,
+  entry: DataEntry,
+  expectedSigner?: string
+): Promise<void> {
+  if (expectedSigner !== undefined && entry.signed_by !== expectedSigner) {
+    throw new SignatureError(
+      `Data at ${path} was signed by ${entry.signed_by}, expected ${expectedSigner}`
+    );
+  }
+  let publicKey: Uint8Array;
+  let signature: Uint8Array;
+  try {
+    publicKey = extractPublicKey(entry.signed_by);
+    signature = decodeBase64(entry.signature);
+  } catch (e) {
+    throw new SignatureError(`Data at ${path} has a malformed signer or signature: ${e}`);
+  }
+  // Sign input uses the base64 data string exactly as stored (see computeDataSignature)
+  const sigInput = stringToBytes(`${spaceId}|${path}|${entry.data}|${entry.signed_at}`);
+  if (!(await verifySignature(sigInput, signature, publicKey))) {
+    throw new SignatureError(`Data at ${path} failed signature verification`);
+  }
+}
+
+/**
  * Get data value at path.
  *
  * @param fetchFn - Fetch function
@@ -52,14 +94,18 @@ export async function computeDataSignature(
  * @param token - JWT bearer token
  * @param spaceId - Typed space identifier
  * @param path - Data path (e.g., "profiles/alice", "settings/theme")
- * @returns DataEntry with the stored data
+ * @param expectedSigner - If given, require the entry to be signed by this typed ID
+ * @returns DataEntry with the stored data, its signature verified
+ * @throws NotFoundError if no data exists at this path
+ * @throws SignatureError if the entry's signature does not verify for this space and path
  */
 export async function getData(
   fetchFn: typeof fetch,
   baseUrl: string,
   token: string,
   spaceId: string,
-  path: string
+  path: string,
+  expectedSigner?: string
 ): Promise<DataEntry> {
   const url = `${baseUrl}/spaces/${spaceId}/data/${path}`;
 
@@ -82,6 +128,7 @@ export async function getData(
   }
 
   const entry = (await response.json()) as DataEntry;
+  await verifyDataEntry(spaceId, path, entry, expectedSigner);
   debugLog('data', 'GET data ok', { status: response.status, spaceId, path });
   return entry;
 }

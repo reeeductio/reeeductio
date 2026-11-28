@@ -48,7 +48,9 @@ Each data entry is a single signed value at a path. Writing to a path replaces t
     const status = bytesToString(await space.getPlaintextData('presence/alice'));
     ```
 
-The SDK signs each write with the writer's key, and the server rejects a write whose signature is older than the value already stored, which blocks replay of stale values.
+The SDK signs each write with the writer's key, over the space ID, path, value and timestamp. On every read, the SDK checks that signature against the space and path it asked for, so a server can't serve one path's value (or another space's) in place of another. To also check *who* wrote a value, pass the writer's ID as `expected_signer` / `expectedSigner`. The user-data methods below always require that the value was written by you.
+
+The server rejects a write whose signature is older than the value already stored, which blocks replay of stale values. Data is a plain key-value store, though: a misbehaving server could still serve an older value or claim one is missing. Use state when you need history the client can check.
 
 !!! note "Data paths are looked up by key"
     There is no "list all entries under a prefix" call. You reach a data entry by knowing its path. Use predictable paths (`user/{id}/settings`, `orders/{order_id}`), or keep an index somewhere: in a message, a state entry, or another data entry.

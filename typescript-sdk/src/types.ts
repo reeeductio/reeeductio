@@ -124,8 +124,11 @@ export interface MessagesResponse {
  * Simple key-value data entry with cryptographic signature.
  */
 export interface DataEntry {
-  /** Data path using slug-formatted segments */
-  path: string;
+  /**
+   * Data path. The server's GET response does not include it; signatures are
+   * always verified against the path the client requested, never this field.
+   */
+  path?: string;
   /** Base64-encoded data */
   data: string;
   /** Ed25519 signature over (space_id|path|data|signed_at) */

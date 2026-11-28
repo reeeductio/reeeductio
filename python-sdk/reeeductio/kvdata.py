@@ -10,8 +10,8 @@ from datetime import datetime, timezone
 
 import httpx
 
-from .crypto import encode_base64, sign_data
-from .exceptions import NotFoundError, ValidationError
+from .crypto import Ed25519KeyPair, decode_base64, encode_base64, sign_data, verify_signature
+from .exceptions import NotFoundError, SignatureError, ValidationError
 from .models import DataEntry
 
 
@@ -45,10 +45,48 @@ def compute_data_signature(
     return sign_data(sig_input, private_key)
 
 
+def verify_data_entry(
+    space_id: str,
+    path: str,
+    entry: DataEntry,
+    expected_signer: str | None = None,
+) -> None:
+    """
+    Verify that a data entry was signed for this space and path.
+
+    The signature is checked against the space and path the caller asked for,
+    not anything the server reports, so the server cannot serve one path's
+    value in place of another's.
+
+    Args:
+        space_id: Typed space identifier the entry was requested from
+        path: Data path the entry was requested from
+        entry: Entry returned by the server
+        expected_signer: If given, the entry must be signed by this typed ID
+
+    Raises:
+        SignatureError: If the signature is invalid or the signer is unexpected
+    """
+    if expected_signer is not None and entry.signed_by != expected_signer:
+        raise SignatureError(
+            f"Data at {path} was signed by {entry.signed_by}, expected {expected_signer}"
+        )
+    try:
+        public_key = Ed25519KeyPair.from_typed_public_key(entry.signed_by)
+        signature = decode_base64(entry.signature)
+    except Exception as e:
+        raise SignatureError(f"Data at {path} has a malformed signer or signature: {e}") from e
+    # Sign input uses the base64 data string exactly as stored (see compute_data_signature)
+    sig_input = f"{space_id}|{path}|{entry.data}|{entry.signed_at}".encode()
+    if not verify_signature(sig_input, signature, public_key):
+        raise SignatureError(f"Data at {path} failed signature verification")
+
+
 def get_data(
     client: httpx.Client,
     space_id: str,
     path: str,
+    expected_signer: str | None = None,
 ) -> DataEntry:
     """
     Get data value at path.
@@ -57,31 +95,35 @@ def get_data(
         client: Authenticated httpx client
         space_id: Typed space identifier
         path: Data path (e.g., "profiles/alice", "settings/theme")
+        expected_signer: If given, require the entry to be signed by this typed ID
 
     Returns:
-        DataEntry with the stored data
+        DataEntry with the stored data, its signature verified
 
     Raises:
         NotFoundError: If no data exists at this path
+        SignatureError: If the entry's signature does not verify for this space and path
         ValidationError: If request fails
     """
     try:
         response = client.get(f"/spaces/{space_id}/data/{path}")
         response.raise_for_status()
-        data = response.json()
-        return DataEntry(**data)
+        entry = DataEntry(**response.json())
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 404:
             raise NotFoundError(f"No data found at path: {path}") from e
         raise ValidationError(f"Failed to get data: {e.response.text}") from e
     except Exception as e:
         raise ValidationError(f"Failed to get data: {e}") from e
+    verify_data_entry(space_id, path, entry, expected_signer)
+    return entry
 
 
 async def get_data_async(
     client: httpx.AsyncClient,
     space_id: str,
     path: str,
+    expected_signer: str | None = None,
 ) -> DataEntry:
     """
     Async version of get_data.
@@ -90,25 +132,28 @@ async def get_data_async(
         client: Authenticated async httpx client
         space_id: Typed space identifier
         path: Data path
+        expected_signer: If given, require the entry to be signed by this typed ID
 
     Returns:
-        DataEntry with the stored data
+        DataEntry with the stored data, its signature verified
 
     Raises:
         NotFoundError: If no data exists at this path
+        SignatureError: If the entry's signature does not verify for this space and path
         ValidationError: If request fails
     """
     try:
         response = await client.get(f"/spaces/{space_id}/data/{path}")
         response.raise_for_status()
-        data = response.json()
-        return DataEntry(**data)
+        entry = DataEntry(**response.json())
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 404:
             raise NotFoundError(f"No data found at path: {path}") from e
         raise ValidationError(f"Failed to get data: {e.response.text}") from e
     except Exception as e:
         raise ValidationError(f"Failed to get data: {e}") from e
+    verify_data_entry(space_id, path, entry, expected_signer)
+    return entry
 
 
 def set_data(

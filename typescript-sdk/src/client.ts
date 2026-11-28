@@ -725,25 +725,34 @@ export class Space {
   /**
    * Get plaintext data value at path.
    *
+   * The entry's signature is verified against this space and path.
+   *
    * @param path - Data path
+   * @param expectedSigner - If given, require the entry to be signed by this typed ID
    * @returns Plaintext data bytes
+   * @throws SignatureError if the signature does not verify, or the signer is not expectedSigner
    */
-  async getPlaintextData(path: string): Promise<Uint8Array> {
+  async getPlaintextData(path: string, expectedSigner?: string): Promise<Uint8Array> {
     const token = await this.auth.getToken();
-    const entry = await getData(this.fetchFn, this.baseUrl, token, this.spaceId, path);
+    const entry = await getData(this.fetchFn, this.baseUrl, token, this.spaceId, path, expectedSigner);
     return decodeBase64(entry.data);
   }
 
   /**
    * Get encrypted data value at path and decrypt it.
    *
+   * The entry's signature is verified against this space and path before
+   * decrypting, so the server cannot substitute another path's ciphertext.
+   *
    * @param path - Data path
    * @param key - Decryption key. Defaults to this.dataKey if not provided.
+   * @param expectedSigner - If given, require the entry to be signed by this typed ID
    * @returns Decrypted plaintext data bytes
+   * @throws SignatureError if the signature does not verify, or the signer is not expectedSigner
    */
-  async getEncryptedData(path: string, key?: Uint8Array): Promise<Uint8Array> {
+  async getEncryptedData(path: string, key?: Uint8Array, expectedSigner?: string): Promise<Uint8Array> {
     const token = await this.auth.getToken();
-    const entry = await getData(this.fetchFn, this.baseUrl, token, this.spaceId, path);
+    const entry = await getData(this.fetchFn, this.baseUrl, token, this.spaceId, path, expectedSigner);
     const encryptedBytes = decodeBase64(entry.data);
     return decryptAesGcm(encryptedBytes, key ?? this.dataKey);
   }
@@ -801,12 +810,14 @@ export class Space {
    * @param path - Relative data path (e.g., "notes", "settings/theme")
    * @returns Decrypted plaintext data bytes
    * @throws Error if no userSymmetricKey was provided to the Space constructor
+   * @throws SignatureError if the entry was not signed by this user for this path
    */
   async getEncryptedUserData(path: string): Promise<Uint8Array> {
     if (this.userDataKey === null) {
       throw new Error('userSymmetricKey is required for user-private encryption');
     }
-    return this.getEncryptedData(`user/${this.getUserId()}/${path}`, this.userDataKey);
+    const userId = this.getUserId();
+    return this.getEncryptedData(`user/${userId}/${path}`, this.userDataKey, userId);
   }
 
   /**

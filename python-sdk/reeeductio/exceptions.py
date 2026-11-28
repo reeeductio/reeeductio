@@ -27,6 +27,16 @@ class ValidationError(ReeeductioError):
     pass
 
 
+class SignatureError(ValidationError):
+    """Raised when a signed entry from the server fails verification.
+
+    For example, a data entry whose signature does not cover the requested
+    space and path, or that was signed by someone other than the expected signer.
+    """
+
+    pass
+
+
 class ChainError(ReeeductioError):
     """Raised for message hash chain problems: a conflicting write or a chain that fails validation."""
 

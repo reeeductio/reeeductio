@@ -239,13 +239,15 @@ The general-purpose store for application records. Each path holds one signed va
 
 Non-admin members need a capability on `data/{path}` to read or write. See [Granting access to data](../concepts/state-and-data.md#granting-access-to-data).
 
-### `getPlaintextData(path) → Promise<Uint8Array>`
+### `getPlaintextData(path, expectedSigner?) → Promise<Uint8Array>`
 
 Get a value from the key-value store. Throws `NotFoundError` if nothing is stored at `path`.
 
-### `getEncryptedData(path, key?) → Promise<Uint8Array>`
+The SDK checks the entry's signature against this space and `path`, so the server can't hand you a value written somewhere else. Throws `SignatureError` if the check fails. Pass `expectedSigner` (a typed user or tool ID) to also require that a particular member wrote the value.
 
-Get and decrypt a value. Decrypts with `dataKey` (shared by all space members) unless you pass `key`.
+### `getEncryptedData(path, key?, expectedSigner?) → Promise<Uint8Array>`
+
+Get and decrypt a value. Decrypts with `dataKey` (shared by all space members) unless you pass `key`. The signature is checked as for `getPlaintextData` before decrypting.
 
 ### `setPlaintextData(path, data) → Promise<DataSetResponse>`
 
@@ -395,6 +397,7 @@ Enable OPAQUE for this space (admin only).
 | `AuthorizationError` | Server returned 403 |
 | `NotFoundError` | Resource does not exist (404) |
 | `ValidationError` | Invalid request or data (400) |
+| `SignatureError` | Subclass of `ValidationError`: a data entry's signature doesn't match the requested space and path, or it wasn't signed by `expectedSigner` |
 | `ChainError` | Message chain integrity check failed |
 | `ChainConflictError` | Subclass of `ChainError`: another writer posted first (409). Thrown for compare-and-swap writes, or after the append retries run out |
 | `BlobError` | Blob upload or download failed |
