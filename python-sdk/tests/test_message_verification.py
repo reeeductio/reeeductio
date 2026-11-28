@@ -19,7 +19,8 @@ import pytest
 
 from reeeductio import ChainError, NotFoundError, SignatureError, UnauthorizedWriteError, ValidationError
 from reeeductio.client import AsyncSpace, Space
-from reeeductio.crypto import decode_urlsafe_base64, encode_base64, generate_keypair, sign_data
+from reeeductio import signatures
+from reeeductio.crypto import encode_base64, generate_keypair
 from reeeductio.local_store import LocalMessageStore
 from reeeductio.messages import compute_message_hash
 from reeeductio.models import Message
@@ -36,7 +37,7 @@ def make_msg(
     sender = keypair.to_tool_id() if as_tool else keypair.to_user_id()
     data_b64 = encode_base64(data)
     message_hash = compute_message_hash(space_id, topic_id, msg_type, prev_hash, data_b64, sender)
-    signature = sign_data(decode_urlsafe_base64(message_hash), (signer or keypair).private_key)
+    signature = signatures.sign(signatures.message_signing_input(message_hash), (signer or keypair).private_key)
     return Message(
         message_hash=message_hash,
         topic_id=topic_id,

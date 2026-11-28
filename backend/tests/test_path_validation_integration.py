@@ -15,6 +15,7 @@ import sys
 from pathlib import Path
 
 # Add tests directory to path to import conftest
+import signatures
 sys.path.insert(0, str(Path(__file__).parent))
 
 import conftest
@@ -49,7 +50,7 @@ def admin_token(space, admin_keypair):
     challenge = challenge_response['challenge']
 
     # Sign challenge (sign the base64 string encoded as UTF-8)
-    message = challenge.encode('utf-8')
+    message = signatures.auth_signing_input(space.space_id, admin_keypair['user_id'], challenge)
     signature = admin_keypair['private'].sign(message)
     signature_b64 = base64.b64encode(signature).decode()
 

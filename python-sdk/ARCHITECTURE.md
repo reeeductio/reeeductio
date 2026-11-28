@@ -57,7 +57,7 @@ message_hash = SHA256(topic_id|type|prev_hash|data|sender)
 Each message includes:
 - `message_hash`: Content-addressed identifier
 - `prev_hash`: Link to previous message
-- `signature`: Ed25519 signature over the message_hash
+- `signature`: Ed25519 signature over `reeeductio message v1|` + the message_hash bytes
 - `sender`: User/tool that created the message
 - `data`: Encrypted payload (base64)
 - `type`: Message category or state path
@@ -125,11 +125,19 @@ Pure data models using dataclasses:
 
 Cryptographic primitives:
 - `generate_keypair()`: Create Ed25519 key pair
-- `sign_data()`, `verify_signature()`: Ed25519 operations
+- `sign_data()`, `verify_signature()`: raw Ed25519 primitives, used only by `signatures.py`
 - `compute_hash()`: SHA256 hashing
 - `derive_key()`: HKDF-SHA256 key derivation
 - `to_message_id()`, `to_blob_id()`: Typed identifier creation
 - `encode_base64()`, `decode_base64()`: Data encoding
+
+### signatures.py
+
+Domain-separated signature inputs (see docs-internal/SIGNATURES.md):
+- `AUTH_LABEL`, `MESSAGE_LABEL`, `DATA_LABEL`, `SPACE_REGISTRATION_LABEL`
+- `auth_signing_input()`, `message_signing_input()`, `data_signing_input()`, `space_registration_signing_input()`
+- `sign()`, `verify()`: refuse unlabelled input
+- `is_canonical_challenge()`: the login challenge format check
 
 ### auth.py
 

@@ -5,11 +5,15 @@ These tests run against a live backend with MinIO and Firestore emulator.
 Start the services with: docker-compose -f docker-compose.e2e.yml up -d
 """
 import os
+import sys
 import pytest
 import httpx
 import base64
 import time
 from cryptography.hazmat.primitives.asymmetric import ed25519
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
+import signatures  # noqa: E402
 
 # Default e2e backend URL
 E2E_BACKEND_URL = os.environ.get("E2E_BACKEND_URL", "http://localhost:8000")
@@ -134,7 +138,7 @@ def e2e_auth_token(e2e_client, e2e_keypair):
     challenge = challenge_data['challenge']
 
     # Sign challenge
-    signature_bytes = private_key.sign(challenge.encode('utf-8'))
+    signature_bytes = private_key.sign(signatures.auth_signing_input(space_id, user_id, challenge))
     signature = base64.b64encode(signature_bytes).decode('utf-8')
 
     # Verify and get token

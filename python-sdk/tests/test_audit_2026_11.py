@@ -62,7 +62,6 @@ def _inject_transport(monkeypatch, client_cls, handler):
     monkeypatch.setattr(client_cls, "__init__", patched)
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT_2026_11 C1: client signs any challenge the server sends")
 @pytest.mark.parametrize("session_cls", [AuthSession, AsyncAuthSession], ids=["sync", "async"])
 @pytest.mark.asyncio
 async def test_login_challenge_cannot_produce_a_data_entry_signature(owner, monkeypatch, session_cls):

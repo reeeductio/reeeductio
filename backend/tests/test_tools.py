@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 # Add tests directory to path to import conftest
+import signatures
 sys.path.insert(0, str(Path(__file__).parent))
 
 from authorization import AuthorizationEngine
@@ -499,7 +500,7 @@ class TestToolAuthentication:
         challenge = challenge_response['challenge']
 
         # 2. Sign challenge with tool's private key
-        message = challenge.encode('utf-8')
+        message = signatures.auth_signing_input(unique_space.space_id, tool_id, challenge)
         signature = tool_private.sign(message)
         signature_b64 = base64.b64encode(signature).decode()
 
@@ -527,7 +528,7 @@ class TestToolAuthentication:
         challenge_response = unique_space.create_challenge(tool_id)
         challenge = challenge_response['challenge']
 
-        message = challenge.encode('utf-8')
+        message = signatures.auth_signing_input(unique_space.space_id, tool_id, challenge)
         signature = tool_private.sign(message)
         signature_b64 = base64.b64encode(signature).decode()
 
@@ -546,7 +547,7 @@ class TestToolUseLimiting:
         challenge_response = space.create_challenge(user_id)
         challenge = challenge_response['challenge']
 
-        message = challenge.encode('utf-8')
+        message = signatures.auth_signing_input(space.space_id, user_id, challenge)
         signature = private_key.sign(message)
         signature_b64 = base64.b64encode(signature).decode()
 

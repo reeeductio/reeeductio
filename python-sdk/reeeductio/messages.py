@@ -10,16 +10,14 @@ import base64
 
 import httpx
 
+from . import signatures
 from .crypto import (
     Ed25519KeyPair,
     compute_hash,
     decode_base64,
-    decode_urlsafe_base64,
     decrypt_aes_gcm,
     encode_base64,
-    sign_data,
     to_message_id,
-    verify_signature,
 )
 from .exceptions import ChainConflictError, ChainError, NotFoundError, SignatureError, ValidationError
 from .models import Message, MessageCreated
@@ -101,9 +99,8 @@ def post_message(
         sender=sender_public_key_typed,
     )
 
-    # Sign the message hash
-    message_hash_bytes = decode_urlsafe_base64(message_hash)
-    signature = sign_data(message_hash_bytes, sender_private_key)
+    # Sign "reeeductio message v1|" + the typed message hash bytes
+    signature = signatures.sign(signatures.message_signing_input(message_hash), sender_private_key)
 
     # Create request body
     body = {
@@ -177,9 +174,8 @@ async def post_message_async(
         sender=sender_public_key_typed,
     )
 
-    # Sign the message hash
-    message_hash_bytes = decode_urlsafe_base64(message_hash)
-    signature = sign_data(message_hash_bytes, sender_private_key)
+    # Sign "reeeductio message v1|" + the typed message hash bytes
+    signature = signatures.sign(signatures.message_signing_input(message_hash), sender_private_key)
 
     # Create request body
     body = {
@@ -441,10 +437,10 @@ def verify_message(
     try:
         public_key = Ed25519KeyPair.from_typed_public_key(msg.sender)
         signature = decode_base64(msg.signature)
-        signed_bytes = decode_urlsafe_base64(msg.message_hash)
+        signed_bytes = signatures.message_signing_input(msg.message_hash)
     except Exception as e:
         raise SignatureError(f"Message {msg.message_hash} has a malformed sender or signature: {e}") from e
-    if not verify_signature(signed_bytes, signature, public_key):
+    if not signatures.verify(signed_bytes, signature, public_key):
         raise SignatureError(f"Message {msg.message_hash} failed signature verification")
 
 

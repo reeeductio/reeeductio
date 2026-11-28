@@ -1,7 +1,8 @@
 """
 Cryptographic utilities for E2EE messaging system
 
-Provides Ed25519 signature verification and hash computation.
+Provides hash computation and message signature verification.
+All signature inputs are built in signatures.py.
 Uses typed identifiers for all public keys and hashes.
 """
 
@@ -9,8 +10,7 @@ import hashlib
 import base64
 import json
 from typing import Optional
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-from cryptography.exceptions import InvalidSignature
+import signatures
 from identifiers import (
     TypedIdentifier, IdType,
     encode_space_id, encode_user_id, encode_message_id, encode_blob_id,
@@ -36,38 +36,6 @@ class CryptoUtils:
         """Encode JSON-compatible object to base64 string"""
         return CryptoUtils.base64_encode(json.dumps(obj).encode())
 
-    def verify_signature(
-        self,
-        message: bytes,
-        signature: bytes,
-        public_key: bytes
-    ) -> bool:
-        """
-        Verify Ed25519 signature
-        
-        Args:
-            message: The message that was signed
-            signature: The signature to verify
-            public_key: The Ed25519 public key (32 bytes)
-        
-        Returns:
-            True if signature is valid, False otherwise
-        """
-        try:
-            # Create Ed25519PublicKey object
-            key = Ed25519PublicKey.from_public_bytes(public_key)
-            
-            # Verify signature
-            key.verify(signature, message)
-            return True
-        except InvalidSignature:
-            print("Signature is invalid")
-            return False
-        except Exception as e:
-            # Log unexpected errors
-            print(f"Signature verification error: {e}")
-            return False
-    
     def compute_message_hash(
         self,
         space_id: str,
@@ -127,15 +95,13 @@ class CryptoUtils:
         Raises:
             ValueError: If message_hash is not a MESSAGE type identifier
         """
-        # Decode and verify it's a message type
+        # The signature covers the labelled typed identifier (see signatures.py).
         tid = decode_identifier(message_hash)
         if tid.id_type != IdType.MESSAGE:
             raise ValueError(f"Expected MESSAGE type, got {tid.id_type.name}")
-
-        # Sign over the full typed identifier (33 bytes: header + hash)
-        # This proves the signer intends to sign specifically a message hash
-        message_bytes = tid.to_bytes()
-        return self.verify_signature(message_bytes, signature, sender_public_key)
+        return signatures.verify(
+            signatures.message_signing_input(tid.to_bytes()), signature, sender_public_key
+        )
 
     @staticmethod
     def sha256_hash(data: bytes) -> bytes:

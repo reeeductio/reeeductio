@@ -90,11 +90,18 @@ paths:
                   challenge:
                     type: string
                     format: base64
-                    description: Random nonce to sign
+                    description: |
+                      Standard base64 (with padding) of exactly 32 random bytes (44 characters).
+                      Clients refuse to sign a challenge in any other format.
                   expires_at:
                     type: integer
                     format: int64
                     description: Unix timestamp in milliseconds when challenge expires
+                  space_id:
+                    type: string
+                    description: |
+                      The space this challenge is for. It is part of the signed auth input.
+                      Admin clients use it because they don't know the admin space ID before logging in.
         '400':
           $ref: '#/components/responses/BadRequest'
 
@@ -122,11 +129,14 @@ paths:
                 signature:
                   type: string
                   format: base64
-                  description: Signature of challenge
+                  description: |
+                    Ed25519 signature over the UTF-8 string
+                    `reeeductio auth v1|{space_id}|{public_key}|{challenge}`
+                    (see docs-internal/SIGNATURES.md). Unlabelled signatures are rejected.
                 challenge:
                   type: string
                   format: base64
-                  description: The challenge that was signed
+                  description: The challenge that was signed (exactly as issued)
       responses:
         '200':
           description: Authentication successful
@@ -614,7 +624,7 @@ paths:
                 signature:
                   type: string
                   format: base64
-                  description: Ed25519 signature over (space_id|path|data|signed_at|state_head) by signer, with state_head "null" if empty (REQUIRED for all data writes)
+                  description: Ed25519 signature by signer over the UTF-8 string `reeeductio data v1|{space_id}|{path}|{data}|{signed_at}|{state_head}`, with state_head "null" if empty (REQUIRED for all data writes)
                 signed_by:
                   type: string
                   pattern: '^[A-Za-z0-9_-]{44}$'
@@ -791,7 +801,7 @@ paths:
                 signature:
                   type: string
                   format: base64
-                  description: Ed25519 signature over message_hash by sender
+                  description: Ed25519 signature by sender over the bytes `reeeductio message v1|` followed by the 33 decoded bytes of message_hash
                 signed_at:
                   type: integer
                   format: int64
@@ -928,7 +938,7 @@ paths:
                 signature:
                   type: string
                   format: base64
-                  description: Ed25519 signature over message_hash by sender
+                  description: Ed25519 signature by sender over the bytes `reeeductio message v1|` followed by the 33 decoded bytes of message_hash
       responses:
         '201':
           description: Message created successfully
@@ -1226,11 +1236,18 @@ paths:
                   challenge:
                     type: string
                     format: base64
-                    description: Random nonce to sign
+                    description: |
+                      Standard base64 (with padding) of exactly 32 random bytes (44 characters).
+                      Clients refuse to sign a challenge in any other format.
                   expires_at:
                     type: integer
                     format: int64
                     description: Unix timestamp in milliseconds when challenge expires
+                  space_id:
+                    type: string
+                    description: |
+                      The space this challenge is for. It is part of the signed auth input.
+                      Admin clients use it because they don't know the admin space ID before logging in.
         '400':
           $ref: '#/components/responses/BadRequest'
 
@@ -1258,11 +1275,14 @@ paths:
                 signature:
                   type: string
                   format: base64
-                  description: Signature of challenge
+                  description: |
+                    Ed25519 signature over the UTF-8 string
+                    `reeeductio auth v1|{space_id}|{public_key}|{challenge}`
+                    (see docs-internal/SIGNATURES.md). Unlabelled signatures are rejected.
                 challenge:
                   type: string
                   format: base64
-                  description: The challenge that was signed
+                  description: The challenge that was signed (exactly as issued)
       responses:
         '200':
           description: Authentication successful
@@ -1432,7 +1452,7 @@ components:
         signature:
           type: string
           format: base64
-          description: Ed25519 signature over message_hash by sender
+          description: Ed25519 signature by sender over the bytes `reeeductio message v1|` followed by the 33 decoded bytes of message_hash
         server_timestamp:
           type: integer
           format: int64

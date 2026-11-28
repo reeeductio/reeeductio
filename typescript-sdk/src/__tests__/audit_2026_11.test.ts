@@ -27,7 +27,7 @@ async function replayAll(spaceId: string, messages: Message[]) {
 }
 
 describe('C1: the login challenge must not work as a signing oracle', () => {
-  it.fails('a login cannot be turned into a forged data entry', async () => {
+  it('a login cannot be turned into a forged data entry', async () => {
     const owner = await generateKeyPair();
     const spaceId = toSpaceId(owner.publicKey);
     const state = new StateChain(spaceId);

@@ -4,13 +4,11 @@
  * Provides utilities for reading and writing signed data entries.
  */
 
+import { dataSigningInput, sign, verify } from './signatures.js';
 import {
-  signData,
-  verifySignature,
   extractPublicKey,
   encodeBase64,
   decodeBase64,
-  stringToBytes,
 } from './crypto.js';
 import { debugLog, errorLog } from './debug.js';
 import type {
@@ -54,7 +52,7 @@ import { verifyMessage } from './messages.js';
 /**
  * Compute signature for data entry.
  *
- * Signature is over: space_id|path|base64(data)|signed_at|state_head,
+ * Signature is over: "reeeductio data v1|" + space_id|path|base64(data)|signed_at|state_head,
  * with state_head "null" if the state chain was empty.
  *
  * @param spaceId - Typed space identifier
@@ -76,17 +74,7 @@ export async function computeDataSignature(
   // The server verifies against the base64-encoded data string from the JSON body,
   // so we must sign over the same base64 representation.
   const dataB64 = encodeBase64(data);
-  return signData(dataSigInput(spaceId, path, dataB64, signedAt, stateHead), privateKey);
-}
-
-function dataSigInput(
-  spaceId: string,
-  path: string,
-  dataB64: string,
-  signedAt: number,
-  stateHead: string | null | undefined
-): Uint8Array {
-  return stringToBytes(`${spaceId}|${path}|${dataB64}|${signedAt}|${stateHead ?? 'null'}`);
+  return sign(dataSigningInput(spaceId, path, dataB64, signedAt, stateHead), privateKey);
 }
 
 /**
@@ -122,8 +110,8 @@ export async function verifyDataEntry(
     throw new SignatureError(`Data at ${path} has a malformed signer or signature: ${e}`);
   }
   // Sign input uses the base64 data string exactly as stored (see computeDataSignature)
-  const sigInput = dataSigInput(spaceId, path, entry.data, entry.signed_at, entry.state_head);
-  if (!(await verifySignature(sigInput, signature, publicKey))) {
+  const sigInput = dataSigningInput(spaceId, path, entry.data, entry.signed_at, entry.state_head);
+  if (!(await verify(sigInput, signature, publicKey))) {
     throw new SignatureError(`Data at ${path} failed signature verification`);
   }
 }

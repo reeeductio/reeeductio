@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 # Add tests directory to path to import conftest
+import signatures
 sys.path.insert(0, str(Path(__file__).parent))
 
 import conftest
@@ -179,7 +180,7 @@ def test_unauthorized_user_insertion_rejected(unique_space, unique_admin_keypair
     # Sign with attacker's key
     message_tid = decode_identifier(message_hash)
     message_bytes = message_tid.to_bytes()
-    signature_bytes = attacker_private.sign(message_bytes)
+    signature_bytes = attacker_private.sign(signatures.message_signing_input(message_bytes))
     signature = base64.b64encode(signature_bytes).decode('utf-8')
 
     # Directly insert into message store (bypassing authorization)
@@ -229,7 +230,7 @@ def test_capabilities_rejected_for_untrusted_user(unique_space, unique_admin_key
         data = crypto.base64_encode_object(contents)
         message_hash = crypto.compute_message_hash(space_id, "state", path, prev_hash, data, attacker_id)
         message_tid = decode_identifier(message_hash)
-        signature_bytes = attacker_private.sign(message_tid.to_bytes())
+        signature_bytes = attacker_private.sign(signatures.message_signing_input(message_tid.to_bytes()))
         signature = base64.b64encode(signature_bytes).decode('utf-8')
 
         unique_space.message_store.add_message(
@@ -287,7 +288,7 @@ def test_tool_capabilities_rejected_for_untrusted_tool(unique_space, unique_admi
         data = crypto.base64_encode_object(contents)
         message_hash = crypto.compute_message_hash(space_id, "state", path, prev_hash, data, attacker_tool_id)
         message_tid = decode_identifier(message_hash)
-        signature_bytes = attacker_tool_private.sign(message_tid.to_bytes())
+        signature_bytes = attacker_tool_private.sign(signatures.message_signing_input(message_tid.to_bytes()))
         signature = base64.b64encode(signature_bytes).decode('utf-8')
 
         unique_space.message_store.add_message(

@@ -19,6 +19,7 @@ from data_store import DataStore
 from message_store import MessageStore
 from event_sourced_state_store import EventSourcedStateStore
 from crypto import CryptoUtils
+import signatures
 from blob_store import BlobStore
 from authorization import AuthorizationEngine
 from identifiers import extract_public_key
@@ -134,8 +135,10 @@ class Space:
         Returns:
             Dictionary with challenge and expires_at
         """
-        challenge_bytes = secrets.token_bytes(32)
-        challenge = self.crypto.base64_encode(challenge_bytes)
+        # Standard base64 (with padding) of 32 random bytes: the only format
+        # clients will sign (see signatures.is_canonical_challenge).
+        challenge_bytes = secrets.token_bytes(signatures.CHALLENGE_BYTES)
+        challenge = base64.b64encode(challenge_bytes).decode("ascii")
         expires_at = int(time.time() * 1000) + (expiry_seconds * 1000)
 
         challenge_key = member_id
@@ -165,7 +168,8 @@ class Space:
         Args:
             member_id: User or tool public key identifier (U_* or T_*)
             challenge: The challenge string to verify
-            signature: Base64-encoded signature of the challenge
+            signature: Base64-encoded signature over
+                "reeeductio auth v1|{space_id}|{member_id}|{challenge}"
 
         Returns:
             True if verification succeeds
@@ -174,6 +178,10 @@ class Space:
             ValueError: If challenge not found, expired, or signature invalid
         """
         challenge_key = member_id
+
+        # Only canonical challenges (standard base64 of 32 bytes) are ever issued
+        if not signatures.is_canonical_challenge(challenge):
+            raise ValueError("Challenge mismatch: malformed challenge")
 
         # Check if challenge exists
         if challenge_key not in self.challenges:
@@ -196,10 +204,13 @@ class Space:
         except Exception as e:
             raise ValueError(f"Invalid user identifier: {e}")
 
-        message = challenge.encode('utf-8')
-        signature_bytes = self.crypto.base64_decode(signature)
+        signing_input = signatures.auth_signing_input(self.space_id, member_id, challenge)
+        try:
+            signature_bytes = base64.b64decode(signature, validate=True)
+        except Exception:
+            raise ValueError("Invalid signature")
 
-        if not self.crypto.verify_signature(message, signature_bytes, user_pubkey_bytes):
+        if not signatures.verify(signing_input, signature_bytes, user_pubkey_bytes):
             raise ValueError("Invalid signature")
 
         # Check if user is a member of this space
@@ -1722,15 +1733,6 @@ class Space:
             signature_bytes,
             sender_pubkey_bytes
         )
-
-    def verify_signature(
-        self,
-        message: bytes,
-        signature: bytes,
-        public_key: bytes
-    ) -> bool:
-        """Verify a generic signature"""
-        return self.crypto.verify_signature(message, signature, public_key)
 
     #region Stats
     # ========================================================================

@@ -179,13 +179,14 @@ class ChallengeRequest(BaseModel):
 
 
 class ChallengeResponse(BaseModel):
-    challenge: str = Field(..., description="Base64-encoded random nonce")
+    challenge: str = Field(..., description="Standard base64 (with padding) of 32 random bytes")
     expires_at: int = Field(..., description="Unix timestamp")
+    space_id: str = Field(..., description="Space the challenge is for; part of the signed auth input")
 
 
 class VerifyRequest(BaseModel):
     public_key: str
-    signature: str = Field(..., description="Base64-encoded signature of challenge")
+    signature: str = Field(..., description="Base64-encoded Ed25519 signature over 'reeeductio auth v1|{space_id}|{public_key}|{challenge}'")
     challenge: str
 
 
@@ -197,7 +198,7 @@ class TokenResponse(BaseModel):
 class KVData(BaseModel):
     """Data item for use with /data endpoints."""
     data: str = Field(..., description="Base64-encoded state data")
-    signature: str = Field(..., description="Ed25519 signature over (space_id|path|data|signed_at|state_head), with state_head 'null' if empty")
+    signature: str = Field(..., description="Ed25519 signature over 'reeeductio data v1|' + (space_id|path|data|signed_at|state_head), with state_head 'null' if empty")
     signed_by: str = Field(..., description="Typed user/tool identifier of signer")
     signed_at: int = Field(..., description="Unix timestamp in milliseconds when entry was signed")
     state_head: Optional[str] = Field(
@@ -212,7 +213,7 @@ class MessagePost(BaseModel):
     prev_hash: Optional[str] = Field(None, description="SHA256 of previous message")
     data: str = Field(..., description="Base64-encoded message content", max_length=102_400)
     message_hash: str = Field(..., description="SHA256 hash of this message")
-    signature: str = Field(..., description="Base64-encoded Ed25519 signature over message_hash")
+    signature: str = Field(..., description="Base64-encoded Ed25519 signature over 'reeeductio message v1|' + the 33 typed message_hash bytes")
 
 
 class Message(BaseModel):
@@ -310,7 +311,8 @@ async def auth_challenge(
 
     return ChallengeResponse(
         challenge=result["challenge"],
-        expires_at=result["expires_at"]
+        expires_at=result["expires_at"],
+        space_id=space.space_id,
     )
 
 
@@ -1039,9 +1041,12 @@ async def admin_auth_challenge(request: ChallengeRequest):
     logger.debug(f"Admin challenge requested: user={request.public_key[:16]}...")
     result = admin_space.create_challenge(request.public_key, CHALLENGE_EXPIRY_SECONDS)
 
+    # The admin client doesn't know the admin space ID yet, but the signed
+    # auth input includes it, so tell the client which space this is for.
     return ChallengeResponse(
         challenge=result["challenge"],
-        expires_at=result["expires_at"]
+        expires_at=result["expires_at"],
+        space_id=admin_space.space_id,
     )
 
 

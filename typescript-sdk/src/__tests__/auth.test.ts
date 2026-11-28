@@ -376,7 +376,7 @@ describe('AdminAuthSession', () => {
       mockFetch
         .mockResolvedValueOnce({
           ok: true,
-          json: async () => ({ challenge: challengeBase64 }),
+          json: async () => ({ challenge: challengeBase64, space_id: toSpaceId(keyPair.publicKey) }),
         })
         .mockResolvedValueOnce({
           ok: true,
@@ -416,7 +416,7 @@ describe('AdminAuthSession', () => {
       mockFetch
         .mockResolvedValueOnce({
           ok: true,
-          json: async () => ({ challenge: challengeBase64 }),
+          json: async () => ({ challenge: challengeBase64, space_id: toSpaceId(keyPair.publicKey) }),
         })
         .mockResolvedValueOnce({
           ok: true,

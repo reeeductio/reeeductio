@@ -20,6 +20,7 @@ from sqlite_message_store import SqliteMessageStore
 from event_sourced_state_store import EventSourcedStateStore
 from sqlite_data_store import SqliteDataStore
 from crypto import CryptoUtils
+import signatures
 from authorization import AuthorizationEngine
 from identifiers import encode_space_id, encode_user_id
 from filesystem_blob_store import FilesystemBlobStore
@@ -257,8 +258,8 @@ def sign_data_entry(
             f"signer_user_id ({signer_user_id}) does not match the provided private key's public key"
         )
 
-    # Create signature message: space_id|path|data|signed_at|state_head
-    message = f"{space_id}|{path}|{data}|{signed_at}|{state_head or 'null'}".encode('utf-8')
+    # Labelled data-entry signature input (see backend/signatures.py)
+    message = signatures.data_signing_input(space_id, path, data, signed_at, state_head)
     signature_bytes = signer_private_key.sign(message)
     signature = base64.b64encode(signature_bytes).decode('utf-8')
 
@@ -347,7 +348,7 @@ def set_space_state(space, path, contents, token, keypair):
         from identifiers import decode_identifier
         message_tid = decode_identifier(message_hash)
         message_bytes = message_tid.to_bytes()
-        signature_bytes = keypair['private'].sign(message_bytes)
+        signature_bytes = keypair['private'].sign(signatures.message_signing_input(message_bytes))
         signature = crypto.base64_encode(signature_bytes)
         print(f"Saving state at {path} with signature {signature}")
 
@@ -360,7 +361,7 @@ def authenticate_with_challenge(space, user_id, private_key):
     challenge_response = space.create_challenge(user_id)
     challenge = challenge_response['challenge']
 
-    message = challenge.encode('utf-8')
+    message = signatures.auth_signing_input(space.space_id, user_id, challenge)
     signature = private_key.sign(message)
     signature_b64 = base64.b64encode(signature).decode()
 
@@ -392,7 +393,7 @@ def delete_space_state(space: Space, path: str, token: str, keypair: Dict[str,An
     from identifiers import decode_identifier
     message_tid = decode_identifier(message_hash)
     message_bytes = message_tid.to_bytes()
-    signature_bytes = keypair['private'].sign(message_bytes)
+    signature_bytes = keypair['private'].sign(signatures.message_signing_input(message_bytes))
     signature = crypto.base64_encode(signature_bytes)
 
     import asyncio

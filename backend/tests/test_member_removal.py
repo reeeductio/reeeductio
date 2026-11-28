@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 sys.path.insert(0, str(Path(__file__).parent))
 
 import conftest
+import signatures
 from crypto import CryptoUtils
 from identifiers import decode_identifier, encode_tool_id, encode_user_id
 
@@ -40,7 +41,7 @@ def post_topic_message(space, topic_id, text, token, keypair):
     prev_hash = head["message_hash"] if head else None
     data = base64.b64encode(text.encode()).decode()
     message_hash = crypto.compute_message_hash(space.space_id, topic_id, "chat.text", prev_hash, data, keypair["id"])
-    signature = crypto.base64_encode(keypair["private"].sign(decode_identifier(message_hash).to_bytes()))
+    signature = crypto.base64_encode(keypair["private"].sign(signatures.message_signing_input(message_hash)))
     return asyncio.run(space.post_message(topic_id, message_hash, "chat.text", prev_hash, data, signature, token))
 
 

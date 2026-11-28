@@ -2,10 +2,9 @@
  * Test helpers for building messages the way an honest client would.
  */
 import { computeMessageHash } from '../messages.js';
+import { messageSigningInput, sign } from '../signatures.js';
 import {
-  decodeUrlSafeBase64,
   encodeBase64,
-  signData,
   stringToBytes,
   toUserId,
   toToolId,
@@ -28,7 +27,7 @@ export async function makeSignedMessage(
   const sender = options.asTool ? toToolId(keyPair.publicKey) : toUserId(keyPair.publicKey);
   const dataB64 = encodeBase64(typeof data === 'string' ? stringToBytes(data) : data);
   const messageHash = computeMessageHash(spaceId, topicId, type, prevHash, dataB64, sender);
-  const signature = await signData(decodeUrlSafeBase64(messageHash), (options.signer ?? keyPair).privateKey);
+  const signature = await sign(messageSigningInput(messageHash), (options.signer ?? keyPair).privateKey);
   return {
     message_hash: messageHash,
     topic_id: topicId,

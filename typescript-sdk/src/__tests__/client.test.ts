@@ -721,7 +721,7 @@ describe('AdminClient', () => {
       mockFetch
         .mockResolvedValueOnce({
           ok: true,
-          json: async () => ({ challenge: encodeBase64(challengeBytes) }),
+          json: async () => ({ challenge: encodeBase64(challengeBytes), space_id: toSpaceId(keyPair.publicKey) }),
         })
         .mockResolvedValueOnce({
           ok: true,
@@ -753,7 +753,7 @@ describe('AdminClient', () => {
         // Auth challenge
         .mockResolvedValueOnce({
           ok: true,
-          json: async () => ({ challenge: encodeBase64(challengeBytes) }),
+          json: async () => ({ challenge: encodeBase64(challengeBytes), space_id: toSpaceId(keyPair.publicKey) }),
         })
         // Auth verify
         .mockResolvedValueOnce({
@@ -791,7 +791,7 @@ describe('AdminClient', () => {
         // Auth challenge
         .mockResolvedValueOnce({
           ok: true,
-          json: async () => ({ challenge: encodeBase64(challengeBytes) }),
+          json: async () => ({ challenge: encodeBase64(challengeBytes), space_id: toSpaceId(keyPair.publicKey) }),
         })
         // Auth verify
         .mockResolvedValueOnce({

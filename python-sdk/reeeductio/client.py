@@ -1647,7 +1647,8 @@ class AdminSpace(Space):
         """
         from datetime import datetime, timezone
 
-        from .crypto import encode_base64, sign_data
+        from . import signatures
+        from .crypto import encode_base64
 
         # Derive space_id from the space keypair
         space_id = space_keypair.to_space_id()
@@ -1658,11 +1659,12 @@ class AdminSpace(Space):
         # Get current timestamp in milliseconds
         created_at = int(datetime.now(timezone.utc).timestamp() * 1000)
 
-        # Create the canonical message to sign: {space_id}|{created_by}|{created_at}
-        canonical_message = f"{space_id}|{created_by}|{created_at}"
-
-        # Sign with the space's private key to prove ownership
-        signature = sign_data(canonical_message.encode("utf-8"), space_keypair.private_key)
+        # Sign "reeeductio space-registration v1|{space_id}|{created_by}|{created_at}"
+        # with the space's private key to prove ownership
+        signature = signatures.sign(
+            signatures.space_registration_signing_input(space_id, created_by, created_at),
+            space_keypair.private_key,
+        )
         space_signature = encode_base64(signature)
 
         # Create the registration data
@@ -1792,7 +1794,8 @@ class AdminClient:
 
     def _authenticate_locked(self) -> str:
         """Run the admin handshake. Caller must hold ``_auth_lock``."""
-        from .crypto import encode_base64, sign_data
+        from .auth import sign_admin_challenge
+        from .crypto import encode_base64
         from .exceptions import AuthenticationError
 
         with httpx.Client(base_url=self.base_url) as client:
@@ -1809,9 +1812,8 @@ class AdminClient:
             except Exception as e:
                 raise AuthenticationError(f"Failed to get admin challenge: {e}") from e
 
-            # Step 2: Sign the challenge string (UTF-8 encoded, not base64-decoded)
-            challenge_bytes = challenge_data["challenge"].encode("utf-8")
-            signature = sign_data(challenge_bytes, self.keypair.private_key)
+            # Step 2: Check the challenge's format and sign the labelled auth input
+            signature = sign_admin_challenge(challenge_data, self.keypair.to_user_id(), self.keypair.private_key)
 
             # Step 3: Verify signature and get token
             try:
@@ -2031,7 +2033,8 @@ class AsyncAdminClient:
 
     async def _authenticate_locked(self) -> str:
         """Run the admin handshake. Caller must hold the auth lock."""
-        from .crypto import encode_base64, sign_data
+        from .auth import sign_admin_challenge
+        from .crypto import encode_base64
         from .exceptions import AuthenticationError
 
         async with httpx.AsyncClient(base_url=self.base_url) as client:
@@ -2048,9 +2051,8 @@ class AsyncAdminClient:
             except Exception as e:
                 raise AuthenticationError(f"Failed to get admin challenge: {e}") from e
 
-            # Step 2: Sign the challenge string (UTF-8 encoded, not base64-decoded)
-            challenge_bytes = challenge_data["challenge"].encode("utf-8")
-            signature = sign_data(challenge_bytes, self.keypair.private_key)
+            # Step 2: Check the challenge's format and sign the labelled auth input
+            signature = sign_admin_challenge(challenge_data, self.keypair.to_user_id(), self.keypair.private_key)
 
             # Step 3: Verify signature and get token
             try:
@@ -3591,7 +3593,8 @@ class AsyncAdminSpace(AsyncSpace):
         """
         from datetime import datetime, timezone
 
-        from .crypto import encode_base64, sign_data
+        from . import signatures
+        from .crypto import encode_base64
 
         # Derive space_id from the space keypair
         space_id = space_keypair.to_space_id()
@@ -3602,11 +3605,12 @@ class AsyncAdminSpace(AsyncSpace):
         # Get current timestamp in milliseconds
         created_at = int(datetime.now(timezone.utc).timestamp() * 1000)
 
-        # Create the canonical message to sign: {space_id}|{created_by}|{created_at}
-        canonical_message = f"{space_id}|{created_by}|{created_at}"
-
-        # Sign with the space's private key to prove ownership
-        signature = sign_data(canonical_message.encode("utf-8"), space_keypair.private_key)
+        # Sign "reeeductio space-registration v1|{space_id}|{created_by}|{created_at}"
+        # with the space's private key to prove ownership
+        signature = signatures.sign(
+            signatures.space_registration_signing_input(space_id, created_by, created_at),
+            space_keypair.private_key,
+        )
         space_signature = encode_base64(signature)
 
         # Create the registration data

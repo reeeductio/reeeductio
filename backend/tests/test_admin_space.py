@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from admin_space import AdminSpace, AdminSpaceValidationError
 from crypto import CryptoUtils
+import signatures
 from identifiers import encode_space_id, encode_user_id, decode_identifier
 
 
@@ -51,7 +52,7 @@ def set_space_state(space, path, contents, token, keypair):
     # Sign the message hash
     message_tid = decode_identifier(message_hash)
     message_bytes = message_tid.to_bytes()
-    signature_bytes = keypair['private'].sign(message_bytes)
+    signature_bytes = keypair['private'].sign(signatures.message_signing_input(message_bytes))
     signature = crypto.base64_encode(signature_bytes)
 
     # Call async function from sync context
@@ -63,7 +64,7 @@ def authenticate_with_challenge(space, user_id, private_key):
     challenge_response = space.create_challenge(user_id)
     challenge = challenge_response['challenge']
 
-    message = challenge.encode('utf-8')
+    message = signatures.auth_signing_input(space.space_id, user_id, challenge)
     signature = private_key.sign(message)
     signature_b64 = base64.b64encode(signature).decode()
 
@@ -182,8 +183,7 @@ def grant_space_creator_role(space, user_keypair, admin_keypair, token):
 def create_space_signature(space_keypair, created_by, created_at):
     """Create a valid space_signature for registration"""
     space_id = space_keypair['space_id']
-    canonical_message = f"{space_id}|{created_by}|{created_at}"
-    message_bytes = canonical_message.encode('utf-8')
+    message_bytes = signatures.space_registration_signing_input(space_id, created_by, created_at)
     signature_bytes = space_keypair['private'].sign(message_bytes)
     return base64.b64encode(signature_bytes).decode('utf-8')
 
@@ -298,8 +298,9 @@ class TestAdminSpaceValidation:
         # Create registration with wrong signature (signed by user, not space)
         created_at = int(time.time() * 1000)
         # Sign with user's key instead of space's key
-        canonical_message = f"{new_space_keypair['space_id']}|{server_user_keypair['id']}|{created_at}"
-        message_bytes = canonical_message.encode('utf-8')
+        message_bytes = signatures.space_registration_signing_input(
+            new_space_keypair['space_id'], server_user_keypair['id'], created_at
+        )
         wrong_signature_bytes = server_user_keypair['private'].sign(message_bytes)
         wrong_signature = base64.b64encode(wrong_signature_bytes).decode('utf-8')
 

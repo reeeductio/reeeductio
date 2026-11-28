@@ -97,11 +97,26 @@ export {
   createApiError,
 } from './exceptions.js';
 
+// Domain-separated signatures (see docs-internal/SIGNATURES.md)
+export {
+  AUTH_LABEL,
+  MESSAGE_LABEL,
+  DATA_LABEL,
+  SPACE_REGISTRATION_LABEL,
+  CHALLENGE_BYTES,
+  isCanonicalChallenge,
+  authSigningInput,
+  messageSigningInput,
+  dataSigningInput,
+  spaceRegistrationSigningInput,
+  sign,
+  verify,
+} from './signatures.js';
+export { signChallenge } from './auth.js';
+
 // Crypto utilities
 export {
   generateKeyPair,
-  signData,
-  verifySignature,
   computeHash,
   deriveKey,
   encryptAesGcm,

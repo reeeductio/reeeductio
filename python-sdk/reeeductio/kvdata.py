@@ -14,7 +14,8 @@ from typing import Final
 
 import httpx
 
-from .crypto import Ed25519KeyPair, decode_base64, encode_base64, sign_data, verify_signature
+from . import signatures
+from .crypto import Ed25519KeyPair, decode_base64, encode_base64
 from .exceptions import ChainConflictError, NotFoundError, SignatureError, ValidationError
 from .messages import verify_message
 from .models import DataEntry, Message
@@ -67,8 +68,8 @@ def compute_data_signature(
     """
     Compute signature for data entry.
 
-    Signature is over: space_id|path|base64(data)|signed_at|state_head,
-    with state_head "null" if the state chain was empty.
+    Signature is over: "reeeductio data v1|" + space_id|path|base64(data)|signed_at|state_head,
+    with state_head "null" if the state chain was empty (see signatures.data_signing_input).
 
     Args:
         space_id: Typed space identifier
@@ -84,11 +85,11 @@ def compute_data_signature(
     # The server verifies against the base64-encoded data string from the JSON body,
     # so we must sign over the same base64 representation.
     data_b64 = encode_base64(data)
-    return sign_data(_data_sig_input(space_id, path, data_b64, signed_at, state_head), private_key)
+    return signatures.sign(_data_sig_input(space_id, path, data_b64, signed_at, state_head), private_key)
 
 
 def _data_sig_input(space_id: str, path: str, data_b64: str, signed_at: int, state_head: str | None) -> bytes:
-    return f"{space_id}|{path}|{data_b64}|{signed_at}|{state_head or 'null'}".encode()
+    return signatures.data_signing_input(space_id, path, data_b64, signed_at, state_head)
 
 
 def verify_data_entry(
@@ -124,7 +125,7 @@ def verify_data_entry(
         raise SignatureError(f"Data at {path} has a malformed signer or signature: {e}") from e
     # Sign input uses the base64 data string exactly as stored (see compute_data_signature)
     sig_input = _data_sig_input(space_id, path, entry.data, entry.signed_at, entry.state_head)
-    if not verify_signature(sig_input, signature, public_key):
+    if not signatures.verify(sig_input, signature, public_key):
         raise SignatureError(f"Data at {path} failed signature verification")
 
 

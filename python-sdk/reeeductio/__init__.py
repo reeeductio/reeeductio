@@ -7,6 +7,7 @@ A clean, modern SDK for end-to-end encrypted messaging with capability-based aut
 from .auth import AsyncAuthSession, AuthSession
 from .client import APPEND, AdminClient, AsyncAdminClient, AsyncSpace, Space
 from .local_store import LocalMessageStore
+from . import signatures
 from .crypto import (
     Ed25519KeyPair,
     compute_hash,
@@ -17,10 +18,8 @@ from .crypto import (
     encode_urlsafe_base64,
     generate_keypair,
     get_identifier_type,
-    sign_data,
     to_blob_id,
     to_message_id,
-    verify_signature,
 )
 from .exceptions import (
     AuthenticationError,
@@ -86,8 +85,7 @@ __all__ = [
     # Crypto utilities
     "Ed25519KeyPair",
     "generate_keypair",
-    "sign_data",
-    "verify_signature",
+    "signatures",
     "compute_hash",
     "derive_key",
     "to_message_id",

@@ -26,8 +26,9 @@ No authentication required.
 
 ```json
 {
-  "challenge": "<base64-encoded nonce>",
-  "expires_at": 1700000000
+  "challenge": "<standard base64 of 32 random bytes>",
+  "expires_at": 1700000000,
+  "space_id": "S..."
 }
 ```
 
@@ -45,7 +46,7 @@ POST /spaces/{space_id}/auth/verify
 {
   "public_key": "U...",
   "challenge": "<challenge from previous step>",
-  "signature": "<base64-encoded Ed25519 signature over the challenge>"
+  "signature": "<base64 Ed25519 signature over 'reeeductio auth v1|{space_id}|{public_key}|{challenge}'>"
 }
 ```
 
@@ -136,7 +137,7 @@ POST /spaces/{space_id}/topics/{topic_id}/messages
   "prev_hash": "M...",
   "data": "<base64-encoded payload, max 100 KB>",
   "message_hash": "<SHA-256 of canonical fields>",
-  "signature": "<Ed25519 signature over message_hash>"
+  "signature": "<Ed25519 signature over 'reeeductio message v1|' + the 33 message_hash bytes>"
 }
 ```
 
@@ -309,7 +310,7 @@ PUT /spaces/{space_id}/data/{path}
 ```json
 {
   "data": "<base64>",
-  "signature": "<Ed25519 signature over space_id|path|data|signed_at|state_head>",
+  "signature": "<Ed25519 signature over 'reeeductio data v1|space_id|path|data|signed_at|state_head'>",
   "signed_by": "U...",
   "signed_at": 1700000000000,
   "state_head": "M..."
@@ -387,7 +388,7 @@ These endpoints use a separate admin authentication session. The admin space ID 
 POST /admin/auth/challenge
 ```
 
-Same as the space challenge, but targets the admin space without needing to know its ID in advance.
+Same as the space challenge, but targets the admin space without needing to know its ID in advance. The response's `space_id` is the admin space ID, which the client puts in the signed auth input.
 
 ### Admin verify
 

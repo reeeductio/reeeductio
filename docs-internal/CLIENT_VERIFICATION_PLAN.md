@@ -61,7 +61,7 @@ Tests: [test_message_verification.py](../python-sdk/tests/test_message_verificat
 - Verify hashes everywhere a message comes in: `get_state`, `get_state_history`, `get_message`, gap fill, `stream_messages`, plus the existing `get_messages`.
 - Check the returned `topic_id` against the topic requested. In `get_state`, also check `type == path` and `topic_id == "state"`.
 - Remove the missing-data skip in the chain helpers. Reject `data` that is `None` or `undefined`, and hash `""` like any other value.
-- Verify message signatures: Ed25519 over the decoded `message_hash`, with the key taken from `sender`. On its own this only proves the sender's key signed. It matters once steps 2 and 3 are in.
+- Verify message signatures: Ed25519 over `reeeductio message v1|` + the decoded `message_hash` (see [SIGNATURES.md](SIGNATURES.md)), with the key taken from `sender`. On its own this only proves the sender's key signed. It matters once steps 2 and 3 are in.
 - Verify messages before writing them to the local store.
 - Error type: `ChainError` for hash and chain failures, `SignatureError` for signature failures.
 

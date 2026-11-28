@@ -131,7 +131,7 @@ export interface DataEntry {
   path?: string;
   /** Base64-encoded data */
   data: string;
-  /** Ed25519 signature over (space_id|path|data|signed_at|state_head), state_head "null" if empty */
+  /** Ed25519 signature over "reeeductio data v1|" + (space_id|path|data|signed_at|state_head), state_head "null" if empty */
   signature: string;
   /** Typed user/tool identifier of signer */
   signed_by: string;
@@ -241,10 +241,12 @@ export interface RoleGrant {
  * Challenge response from authentication endpoint.
  */
 export interface ChallengeResponse {
-  /** Random nonce to sign (base64-encoded) */
+  /** Random nonce: standard base64 (with padding) of exactly 32 bytes */
   challenge: string;
   /** Unix timestamp in milliseconds when challenge expires */
   expires_at: number;
+  /** Space the challenge is for; part of the signed auth input */
+  space_id?: string;
 }
 
 /**

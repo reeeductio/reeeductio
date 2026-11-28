@@ -7,14 +7,12 @@
 import {
   computeHash,
   toMessageId,
-  decodeUrlSafeBase64,
   decodeBase64,
   encodeBase64,
-  signData,
-  verifySignature,
   extractPublicKey,
   stringToBytes,
 } from './crypto.js';
+import { messageSigningInput, sign, verify } from './signatures.js';
 import { debugLog, warnLog, errorLog } from './debug.js';
 import type {
   Message,
@@ -95,9 +93,8 @@ export async function postMessage(
     senderPublicKeyTyped
   );
 
-  // Sign the message hash (sign the typed identifier bytes)
-  const messageHashBytes = decodeUrlSafeBase64(messageHash);
-  const signature = await signData(messageHashBytes, senderPrivateKey);
+  // Sign "reeeductio message v1|" + the typed message hash bytes
+  const signature = await sign(messageSigningInput(messageHash), senderPrivateKey);
   const signatureBase64 = encodeBase64(signature);
 
   // Create request body
@@ -336,11 +333,11 @@ export async function verifyMessage(
   try {
     publicKey = extractPublicKey(msg.sender);
     signature = decodeBase64(msg.signature);
-    signedBytes = decodeUrlSafeBase64(msg.message_hash);
+    signedBytes = messageSigningInput(msg.message_hash);
   } catch (e) {
     throw new SignatureError(`Message ${msg.message_hash} has a malformed sender or signature: ${e}`);
   }
-  if (!(await verifySignature(signedBytes, signature, publicKey))) {
+  if (!(await verify(signedBytes, signature, publicKey))) {
     throw new SignatureError(`Message ${msg.message_hash} failed signature verification`);
   }
 }

@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 # Add tests directory to path to import conftest
+import signatures
 sys.path.insert(0, str(Path(__file__).parent))
 
 from main import app, authenticate_websocket, space_manager
@@ -227,7 +228,7 @@ class TestWebSocketMessageBroadcasting:
             space_id, topic_id, "chat.text", None, data, admin_id
         )
         signature = crypto.base64_encode(
-            admin_private.sign(msg_hash.encode('utf-8'))
+            admin_private.sign(signatures.message_signing_input(msg_hash))
         )
 
         message_store.add_message(
