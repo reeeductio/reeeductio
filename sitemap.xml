@@ -2,106 +2,110 @@
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
     <url>
          <loc>https://reeeductio.github.io/reeeductio/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/DOCS_PLAN/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/TODO/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/concepts/access-control/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/concepts/blobs/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/concepts/spaces/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/concepts/state-and-data/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/concepts/topics-and-messages/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/getting-started/quickstart-python/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/getting-started/quickstart-typescript/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/getting-started/running-the-server/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/how-to/add-users/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/how-to/create-a-space/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/how-to/manage-permissions/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/how-to/password-login/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/how-to/self-hosting/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/how-to/send-messages/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
+    </url>
+    <url>
+         <loc>https://reeeductio.github.io/reeeductio/how-to/store-app-data/</loc>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/how-to/store-files/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/how-to/tool-accounts/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/reference/api/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/reference/python-sdk/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/reference/server-config/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/reference/typescript-sdk/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/security/internals/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/security/overview/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
     <url>
          <loc>https://reeeductio.github.io/reeeductio/security/threat-model/</loc>
-         <lastmod>2026-11-27</lastmod>
+         <lastmod>2026-11-28</lastmod>
     </url>
 </urlset>

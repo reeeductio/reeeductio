@@ -16,7 +16,7 @@
         <link rel="prev" href="../send-messages/">
       
       
-        <link rel="next" href="../manage-permissions/">
+        <link rel="next" href="../store-app-data/">
       
       
         
@@ -1054,6 +1054,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../store-app-data/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Store App Data
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../manage-permissions/" class="md-nav__link">
         
   
@@ -1646,7 +1674,7 @@
 </div>
 <div class="admonition warning">
 <p class="admonition-title">Save your DEK</p>
-<p>Without the DEK you cannot decrypt the blob. Store it somewhere safe alongside the blob ID — for example, encrypted inside a message or in the space's State.</p>
+<p>Without the DEK you cannot decrypt the blob. Store it somewhere safe alongside the blob ID — for example, inside an encrypted message, or in an encrypted <a href="../../concepts/state-and-data/#data-the-application-key-value-store">data entry</a> (<code>set_encrypted_user_data</code> if only the uploader should be able to read the file).</p>
 </div>
 <h2 id="downloading-and-decrypting">Downloading and decrypting<a class="headerlink" href="#downloading-and-decrypting" title="Permanent link">&para;</a></h2>
 <div class="tabbed-set tabbed-alternate" data-tabs="2:2"><input checked="checked" id="__tabbed_2_1" name="__tabbed_2" type="radio" /><input id="__tabbed_2_2" name="__tabbed_2" type="radio" /><div class="tabbed-labels"><label for="__tabbed_2_1">Python</label><label for="__tabbed_2_2">TypeScript</label></div>

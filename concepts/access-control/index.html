@@ -1154,6 +1154,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../how-to/store-app-data/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Store App Data
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../how-to/manage-permissions/" class="md-nav__link">
         
   
@@ -1922,11 +1950,12 @@
 <p>The <code>{self}</code> wildcard lets you give each user write access to <em>only</em> their own data:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span>
 <a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>    <span class="n">role_name</span><span class="o">=</span><span class="s1">'member'</span><span class="p">,</span>
-<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>    <span class="n">cap_id</span><span class="o">=</span><span class="s1">'own-profile'</span><span class="p">,</span>
-<a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>    <span class="n">capability</span><span class="o">=</span><span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'write'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'state/profiles/</span><span class="si">{self}</span><span class="s1">'</span><span class="p">},</span>
+<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a>    <span class="n">cap_id</span><span class="o">=</span><span class="s1">'own-data'</span><span class="p">,</span>
+<a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>    <span class="n">capability</span><span class="o">=</span><span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'write'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'data/user/</span><span class="si">{self}</span><span class="s1">/{...}'</span><span class="p">},</span>
 <a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a><span class="p">)</span>
 </code></pre></div>
-<p>A user with this capability can write to <code>state/profiles/{their_own_id}</code> but not to any other profile path.</p>
+<p>A user with this capability can read and write anything under <code>data/user/{their_own_id}/</code>, and nothing under any other user's prefix. That prefix is where <code>set_encrypted_user_data</code> / <code>setEncryptedUserData</code> store values, so this one capability is all a user needs for private settings and drafts. See <a href="../state-and-data/#user-private-data">User-private data</a>.</p>
+<p>The same wildcard works for state paths (<code>state/profiles/{self}</code>), but prefer data for per-user values. State is a shared, permanent log, which suits membership and permissions better than per-user records.</p>
 <hr />
 <h2 id="state-paths-used-by-the-authorization-system">State paths used by the authorization system<a class="headerlink" href="#state-paths-used-by-the-authorization-system" title="Permanent link">&para;</a></h2>
 <p>All auth state lives under the <code>auth/</code> prefix and follows this layout:</p>
@@ -1943,7 +1972,7 @@
 <h2 id="related-concepts">Related concepts<a class="headerlink" href="#related-concepts" title="Permanent link">&para;</a></h2>
 <ul>
 <li><a href="../spaces/">Spaces</a> — access control is per-space</li>
-<li><a href="../state-and-data/">State &amp; Data</a> — auth state is stored in the space's State store</li>
+<li><a href="../state-and-data/">State &amp; Data</a> — auth data lives in State; app data usually belongs in Data</li>
 <li><a href="../topics-and-messages/">Topics &amp; Messages</a> — topic read/write is controlled by capabilities</li>
 </ul>
 

@@ -1076,6 +1076,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../how-to/store-app-data/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Store App Data
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../how-to/manage-permissions/" class="md-nav__link">
         
   
@@ -1649,7 +1677,7 @@
 
 <h1 id="spaces">Spaces<a class="headerlink" href="#spaces" title="Permanent link">&para;</a></h1>
 <p>A <strong>space</strong> is the top-level container in rEEEductio. Think of it as a secure, encrypted workspace — like a group chat room, a shared project folder, or a per-user data silo, depending on how you use it.</p>
-<p>Everything in rEEEductio lives inside a space: messages, files, structured state, and key-value data. Access to a space is controlled by cryptographic keys, not passwords or API tokens.</p>
+<p>Everything in rEEEductio lives inside a space: messages, files, hash-chained state, and key-value data. Access to a space is controlled by cryptographic keys, not passwords or API tokens.</p>
 <h2 id="what-a-space-contains">What a space contains<a class="headerlink" href="#what-a-space-contains" title="Permanent link">&para;</a></h2>
 <pre class="mermaid"><code>graph TD
     S["Space (S...)"]
@@ -1674,8 +1702,8 @@
 </tr>
 <tr>
 <td><strong>State</strong></td>
-<td>Named paths with version history</td>
-<td>User profiles, config, access control</td>
+<td>Hash-chained paths with full history</td>
+<td>Membership, permissions, auditable config</td>
 </tr>
 <tr>
 <td><strong>Blobs</strong></td>
@@ -1684,8 +1712,8 @@
 </tr>
 <tr>
 <td><strong>Data</strong></td>
-<td>Lightweight signed key-value pairs</td>
-<td>Ephemeral metadata, flags</td>
+<td>Signed key-value store, latest value only</td>
+<td>App records, per-user private data, write-once records</td>
 </tr>
 <tr>
 <td><strong>Members</strong></td>
@@ -1697,7 +1725,7 @@
 <h2 id="space-identity">Space identity<a class="headerlink" href="#space-identity" title="Permanent link">&para;</a></h2>
 <p>Every space has two complementary keys:</p>
 <p><strong>Ed25519 key pair</strong> — the <em>signing</em> identity. The public key is encoded into the space ID and user ID. The private key proves who you are to the server.</p>
-<p><strong>Symmetric root</strong> — a 32-byte random secret shared among the space's members. The SDK uses it with HKDF to derive separate encryption keys for messages, state, and blobs, without any single key doing double-duty.</p>
+<p><strong>Symmetric root</strong> — a 32-byte random secret shared among the space's members. The SDK uses it with HKDF to derive separate encryption keys for messages, state, and data, without any single key doing double-duty.</p>
 <pre class="mermaid"><code>graph TD
     SR["Symmetric Root (32 random bytes)"]
     SR --&gt;|HKDF| MK["message_key (per space)"]

@@ -923,6 +923,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../how-to/store-app-data/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Store App Data
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../how-to/manage-permissions/" class="md-nav__link">
         
   
@@ -1416,6 +1444,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Encryption">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#binding-ciphertexts-to-their-context" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Binding ciphertexts to their context
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -1578,6 +1623,23 @@
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="Encryption">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#binding-ciphertexts-to-their-context" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Binding ciphertexts to their context
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -1743,10 +1805,35 @@
 <li><strong>Wire format</strong>: <code>IV (12 bytes) ‖ ciphertext ‖ tag (16 bytes)</code>, base64-encoded</li>
 </ul>
 <p>AES-GCM provides both confidentiality and integrity — a corrupted or tampered ciphertext will fail to decrypt.</p>
+<h3 id="binding-ciphertexts-to-their-context">Binding ciphertexts to their context<a class="headerlink" href="#binding-ciphertexts-to-their-context" title="Permanent link">&para;</a></h3>
+<p>Every ciphertext is encrypted with AES-GCM <strong>associated data</strong> (AAD) that names where it belongs. A ciphertext moved somewhere else, or re-sent under another sender, fails to decrypt. The server holds no symmetric keys, so it can't make a new ciphertext for the new place.</p>
+<table>
+<thead>
+<tr>
+<th>Content</th>
+<th>Associated data</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Messages</td>
+<td><code>reeeductio message v1\|{spaceId}\|{topicId}\|{type}\|{sender}</code></td>
+</tr>
+<tr>
+<td>State</td>
+<td>Same as messages, with topic <code>state</code> and the state path as the type</td>
+</tr>
+<tr>
+<td>Data (shared and user-private)</td>
+<td><code>reeeductio data v1\|{spaceId}\|{path}\|{signedBy}</code></td>
+</tr>
+</tbody>
+</table>
+<p>Topic IDs and paths are slugs, and space and user IDs are fixed length, so the fields can't run together. Blobs take optional AAD from the app. Their keys live inside messages or data entries, which are already bound.</p>
 <h2 id="message-integrity-hash-chains">Message integrity: hash chains<a class="headerlink" href="#message-integrity-hash-chains" title="Permanent link">&para;</a></h2>
 <p>Every message in a topic has:</p>
 <ul>
-<li><code>message_hash</code>: SHA-256 of <code>{spaceId}|{topicId}|{prevHash}|{type}|{data}|{sender}|{signature}</code></li>
+<li><code>message_hash</code>: SHA-256 of <code>{spaceId}|{topicId}|{type}|{prevHash}|{data}|{sender}</code>, where <code>prevHash</code> is <code>null</code> for the first message</li>
 <li><code>prev_hash</code>: the <code>message_hash</code> of the previous message (or <code>null</code> for the first)</li>
 <li><code>signature</code>: Ed25519 signature by the sender over the message hash</li>
 </ul>

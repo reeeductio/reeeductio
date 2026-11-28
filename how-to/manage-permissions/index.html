@@ -13,7 +13,7 @@
         <link rel="canonical" href="https://reeeductio.github.io/reeeductio/how-to/manage-permissions/">
       
       
-        <link rel="prev" href="../store-files/">
+        <link rel="prev" href="../store-app-data/">
       
       
         <link rel="next" href="../password-login/">
@@ -927,6 +927,34 @@
                 
   
   
+  
+  
+    <li class="md-nav__item">
+      <a href="../store-app-data/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Store App Data
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
     
   
   
@@ -1122,6 +1150,17 @@
     <span class="md-ellipsis">
       
         Full member (read + post, not delete)
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#shared-records-plus-write-once-submissions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Shared records, plus write-once submissions
       
     </span>
   </a>
@@ -1746,6 +1785,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#shared-records-plus-write-once-submissions" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Shared records, plus write-once submissions
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#moderator-read-post-delete-messages" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1840,7 +1890,7 @@
 </div>
 </div>
 <h2 id="granting-capabilities-to-a-role">Granting capabilities to a role<a class="headerlink" href="#granting-capabilities-to-a-role" title="Permanent link">&para;</a></h2>
-<p>A capability specifies an <code>op</code> (operation) and a <code>path</code> (resource). The path supports wildcards.</p>
+<p>A capability specifies an <code>op</code> (operation) and a <code>path</code> (resource). The path starts with the kind of resource it covers (<code>topics/</code>, <code>state/</code>, <code>data/</code>, or <code>blobs/</code>) and supports wildcards.</p>
 <h3 id="available-operations">Available operations<a class="headerlink" href="#available-operations" title="Permanent link">&para;</a></h3>
 <table>
 <thead>
@@ -1913,19 +1963,26 @@
 <a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a>    <span class="n">capability</span><span class="o">=</span><span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'create'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'topics/</span><span class="si">{any}</span><span class="s1">/messages/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">},</span>
 <a id="__codelineno-2-13" name="__codelineno-2-13" href="#__codelineno-2-13"></a><span class="p">)</span>
 <a id="__codelineno-2-14" name="__codelineno-2-14" href="#__codelineno-2-14"></a>
-<a id="__codelineno-2-15" name="__codelineno-2-15" href="#__codelineno-2-15"></a><span class="c1"># Read and write own profile only</span>
+<a id="__codelineno-2-15" name="__codelineno-2-15" href="#__codelineno-2-15"></a><span class="c1"># Read and write own private data only (where set_encrypted_user_data stores values)</span>
 <a id="__codelineno-2-16" name="__codelineno-2-16" href="#__codelineno-2-16"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span>
 <a id="__codelineno-2-17" name="__codelineno-2-17" href="#__codelineno-2-17"></a>    <span class="n">role_name</span><span class="o">=</span><span class="s1">'member'</span><span class="p">,</span>
-<a id="__codelineno-2-18" name="__codelineno-2-18" href="#__codelineno-2-18"></a>    <span class="n">cap_id</span><span class="o">=</span><span class="s1">'own-profile'</span><span class="p">,</span>
-<a id="__codelineno-2-19" name="__codelineno-2-19" href="#__codelineno-2-19"></a>    <span class="n">capability</span><span class="o">=</span><span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'write'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'state/profiles/</span><span class="si">{self}</span><span class="s1">'</span><span class="p">},</span>
+<a id="__codelineno-2-18" name="__codelineno-2-18" href="#__codelineno-2-18"></a>    <span class="n">cap_id</span><span class="o">=</span><span class="s1">'own-data'</span><span class="p">,</span>
+<a id="__codelineno-2-19" name="__codelineno-2-19" href="#__codelineno-2-19"></a>    <span class="n">capability</span><span class="o">=</span><span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'write'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'data/user/</span><span class="si">{self}</span><span class="s1">/{...}'</span><span class="p">},</span>
 <a id="__codelineno-2-20" name="__codelineno-2-20" href="#__codelineno-2-20"></a><span class="p">)</span>
 <a id="__codelineno-2-21" name="__codelineno-2-21" href="#__codelineno-2-21"></a>
-<a id="__codelineno-2-22" name="__codelineno-2-22" href="#__codelineno-2-22"></a><span class="c1"># Moderator can delete any message</span>
+<a id="__codelineno-2-22" name="__codelineno-2-22" href="#__codelineno-2-22"></a><span class="c1"># Edit only the shared documents you wrote</span>
 <a id="__codelineno-2-23" name="__codelineno-2-23" href="#__codelineno-2-23"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span>
-<a id="__codelineno-2-24" name="__codelineno-2-24" href="#__codelineno-2-24"></a>    <span class="n">role_name</span><span class="o">=</span><span class="s1">'moderator'</span><span class="p">,</span>
-<a id="__codelineno-2-25" name="__codelineno-2-25" href="#__codelineno-2-25"></a>    <span class="n">cap_id</span><span class="o">=</span><span class="s1">'delete-messages'</span><span class="p">,</span>
-<a id="__codelineno-2-26" name="__codelineno-2-26" href="#__codelineno-2-26"></a>    <span class="n">capability</span><span class="o">=</span><span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'delete'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'topics/</span><span class="si">{any}</span><span class="s1">/messages/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">},</span>
+<a id="__codelineno-2-24" name="__codelineno-2-24" href="#__codelineno-2-24"></a>    <span class="n">role_name</span><span class="o">=</span><span class="s1">'member'</span><span class="p">,</span>
+<a id="__codelineno-2-25" name="__codelineno-2-25" href="#__codelineno-2-25"></a>    <span class="n">cap_id</span><span class="o">=</span><span class="s1">'edit-own-docs'</span><span class="p">,</span>
+<a id="__codelineno-2-26" name="__codelineno-2-26" href="#__codelineno-2-26"></a>    <span class="n">capability</span><span class="o">=</span><span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'modify'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'data/docs/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">,</span> <span class="s1">'must_be_owner'</span><span class="p">:</span> <span class="kc">True</span><span class="p">},</span>
 <a id="__codelineno-2-27" name="__codelineno-2-27" href="#__codelineno-2-27"></a><span class="p">)</span>
+<a id="__codelineno-2-28" name="__codelineno-2-28" href="#__codelineno-2-28"></a>
+<a id="__codelineno-2-29" name="__codelineno-2-29" href="#__codelineno-2-29"></a><span class="c1"># Moderator can delete any message</span>
+<a id="__codelineno-2-30" name="__codelineno-2-30" href="#__codelineno-2-30"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span>
+<a id="__codelineno-2-31" name="__codelineno-2-31" href="#__codelineno-2-31"></a>    <span class="n">role_name</span><span class="o">=</span><span class="s1">'moderator'</span><span class="p">,</span>
+<a id="__codelineno-2-32" name="__codelineno-2-32" href="#__codelineno-2-32"></a>    <span class="n">cap_id</span><span class="o">=</span><span class="s1">'delete-messages'</span><span class="p">,</span>
+<a id="__codelineno-2-33" name="__codelineno-2-33" href="#__codelineno-2-33"></a>    <span class="n">capability</span><span class="o">=</span><span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'delete'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'topics/</span><span class="si">{any}</span><span class="s1">/messages/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">},</span>
+<a id="__codelineno-2-34" name="__codelineno-2-34" href="#__codelineno-2-34"></a><span class="p">)</span>
 </code></pre></div>
 </div>
 <div class="tabbed-block">
@@ -1940,14 +1997,20 @@
 <a id="__codelineno-3-9" name="__codelineno-3-9" href="#__codelineno-3-9"></a><span class="w">    </span>--path<span class="w"> </span><span class="s2">"topics/{any}/messages/{any}"</span>
 <a id="__codelineno-3-10" name="__codelineno-3-10" href="#__codelineno-3-10"></a>
 <a id="__codelineno-3-11" name="__codelineno-3-11" href="#__codelineno-3-11"></a>reeeductio-admin<span class="w"> </span>role<span class="w"> </span>grant<span class="w"> </span>member<span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-3-12" name="__codelineno-3-12" href="#__codelineno-3-12"></a><span class="w">    </span>--cap-id<span class="w"> </span>own-profile<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-3-12" name="__codelineno-3-12" href="#__codelineno-3-12"></a><span class="w">    </span>--cap-id<span class="w"> </span>own-data<span class="w"> </span><span class="se">\</span>
 <a id="__codelineno-3-13" name="__codelineno-3-13" href="#__codelineno-3-13"></a><span class="w">    </span>--op<span class="w"> </span>write<span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-3-14" name="__codelineno-3-14" href="#__codelineno-3-14"></a><span class="w">    </span>--path<span class="w"> </span><span class="s2">"state/profiles/{self}"</span>
+<a id="__codelineno-3-14" name="__codelineno-3-14" href="#__codelineno-3-14"></a><span class="w">    </span>--path<span class="w"> </span><span class="s2">"data/user/{self}/{...}"</span>
 <a id="__codelineno-3-15" name="__codelineno-3-15" href="#__codelineno-3-15"></a>
-<a id="__codelineno-3-16" name="__codelineno-3-16" href="#__codelineno-3-16"></a>reeeductio-admin<span class="w"> </span>role<span class="w"> </span>grant<span class="w"> </span>moderator<span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-3-17" name="__codelineno-3-17" href="#__codelineno-3-17"></a><span class="w">    </span>--cap-id<span class="w"> </span>delete-messages<span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-3-18" name="__codelineno-3-18" href="#__codelineno-3-18"></a><span class="w">    </span>--op<span class="w"> </span>delete<span class="w"> </span><span class="se">\</span>
-<a id="__codelineno-3-19" name="__codelineno-3-19" href="#__codelineno-3-19"></a><span class="w">    </span>--path<span class="w"> </span><span class="s2">"topics/{any}/messages/{any}"</span>
+<a id="__codelineno-3-16" name="__codelineno-3-16" href="#__codelineno-3-16"></a>reeeductio-admin<span class="w"> </span>role<span class="w"> </span>grant<span class="w"> </span>member<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-3-17" name="__codelineno-3-17" href="#__codelineno-3-17"></a><span class="w">    </span>--cap-id<span class="w"> </span>edit-own-docs<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-3-18" name="__codelineno-3-18" href="#__codelineno-3-18"></a><span class="w">    </span>--op<span class="w"> </span>modify<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-3-19" name="__codelineno-3-19" href="#__codelineno-3-19"></a><span class="w">    </span>--path<span class="w"> </span><span class="s2">"data/docs/{any}"</span><span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-3-20" name="__codelineno-3-20" href="#__codelineno-3-20"></a><span class="w">    </span>--must-be-owner
+<a id="__codelineno-3-21" name="__codelineno-3-21" href="#__codelineno-3-21"></a>
+<a id="__codelineno-3-22" name="__codelineno-3-22" href="#__codelineno-3-22"></a>reeeductio-admin<span class="w"> </span>role<span class="w"> </span>grant<span class="w"> </span>moderator<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-3-23" name="__codelineno-3-23" href="#__codelineno-3-23"></a><span class="w">    </span>--cap-id<span class="w"> </span>delete-messages<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-3-24" name="__codelineno-3-24" href="#__codelineno-3-24"></a><span class="w">    </span>--op<span class="w"> </span>delete<span class="w"> </span><span class="se">\</span>
+<a id="__codelineno-3-25" name="__codelineno-3-25" href="#__codelineno-3-25"></a><span class="w">    </span>--path<span class="w"> </span><span class="s2">"topics/{any}/messages/{any}"</span>
 </code></pre></div>
 </div>
 </div>
@@ -2011,15 +2074,24 @@
 <div class="highlight"><pre><span></span><code><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a><span class="n">space</span><span class="o">.</span><span class="n">create_role</span><span class="p">(</span><span class="s1">'member'</span><span class="p">)</span>
 <a id="__codelineno-10-2" name="__codelineno-10-2" href="#__codelineno-10-2"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">'member'</span><span class="p">,</span> <span class="s1">'read-topics'</span><span class="p">,</span> <span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'read'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'topics/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">})</span>
 <a id="__codelineno-10-3" name="__codelineno-10-3" href="#__codelineno-10-3"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">'member'</span><span class="p">,</span> <span class="s1">'post-topics'</span><span class="p">,</span> <span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'create'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'topics/</span><span class="si">{any}</span><span class="s1">/messages/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">})</span>
-<a id="__codelineno-10-4" name="__codelineno-10-4" href="#__codelineno-10-4"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">'member'</span><span class="p">,</span> <span class="s1">'own-profile'</span><span class="p">,</span> <span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'write'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'state/profiles/</span><span class="si">{self}</span><span class="s1">'</span><span class="p">})</span>
+<a id="__codelineno-10-4" name="__codelineno-10-4" href="#__codelineno-10-4"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">'member'</span><span class="p">,</span> <span class="s1">'own-data'</span><span class="p">,</span> <span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'write'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'data/user/</span><span class="si">{self}</span><span class="s1">/{...}'</span><span class="p">})</span>
 </code></pre></div>
+<h3 id="shared-records-plus-write-once-submissions">Shared records, plus write-once submissions<a class="headerlink" href="#shared-records-plus-write-once-submissions" title="Permanent link">&para;</a></h3>
+<p>Members can read shared documents, edit only the ones they wrote, and file receipts that nobody can change afterwards:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">'member'</span><span class="p">,</span> <span class="s1">'read-docs'</span><span class="p">,</span> <span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'read'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'data/docs/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">})</span>
+<a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">'member'</span><span class="p">,</span> <span class="s1">'add-docs'</span><span class="p">,</span> <span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'create'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'data/docs/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">})</span>
+<a id="__codelineno-11-3" name="__codelineno-11-3" href="#__codelineno-11-3"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">'member'</span><span class="p">,</span> <span class="s1">'edit-own-docs'</span><span class="p">,</span> <span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'modify'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'data/docs/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">,</span> <span class="s1">'must_be_owner'</span><span class="p">:</span> <span class="kc">True</span><span class="p">})</span>
+<a id="__codelineno-11-4" name="__codelineno-11-4" href="#__codelineno-11-4"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">'member'</span><span class="p">,</span> <span class="s1">'read-receipts'</span><span class="p">,</span> <span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'read'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'data/receipts/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">})</span>
+<a id="__codelineno-11-5" name="__codelineno-11-5" href="#__codelineno-11-5"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">'member'</span><span class="p">,</span> <span class="s1">'file-receipts'</span><span class="p">,</span> <span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'create'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'data/receipts/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">})</span>
+</code></pre></div>
+<p>Because <code>file-receipts</code> grants only <code>create</code>, a receipt can be written once and never overwritten. See <a href="../../concepts/state-and-data/#write-once-records">Write-once records</a>.</p>
 <h3 id="moderator-read-post-delete-messages">Moderator (read + post + delete messages)<a class="headerlink" href="#moderator-read-post-delete-messages" title="Permanent link">&para;</a></h3>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="n">space</span><span class="o">.</span><span class="n">create_role</span><span class="p">(</span><span class="s1">'moderator'</span><span class="p">)</span>
-<a id="__codelineno-11-2" name="__codelineno-11-2" href="#__codelineno-11-2"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">'moderator'</span><span class="p">,</span> <span class="s1">'all-topics'</span><span class="p">,</span> <span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'write'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'topics/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">})</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a><span class="n">space</span><span class="o">.</span><span class="n">create_role</span><span class="p">(</span><span class="s1">'moderator'</span><span class="p">)</span>
+<a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_role</span><span class="p">(</span><span class="s1">'moderator'</span><span class="p">,</span> <span class="s1">'all-topics'</span><span class="p">,</span> <span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'write'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'topics/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">})</span>
 </code></pre></div>
 <h3 id="service-account-write-only-to-one-topic">Service account (write-only to one topic)<a class="headerlink" href="#service-account-write-only-to-one-topic" title="Permanent link">&para;</a></h3>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a><span class="n">space</span><span class="o">.</span><span class="n">create_tool</span><span class="p">(</span><span class="s1">'T...'</span><span class="p">)</span>
-<a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_tool</span><span class="p">(</span><span class="s1">'T...'</span><span class="p">,</span> <span class="s1">'post-alerts'</span><span class="p">,</span> <span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'create'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'topics/alerts/messages/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">})</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a><span class="n">space</span><span class="o">.</span><span class="n">create_tool</span><span class="p">(</span><span class="s1">'T...'</span><span class="p">)</span>
+<a id="__codelineno-13-2" name="__codelineno-13-2" href="#__codelineno-13-2"></a><span class="n">space</span><span class="o">.</span><span class="n">grant_capability_to_tool</span><span class="p">(</span><span class="s1">'T...'</span><span class="p">,</span> <span class="s1">'post-alerts'</span><span class="p">,</span> <span class="p">{</span><span class="s1">'op'</span><span class="p">:</span> <span class="s1">'create'</span><span class="p">,</span> <span class="s1">'path'</span><span class="p">:</span> <span class="s1">'topics/alerts/messages/</span><span class="si">{any}</span><span class="s1">'</span><span class="p">})</span>
 </code></pre></div>
 <p>See <a href="../tool-accounts/">Tool Accounts</a> for the full guide on service accounts.</p>
 <h2 id="related">Related<a class="headerlink" href="#related" title="Permanent link">&para;</a></h2>

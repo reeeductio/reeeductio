@@ -925,6 +925,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../how-to/store-app-data/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Store App Data
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../how-to/manage-permissions/" class="md-nav__link">
         
   
@@ -2493,7 +2521,7 @@
 <p>Returns <strong>204 No Content</strong>.</p>
 <hr />
 <h2 id="data-kv-store">Data (KV store)<a class="headerlink" href="#data-kv-store" title="Permanent link">&para;</a></h2>
-<p>The data store is a simple signed key-value store. Unlike state, it has no hash chain; each entry is independently signed.</p>
+<p>The data store is a simple signed key-value store. Unlike state, it has no hash chain; each entry is independently signed. Each entry is also anchored to the state chain: <code>state_head</code> is the head of the state chain when it was written, so readers can check the writer's rights as of that point.</p>
 <h3 id="get-a-value">Get a value<a class="headerlink" href="#get-a-value" title="Permanent link">&para;</a></h3>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-23-1" name="__codelineno-23-1" href="#__codelineno-23-1"></a>GET /spaces/{space_id}/data/{path}
 </code></pre></div>
@@ -2503,8 +2531,9 @@
 <a id="__codelineno-24-2" name="__codelineno-24-2" href="#__codelineno-24-2"></a><span class="w">  </span><span class="nt">"data"</span><span class="p">:</span><span class="w"> </span><span class="s2">"&lt;base64&gt;"</span><span class="p">,</span>
 <a id="__codelineno-24-3" name="__codelineno-24-3" href="#__codelineno-24-3"></a><span class="w">  </span><span class="nt">"signature"</span><span class="p">:</span><span class="w"> </span><span class="s2">"&lt;base64 Ed25519 signature&gt;"</span><span class="p">,</span>
 <a id="__codelineno-24-4" name="__codelineno-24-4" href="#__codelineno-24-4"></a><span class="w">  </span><span class="nt">"signed_by"</span><span class="p">:</span><span class="w"> </span><span class="s2">"U..."</span><span class="p">,</span>
-<a id="__codelineno-24-5" name="__codelineno-24-5" href="#__codelineno-24-5"></a><span class="w">  </span><span class="nt">"signed_at"</span><span class="p">:</span><span class="w"> </span><span class="mi">1700000000000</span>
-<a id="__codelineno-24-6" name="__codelineno-24-6" href="#__codelineno-24-6"></a><span class="p">}</span>
+<a id="__codelineno-24-5" name="__codelineno-24-5" href="#__codelineno-24-5"></a><span class="w">  </span><span class="nt">"signed_at"</span><span class="p">:</span><span class="w"> </span><span class="mi">1700000000000</span><span class="p">,</span>
+<a id="__codelineno-24-6" name="__codelineno-24-6" href="#__codelineno-24-6"></a><span class="w">  </span><span class="nt">"state_head"</span><span class="p">:</span><span class="w"> </span><span class="s2">"M..."</span>
+<a id="__codelineno-24-7" name="__codelineno-24-7" href="#__codelineno-24-7"></a><span class="p">}</span>
 </code></pre></div>
 <hr />
 <h3 id="set-a-value_1">Set a value<a class="headerlink" href="#set-a-value_1" title="Permanent link">&para;</a></h3>
@@ -2514,11 +2543,13 @@
 <p><strong>Request body:</strong></p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-26-1" name="__codelineno-26-1" href="#__codelineno-26-1"></a><span class="p">{</span>
 <a id="__codelineno-26-2" name="__codelineno-26-2" href="#__codelineno-26-2"></a><span class="w">  </span><span class="nt">"data"</span><span class="p">:</span><span class="w"> </span><span class="s2">"&lt;base64&gt;"</span><span class="p">,</span>
-<a id="__codelineno-26-3" name="__codelineno-26-3" href="#__codelineno-26-3"></a><span class="w">  </span><span class="nt">"signature"</span><span class="p">:</span><span class="w"> </span><span class="s2">"&lt;Ed25519 signature over space_id|path|data|signed_at&gt;"</span><span class="p">,</span>
+<a id="__codelineno-26-3" name="__codelineno-26-3" href="#__codelineno-26-3"></a><span class="w">  </span><span class="nt">"signature"</span><span class="p">:</span><span class="w"> </span><span class="s2">"&lt;Ed25519 signature over space_id|path|data|signed_at|state_head&gt;"</span><span class="p">,</span>
 <a id="__codelineno-26-4" name="__codelineno-26-4" href="#__codelineno-26-4"></a><span class="w">  </span><span class="nt">"signed_by"</span><span class="p">:</span><span class="w"> </span><span class="s2">"U..."</span><span class="p">,</span>
-<a id="__codelineno-26-5" name="__codelineno-26-5" href="#__codelineno-26-5"></a><span class="w">  </span><span class="nt">"signed_at"</span><span class="p">:</span><span class="w"> </span><span class="mi">1700000000000</span>
-<a id="__codelineno-26-6" name="__codelineno-26-6" href="#__codelineno-26-6"></a><span class="p">}</span>
+<a id="__codelineno-26-5" name="__codelineno-26-5" href="#__codelineno-26-5"></a><span class="w">  </span><span class="nt">"signed_at"</span><span class="p">:</span><span class="w"> </span><span class="mi">1700000000000</span><span class="p">,</span>
+<a id="__codelineno-26-6" name="__codelineno-26-6" href="#__codelineno-26-6"></a><span class="w">  </span><span class="nt">"state_head"</span><span class="p">:</span><span class="w"> </span><span class="s2">"M..."</span>
+<a id="__codelineno-26-7" name="__codelineno-26-7" href="#__codelineno-26-7"></a><span class="p">}</span>
 </code></pre></div>
+<p><code>state_head</code> must be the current head of the state chain (<code>null</code>, and <code>null</code> in the signature, if the chain is empty). If state has moved on, the server responds <code>409</code>. Fetch the new head, sign again and retry. The SDKs do this for you.</p>
 <p><strong>Response:</strong></p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-27-1" name="__codelineno-27-1" href="#__codelineno-27-1"></a><span class="p">{</span><span class="w"> </span><span class="nt">"path"</span><span class="p">:</span><span class="w"> </span><span class="s2">"..."</span><span class="p">,</span><span class="w"> </span><span class="nt">"signed_at"</span><span class="p">:</span><span class="w"> </span><span class="mi">1700000000000</span><span class="w"> </span><span class="p">}</span>
 </code></pre></div>

@@ -925,6 +925,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../how-to/store-app-data/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Store App Data
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../how-to/manage-permissions/" class="md-nav__link">
         
   
@@ -1323,6 +1351,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#sync_state-statereplay" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        sync_state() → StateReplay
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#get_plaintext_statepath-str" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1467,10 +1506,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#get_plaintext_datapath-bytes" class="md-nav__link">
+  <a href="#get_plaintext_datapath-expected_signernone-bytes" class="md-nav__link">
     <span class="md-ellipsis">
       
-        get_plaintext_data(path) → bytes
+        get_plaintext_data(path, expected_signer=None) → bytes
       
     </span>
   </a>
@@ -1478,10 +1517,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#get_encrypted_datapath-keynone-bytes" class="md-nav__link">
+  <a href="#get_encrypted_datapath-keynone-expected_signernone-bytes" class="md-nav__link">
     <span class="md-ellipsis">
       
-        get_encrypted_data(path, key=None) → bytes
+        get_encrypted_data(path, key=None, expected_signer=None) → bytes
       
     </span>
   </a>
@@ -1504,6 +1543,28 @@
     <span class="md-ellipsis">
       
         set_encrypted_data(path, data, key=None) → int
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#set_encrypted_user_datapath-data-int" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        set_encrypted_user_data(path, data) → int
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#get_encrypted_user_datapath-bytes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        get_encrypted_user_data(path) → bytes
       
     </span>
   </a>
@@ -2135,6 +2196,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#sync_state-statereplay" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        sync_state() → StateReplay
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#get_plaintext_statepath-str" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2279,10 +2351,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#get_plaintext_datapath-bytes" class="md-nav__link">
+  <a href="#get_plaintext_datapath-expected_signernone-bytes" class="md-nav__link">
     <span class="md-ellipsis">
       
-        get_plaintext_data(path) → bytes
+        get_plaintext_data(path, expected_signer=None) → bytes
       
     </span>
   </a>
@@ -2290,10 +2362,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#get_encrypted_datapath-keynone-bytes" class="md-nav__link">
+  <a href="#get_encrypted_datapath-keynone-expected_signernone-bytes" class="md-nav__link">
     <span class="md-ellipsis">
       
-        get_encrypted_data(path, key=None) → bytes
+        get_encrypted_data(path, key=None, expected_signer=None) → bytes
       
     </span>
   </a>
@@ -2316,6 +2388,28 @@
     <span class="md-ellipsis">
       
         set_encrypted_data(path, data, key=None) → int
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#set_encrypted_user_datapath-data-int" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        set_encrypted_user_data(path, data) → int
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#get_encrypted_user_datapath-bytes" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        get_encrypted_user_data(path) → bytes
       
     </span>
   </a>
@@ -2604,7 +2698,7 @@
 <tr>
 <td><code>user_symmetric_key</code></td>
 <td><code>bytes \| None</code></td>
-<td>Optional 32-byte user-private key for user-private encryption</td>
+<td>Optional 32-byte key that only this user holds. Enables <code>set_encrypted_user_data</code> / <code>get_encrypted_user_data</code>. Stored and recovered by OPAQUE login.</td>
 </tr>
 </tbody>
 </table>
@@ -2645,7 +2739,12 @@
 <tr>
 <td><code>data_key</code></td>
 <td><code>bytes</code></td>
-<td>Derived data encryption key</td>
+<td>Derived data encryption key (shared by all members)</td>
+</tr>
+<tr>
+<td><code>user_data_key</code></td>
+<td><code>bytes \| None</code></td>
+<td>User-private data key derived from <code>user_symmetric_key</code>, or <code>None</code></td>
 </tr>
 </tbody>
 </table>
@@ -2657,6 +2756,7 @@
 </code></pre></div>
 <hr />
 <h2 id="messages">Messages<a class="headerlink" href="#messages" title="Permanent link">&para;</a></h2>
+<p>Every message the SDK reads from the server is verified: from <code>get_messages</code>, <code>get_message</code>, <code>stream_messages</code>, state reads and state history. The SDK checks that it is the message asked for (topic, hash, and path for state), that its hash matches its content, and that its sender signed it. A failure raises <code>ChainError</code> (wrong message or hash) or <code>SignatureError</code> (bad signature). These checks don't yet prove the sender is a member of the space.</p>
 <h3 id="post_messagetopic_id-msg_type-data-prev_hashappend-messagecreated"><code>post_message(topic_id, msg_type, data, prev_hash=APPEND) → MessageCreated</code><a class="headerlink" href="#post_messagetopic_id-msg_type-data-prev_hashappend-messagecreated" title="Permanent link">&para;</a></h3>
 <p>Post raw (unencrypted) bytes to a topic.</p>
 <p>Leave <code>prev_hash</code> out to append after the newest message, retrying if another writer gets in first. Pass a hash (or <code>None</code> for an empty topic) for compare-and-swap, which raises <code>ChainConflictError</code> instead of retrying. See <a href="../../how-to/send-messages/#appending-vs-compare-and-swap">Appending vs. compare-and-swap</a>.</p>
@@ -2683,6 +2783,10 @@
 <p>Derive the 32-byte encryption key for a topic. Rarely needed directly.</p>
 <hr />
 <h2 id="state">State<a class="headerlink" href="#state" title="Permanent link">&para;</a></h2>
+<p>State reads come from <strong>verified state</strong>, not from the server's answer. The SDK fetches the state chain from its first message and checks each change against the state just before it, using the same rules the server applies on write. It also checks that the chain extends what this client has already seen, so a fork or rollback is detected. A deleted path (empty data) has no value. If a check fails, the SDK raises <code>ChainError</code>, <code>SignatureError</code> or <code>UnauthorizedWriteError</code>.</p>
+<p>The same verified state is used to check every message sender (as of the message's timestamp) and every data writer (as of the entry's <code>state_head</code>).</p>
+<h3 id="sync_state-statereplay"><code>sync_state() → StateReplay</code><a class="headerlink" href="#sync_state-statereplay" title="Permanent link">&para;</a></h3>
+<p>Bring the verified state up to date and return it. The first call replays the whole chain, or starts from the local store if there is one. Later calls fetch only new messages. State reads, message reads and data reads call this for you.</p>
 <h3 id="get_plaintext_statepath-str"><code>get_plaintext_state(path) → str</code><a class="headerlink" href="#get_plaintext_statepath-str" title="Permanent link">&para;</a></h3>
 <p>Get the current value at a state path as a UTF-8 string.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="n">profile</span> <span class="o">=</span> <span class="n">space</span><span class="o">.</span><span class="n">get_plaintext_state</span><span class="p">(</span><span class="s1">'profiles/alice'</span><span class="p">)</span>
@@ -2716,14 +2820,27 @@
 <p>Delete a blob.</p>
 <hr />
 <h2 id="data-kv-store">Data (KV store)<a class="headerlink" href="#data-kv-store" title="Permanent link">&para;</a></h2>
-<h3 id="get_plaintext_datapath-bytes"><code>get_plaintext_data(path) → bytes</code><a class="headerlink" href="#get_plaintext_datapath-bytes" title="Permanent link">&para;</a></h3>
-<p>Get a value from the key-value store.</p>
-<h3 id="get_encrypted_datapath-keynone-bytes"><code>get_encrypted_data(path, key=None) → bytes</code><a class="headerlink" href="#get_encrypted_datapath-keynone-bytes" title="Permanent link">&para;</a></h3>
-<p>Get and decrypt a value.</p>
+<p>The general-purpose store for application records. Each path holds one signed value, with no history. Writing again replaces the value. See <a href="../../concepts/state-and-data/">State &amp; Data</a> for when to use data instead of state.</p>
+<p>Non-admin members need a capability on <code>data/{path}</code> to read or write. See <a href="../../concepts/state-and-data/#granting-access-to-data">Granting access to data</a>.</p>
+<h3 id="get_plaintext_datapath-expected_signernone-bytes"><code>get_plaintext_data(path, expected_signer=None) → bytes</code><a class="headerlink" href="#get_plaintext_datapath-expected_signernone-bytes" title="Permanent link">&para;</a></h3>
+<p>Get a value from the key-value store. Raises <code>NotFoundError</code> if nothing is stored at <code>path</code>.</p>
+<p>The SDK checks the entry's signature against this space and <code>path</code>, so the server can't hand you a value written somewhere else. Raises <code>SignatureError</code> if the check fails. Pass <code>expected_signer</code> (a typed user or tool ID) to also require that a particular member wrote the value.</p>
+<h3 id="get_encrypted_datapath-keynone-expected_signernone-bytes"><code>get_encrypted_data(path, key=None, expected_signer=None) → bytes</code><a class="headerlink" href="#get_encrypted_datapath-keynone-expected_signernone-bytes" title="Permanent link">&para;</a></h3>
+<p>Get and decrypt a value. Decrypts with <code>data_key</code> (shared by all space members) unless you pass <code>key</code>. The signature is checked as for <code>get_plaintext_data</code> before decrypting.</p>
 <h3 id="set_plaintext_datapath-data-int"><code>set_plaintext_data(path, data) → int</code><a class="headerlink" href="#set_plaintext_datapath-data-int" title="Permanent link">&para;</a></h3>
 <p>Set a value. Returns the signed timestamp.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a><span class="n">space</span><span class="o">.</span><span class="n">set_plaintext_data</span><span class="p">(</span><span class="s1">'presence/alice'</span><span class="p">,</span> <span class="sa">b</span><span class="s1">'online'</span><span class="p">)</span>
+</code></pre></div>
 <h3 id="set_encrypted_datapath-data-keynone-int"><code>set_encrypted_data(path, data, key=None) → int</code><a class="headerlink" href="#set_encrypted_datapath-data-keynone-int" title="Permanent link">&para;</a></h3>
-<p>Encrypt and set a value.</p>
+<p>Encrypt with <code>data_key</code> (or <code>key</code>) and set a value. Every space member can decrypt it; the server cannot.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a><span class="n">space</span><span class="o">.</span><span class="n">set_encrypted_data</span><span class="p">(</span><span class="s1">'docs/D123'</span><span class="p">,</span> <span class="sa">b</span><span class="s1">'{"title": "Q3 plan"}'</span><span class="p">)</span>
+</code></pre></div>
+<h3 id="set_encrypted_user_datapath-data-int"><code>set_encrypted_user_data(path, data) → int</code><a class="headerlink" href="#set_encrypted_user_datapath-data-int" title="Permanent link">&para;</a></h3>
+<p>Store a value that only this user can read. Writes to <code>user/{member_id}/{path}</code>, encrypted with <code>user_data_key</code>, which is derived from <code>user_symmetric_key</code>. Other space members and the server cannot decrypt it. Raises <code>ValueError</code> if the <code>Space</code> was constructed without <code>user_symmetric_key</code>.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a><span class="n">space</span><span class="o">.</span><span class="n">set_encrypted_user_data</span><span class="p">(</span><span class="s1">'settings'</span><span class="p">,</span> <span class="sa">b</span><span class="s1">'{"theme": "dark"}'</span><span class="p">)</span>   <span class="c1"># stored at user/U.../settings</span>
+</code></pre></div>
+<h3 id="get_encrypted_user_datapath-bytes"><code>get_encrypted_user_data(path) → bytes</code><a class="headerlink" href="#get_encrypted_user_datapath-bytes" title="Permanent link">&para;</a></h3>
+<p>Read and decrypt a value written with <code>set_encrypted_user_data</code>. <code>path</code> is relative to <code>user/{member_id}/</code>.</p>
 <hr />
 <h2 id="authorization">Authorization<a class="headerlink" href="#authorization" title="Permanent link">&para;</a></h2>
 <h3 id="add_useruser_id-descriptionnone-messagecreated"><code>add_user(user_id, description=None) → MessageCreated</code><a class="headerlink" href="#add_useruser_id-descriptionnone-messagecreated" title="Permanent link">&para;</a></h3>
@@ -2742,16 +2859,16 @@
 <p>Grant a capability to a tool.</p>
 <hr />
 <h2 id="crypto-utilities">Crypto utilities<a class="headerlink" href="#crypto-utilities" title="Permanent link">&para;</a></h2>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">reeeductio.crypto</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
-<a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a>    <span class="n">generate_keypair</span><span class="p">,</span>
-<a id="__codelineno-12-3" name="__codelineno-12-3" href="#__codelineno-12-3"></a>    <span class="n">to_space_id</span><span class="p">,</span>
-<a id="__codelineno-12-4" name="__codelineno-12-4" href="#__codelineno-12-4"></a>    <span class="n">to_user_id</span><span class="p">,</span>
-<a id="__codelineno-12-5" name="__codelineno-12-5" href="#__codelineno-12-5"></a>    <span class="n">to_tool_id</span><span class="p">,</span>
-<a id="__codelineno-12-6" name="__codelineno-12-6" href="#__codelineno-12-6"></a>    <span class="n">string_to_bytes</span><span class="p">,</span>
-<a id="__codelineno-12-7" name="__codelineno-12-7" href="#__codelineno-12-7"></a>    <span class="n">bytes_to_string</span><span class="p">,</span>
-<a id="__codelineno-12-8" name="__codelineno-12-8" href="#__codelineno-12-8"></a>    <span class="n">encode_base64</span><span class="p">,</span>
-<a id="__codelineno-12-9" name="__codelineno-12-9" href="#__codelineno-12-9"></a>    <span class="n">decode_base64</span><span class="p">,</span>
-<a id="__codelineno-12-10" name="__codelineno-12-10" href="#__codelineno-12-10"></a><span class="p">)</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">reeeductio.crypto</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+<a id="__codelineno-15-2" name="__codelineno-15-2" href="#__codelineno-15-2"></a>    <span class="n">generate_keypair</span><span class="p">,</span>
+<a id="__codelineno-15-3" name="__codelineno-15-3" href="#__codelineno-15-3"></a>    <span class="n">to_space_id</span><span class="p">,</span>
+<a id="__codelineno-15-4" name="__codelineno-15-4" href="#__codelineno-15-4"></a>    <span class="n">to_user_id</span><span class="p">,</span>
+<a id="__codelineno-15-5" name="__codelineno-15-5" href="#__codelineno-15-5"></a>    <span class="n">to_tool_id</span><span class="p">,</span>
+<a id="__codelineno-15-6" name="__codelineno-15-6" href="#__codelineno-15-6"></a>    <span class="n">string_to_bytes</span><span class="p">,</span>
+<a id="__codelineno-15-7" name="__codelineno-15-7" href="#__codelineno-15-7"></a>    <span class="n">bytes_to_string</span><span class="p">,</span>
+<a id="__codelineno-15-8" name="__codelineno-15-8" href="#__codelineno-15-8"></a>    <span class="n">encode_base64</span><span class="p">,</span>
+<a id="__codelineno-15-9" name="__codelineno-15-9" href="#__codelineno-15-9"></a>    <span class="n">decode_base64</span><span class="p">,</span>
+<a id="__codelineno-15-10" name="__codelineno-15-10" href="#__codelineno-15-10"></a><span class="p">)</span>
 </code></pre></div>
 <h3 id="generate_keypair-tuplebytes-bytes"><code>generate_keypair() → tuple[bytes, bytes]</code><a class="headerlink" href="#generate_keypair-tuplebytes-bytes" title="Permanent link">&para;</a></h3>
 <p>Returns <code>(private_key, public_key)</code> as 32-byte values.</p>
@@ -2788,6 +2905,14 @@
 <td>Invalid request or data</td>
 </tr>
 <tr>
+<td><code>SignatureError</code></td>
+<td>Subclass of <code>ValidationError</code>: a message's or data entry's signature is invalid. For data, this includes a signature that doesn't cover the requested space and path, or one not made by <code>expected_signer</code></td>
+</tr>
+<tr>
+<td><code>UnauthorizedWriteError</code></td>
+<td>The server presented a write its signer wasn't allowed to make: a state change the state before it didn't allow, a message from someone who couldn't post to its topic, or a data entry its writer couldn't write as of its <code>state_head</code>. An honest server rejects these</td>
+</tr>
+<tr>
 <td><code>ChainError</code></td>
 <td>Message chain integrity check failed, or a post failed</td>
 </tr>
@@ -2805,12 +2930,12 @@
 </tr>
 </tbody>
 </table>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">reeeductio.exceptions</span><span class="w"> </span><span class="kn">import</span> <span class="n">NotFoundError</span><span class="p">,</span> <span class="n">ChainError</span>
-<a id="__codelineno-13-2" name="__codelineno-13-2" href="#__codelineno-13-2"></a>
-<a id="__codelineno-13-3" name="__codelineno-13-3" href="#__codelineno-13-3"></a><span class="k">try</span><span class="p">:</span>
-<a id="__codelineno-13-4" name="__codelineno-13-4" href="#__codelineno-13-4"></a>    <span class="n">data</span> <span class="o">=</span> <span class="n">space</span><span class="o">.</span><span class="n">get_plaintext_state</span><span class="p">(</span><span class="s1">'profiles/alice'</span><span class="p">)</span>
-<a id="__codelineno-13-5" name="__codelineno-13-5" href="#__codelineno-13-5"></a><span class="k">except</span> <span class="n">NotFoundError</span><span class="p">:</span>
-<a id="__codelineno-13-6" name="__codelineno-13-6" href="#__codelineno-13-6"></a>    <span class="nb">print</span><span class="p">(</span><span class="s1">'No profile yet'</span><span class="p">)</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">reeeductio.exceptions</span><span class="w"> </span><span class="kn">import</span> <span class="n">NotFoundError</span><span class="p">,</span> <span class="n">ChainError</span>
+<a id="__codelineno-16-2" name="__codelineno-16-2" href="#__codelineno-16-2"></a>
+<a id="__codelineno-16-3" name="__codelineno-16-3" href="#__codelineno-16-3"></a><span class="k">try</span><span class="p">:</span>
+<a id="__codelineno-16-4" name="__codelineno-16-4" href="#__codelineno-16-4"></a>    <span class="n">data</span> <span class="o">=</span> <span class="n">space</span><span class="o">.</span><span class="n">get_plaintext_state</span><span class="p">(</span><span class="s1">'profiles/alice'</span><span class="p">)</span>
+<a id="__codelineno-16-5" name="__codelineno-16-5" href="#__codelineno-16-5"></a><span class="k">except</span> <span class="n">NotFoundError</span><span class="p">:</span>
+<a id="__codelineno-16-6" name="__codelineno-16-6" href="#__codelineno-16-6"></a>    <span class="nb">print</span><span class="p">(</span><span class="s1">'No profile yet'</span><span class="p">)</span>
 </code></pre></div>
 <hr />
 <h2 id="models">Models<a class="headerlink" href="#models" title="Permanent link">&para;</a></h2>
@@ -2848,17 +2973,17 @@
 <hr />
 <h2 id="cli">CLI<a class="headerlink" href="#cli" title="Permanent link">&para;</a></h2>
 <p>The <code>reeeductio-admin</code> CLI tool is included with the package:</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-14-1" name="__codelineno-14-1" href="#__codelineno-14-1"></a>reeeductio-admin<span class="w"> </span>--help
-<a id="__codelineno-14-2" name="__codelineno-14-2" href="#__codelineno-14-2"></a>
-<a id="__codelineno-14-3" name="__codelineno-14-3" href="#__codelineno-14-3"></a><span class="c1"># Key commands</span>
-<a id="__codelineno-14-4" name="__codelineno-14-4" href="#__codelineno-14-4"></a>reeeductio-admin<span class="w"> </span>space<span class="w"> </span>generate<span class="w">        </span><span class="c1"># Generate new space credentials</span>
-<a id="__codelineno-14-5" name="__codelineno-14-5" href="#__codelineno-14-5"></a>reeeductio-admin<span class="w"> </span>space<span class="w"> </span>create<span class="w">          </span><span class="c1"># Register a space on the server</span>
-<a id="__codelineno-14-6" name="__codelineno-14-6" href="#__codelineno-14-6"></a>reeeductio-admin<span class="w"> </span>user<span class="w"> </span>add<span class="w"> </span>U...<span class="w">         </span><span class="c1"># Add a user</span>
-<a id="__codelineno-14-7" name="__codelineno-14-7" href="#__codelineno-14-7"></a>reeeductio-admin<span class="w"> </span>user<span class="w"> </span>assign-role<span class="w"> </span>U...<span class="w"> </span>--role<span class="w"> </span>member
-<a id="__codelineno-14-8" name="__codelineno-14-8" href="#__codelineno-14-8"></a>reeeductio-admin<span class="w"> </span>role<span class="w"> </span>create<span class="w"> </span>member
-<a id="__codelineno-14-9" name="__codelineno-14-9" href="#__codelineno-14-9"></a>reeeductio-admin<span class="w"> </span>role<span class="w"> </span>grant<span class="w"> </span>member<span class="w"> </span>--cap-id<span class="w"> </span>read-all<span class="w"> </span>--op<span class="w"> </span><span class="nb">read</span><span class="w"> </span>--path<span class="w"> </span><span class="s2">"topics/{any}"</span>
-<a id="__codelineno-14-10" name="__codelineno-14-10" href="#__codelineno-14-10"></a>reeeductio-admin<span class="w"> </span>tool<span class="w"> </span>add<span class="w"> </span>T...
-<a id="__codelineno-14-11" name="__codelineno-14-11" href="#__codelineno-14-11"></a>reeeductio-admin<span class="w"> </span>tool<span class="w"> </span>grant<span class="w"> </span>T...<span class="w"> </span>--cap-id<span class="w"> </span>post-alerts<span class="w"> </span>--op<span class="w"> </span>create<span class="w"> </span>--path<span class="w"> </span><span class="s2">"topics/alerts/messages/{any}"</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-17-1" name="__codelineno-17-1" href="#__codelineno-17-1"></a>reeeductio-admin<span class="w"> </span>--help
+<a id="__codelineno-17-2" name="__codelineno-17-2" href="#__codelineno-17-2"></a>
+<a id="__codelineno-17-3" name="__codelineno-17-3" href="#__codelineno-17-3"></a><span class="c1"># Key commands</span>
+<a id="__codelineno-17-4" name="__codelineno-17-4" href="#__codelineno-17-4"></a>reeeductio-admin<span class="w"> </span>space<span class="w"> </span>generate<span class="w">        </span><span class="c1"># Generate new space credentials</span>
+<a id="__codelineno-17-5" name="__codelineno-17-5" href="#__codelineno-17-5"></a>reeeductio-admin<span class="w"> </span>space<span class="w"> </span>create<span class="w">          </span><span class="c1"># Register a space on the server</span>
+<a id="__codelineno-17-6" name="__codelineno-17-6" href="#__codelineno-17-6"></a>reeeductio-admin<span class="w"> </span>user<span class="w"> </span>add<span class="w"> </span>U...<span class="w">         </span><span class="c1"># Add a user</span>
+<a id="__codelineno-17-7" name="__codelineno-17-7" href="#__codelineno-17-7"></a>reeeductio-admin<span class="w"> </span>user<span class="w"> </span>assign-role<span class="w"> </span>U...<span class="w"> </span>--role<span class="w"> </span>member
+<a id="__codelineno-17-8" name="__codelineno-17-8" href="#__codelineno-17-8"></a>reeeductio-admin<span class="w"> </span>role<span class="w"> </span>create<span class="w"> </span>member
+<a id="__codelineno-17-9" name="__codelineno-17-9" href="#__codelineno-17-9"></a>reeeductio-admin<span class="w"> </span>role<span class="w"> </span>grant<span class="w"> </span>member<span class="w"> </span>--cap-id<span class="w"> </span>read-all<span class="w"> </span>--op<span class="w"> </span><span class="nb">read</span><span class="w"> </span>--path<span class="w"> </span><span class="s2">"topics/{any}"</span>
+<a id="__codelineno-17-10" name="__codelineno-17-10" href="#__codelineno-17-10"></a>reeeductio-admin<span class="w"> </span>tool<span class="w"> </span>add<span class="w"> </span>T...
+<a id="__codelineno-17-11" name="__codelineno-17-11" href="#__codelineno-17-11"></a>reeeductio-admin<span class="w"> </span>tool<span class="w"> </span>grant<span class="w"> </span>T...<span class="w"> </span>--cap-id<span class="w"> </span>post-alerts<span class="w"> </span>--op<span class="w"> </span>create<span class="w"> </span>--path<span class="w"> </span><span class="s2">"topics/alerts/messages/{any}"</span>
 </code></pre></div>
 
 

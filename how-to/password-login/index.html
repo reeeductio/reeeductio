@@ -930,6 +930,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../store-app-data/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Store App Data
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../manage-permissions/" class="md-nav__link">
         
   
@@ -1627,7 +1655,7 @@
 
 <h1 id="password-login-opaque">Password Login (OPAQUE)<a class="headerlink" href="#password-login-opaque" title="Permanent link">&para;</a></h1>
 <p>By default, rEEEductio uses public-key authentication — you authenticate by signing a challenge with your Ed25519 private key. There are no passwords.</p>
-<p>OPAQUE is an <strong>optional</strong> add-on that lets users protect their credentials with a password. It does not replace the keypair — instead, it lets you recover your private key and symmetric root from a password, so you don't have to store them in plaintext.</p>
+<p>OPAQUE is an <strong>optional</strong> add-on that lets users protect their credentials with a password. It does not replace the keypair — instead, it lets you recover your private key, symmetric root and user-private key from a password, so you don't have to store them in plaintext.</p>
 <div class="admonition note">
 <p class="admonition-title">Optional feature</p>
 <p>OPAQUE requires one-time setup by the space admin. If you just want to get started, skip this page — the default keypair authentication works fine.</p>
@@ -1638,20 +1666,25 @@
 <li>Your Ed25519 keypair is still randomly generated, not derived from your password.</li>
 <li>Your password is never sent to the server, not even hashed.</li>
 <li>You can change your password by re-registering the same username (see <a href="#changing-your-password">Changing your password</a>). Your public key and space ID stay the same.</li>
-<li>OPAQUE lets you reconstruct your <code>privateKey</code> and <code>symmetricRoot</code> from a password, which you can then use for the normal challenge-response login.</li>
+<li>OPAQUE lets you reconstruct your <code>privateKey</code>, <code>symmetricRoot</code> and <code>userSymmetricKey</code> from a password. The private key is then used for the normal challenge-response login.</li>
+<li>The <code>userSymmetricKey</code> is a key only you hold. It is not shared with other members, and it encrypts your <a href="../../concepts/state-and-data/#user-private-data">user-private data</a> (<code>set_encrypted_user_data</code> / <code>setEncryptedUserData</code>). Registration stores the Space's existing user key, or generates a random one if the Space has none.</li>
 </ul>
+<div class="admonition warning">
+<p class="admonition-title">Use the same SDK to register and log in</p>
+<p>A username registered with the Python SDK can't log in from the TypeScript SDK, and vice versa. The login fails during the OPAQUE handshake because the two SDKs' OPAQUE client libraries aren't yet compatible. For now, register and log in with the same SDK.</p>
+</div>
 <h2 id="opaque-login-flow">OPAQUE login flow<a class="headerlink" href="#opaque-login-flow" title="Permanent link">&para;</a></h2>
 <pre class="mermaid"><code>sequenceDiagram
     participant U as User (browser)
     participant S as Server
 
     note over U,S: Registration (once, when setting up password)
-    U-&gt;&gt;U: Generate random keypair + symmetricRoot
+    U-&gt;&gt;U: Use existing keypair + symmetricRoot&lt;br/&gt;(+ userSymmetricKey, or a random one)
     U-&gt;&gt;U: OPAQUE registration init (client-side)
     U-&gt;&gt;S: POST /opaque/register/init
     S--&gt;&gt;U: OPAQUE registration response
     U-&gt;&gt;U: OPAQUE registration finish → export_key
-    U-&gt;&gt;U: Wrap (privateKey + symmetricRoot) with export_key
+    U-&gt;&gt;U: Wrap (privateKey + symmetricRoot + userSymmetricKey) with export_key
     U-&gt;&gt;S: POST /opaque/register/finish\n(stores encrypted credentials on server)
 
     note over U,S: Login (subsequent visits)
@@ -1659,7 +1692,7 @@
     U-&gt;&gt;S: POST /opaque/login/init
     S--&gt;&gt;U: OPAQUE login response
     U-&gt;&gt;U: OPAQUE login finish → export_key
-    U-&gt;&gt;U: Unwrap (privateKey + symmetricRoot) from export_key
+    U-&gt;&gt;U: Unwrap (privateKey + symmetricRoot + userSymmetricKey) from export_key
     U-&gt;&gt;S: POST /spaces/{spaceId}/auth/challenge
     S--&gt;&gt;U: challenge
     U-&gt;&gt;U: Sign challenge with recovered privateKey
@@ -1672,10 +1705,9 @@
 <div class="tabbed-content">
 <div class="tabbed-block">
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">reeeductio</span><span class="w"> </span><span class="kn">import</span> <span class="n">Space</span>
-<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="kn">from</span><span class="w"> </span><span class="nn">reeeductio.opaque</span><span class="w"> </span><span class="kn">import</span> <span class="n">enable_opaque</span>
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>
-<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="n">space</span> <span class="o">=</span> <span class="n">Space</span><span class="p">(</span><span class="n">space_id</span><span class="o">=...</span><span class="p">,</span> <span class="n">member_id</span><span class="o">=...</span><span class="p">,</span> <span class="n">private_key</span><span class="o">=...</span><span class="p">,</span> <span class="n">symmetric_root</span><span class="o">=...</span><span class="p">)</span>
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="n">enable_opaque</span><span class="p">(</span><span class="n">space</span><span class="p">)</span>
+<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>
+<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="n">space</span> <span class="o">=</span> <span class="n">Space</span><span class="p">(</span><span class="n">space_id</span><span class="o">=...</span><span class="p">,</span> <span class="n">member_id</span><span class="o">=...</span><span class="p">,</span> <span class="n">private_key</span><span class="o">=...</span><span class="p">,</span> <span class="n">symmetric_root</span><span class="o">=...</span><span class="p">,</span> <span class="n">base_url</span><span class="o">=...</span><span class="p">)</span>
+<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="n">space</span><span class="o">.</span><span class="n">enable_opaque</span><span class="p">()</span>
 </code></pre></div>
 </div>
 <div class="tabbed-block">
@@ -1687,56 +1719,65 @@
 </div>
 </div>
 </div>
-<p>This generates an OPAQUE server setup and stores it in the space's data store. It only needs to be done once.</p>
+<p>This generates an OPAQUE server setup, stores it in the space's data store, and creates the <code>opaque-user</code> role with the capabilities users need to register and change passwords. It only needs to be done once, and it is safe to run again.</p>
 <h2 id="registering-a-password">Registering a password<a class="headerlink" href="#registering-a-password" title="Permanent link">&para;</a></h2>
-<p>Once OPAQUE is enabled, any member can register a password:</p>
+<p>Once OPAQUE is enabled, any member can register a password from an authenticated Space. The Space's keypair, symmetric root and user key are stored under the username, wrapped with a key derived from the password. If the Space has no user key, a random one is generated and stored; you get it back at the next login.</p>
 <div class="tabbed-set tabbed-alternate" data-tabs="2:2"><input checked="checked" id="__tabbed_2_1" name="__tabbed_2" type="radio" /><input id="__tabbed_2_2" name="__tabbed_2" type="radio" /><div class="tabbed-labels"><label for="__tabbed_2_1">Python</label><label for="__tabbed_2_2">TypeScript</label></div>
 <div class="tabbed-content">
 <div class="tabbed-block">
-<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">reeeductio.opaque</span><span class="w"> </span><span class="kn">import</span> <span class="n">perform_opaque_registration</span>
-<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a>
-<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="n">perform_opaque_registration</span><span class="p">(</span>
-<a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>    <span class="n">space</span><span class="o">=</span><span class="n">space</span><span class="p">,</span>
-<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a>    <span class="n">username</span><span class="o">=</span><span class="s1">'alice'</span><span class="p">,</span>
-<a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a>    <span class="n">password</span><span class="o">=</span><span class="s1">'my-secure-password'</span><span class="p">,</span>
-<a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a><span class="p">)</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="n">space</span><span class="o">.</span><span class="n">opaque_register</span><span class="p">(</span><span class="s1">'alice'</span><span class="p">,</span> <span class="s1">'my-secure-password'</span><span class="p">)</span>
 </code></pre></div>
 </div>
 <div class="tabbed-block">
-<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="k">await</span><span class="w"> </span><span class="nx">space</span><span class="p">.</span><span class="nx">performOpaqueRegistration</span><span class="p">(</span><span class="s1">'alice'</span><span class="p">,</span><span class="w"> </span><span class="s1">'my-secure-password'</span><span class="p">);</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a><span class="k">await</span><span class="w"> </span><span class="nx">space</span><span class="p">.</span><span class="nx">opaqueRegister</span><span class="p">(</span><span class="s1">'alice'</span><span class="p">,</span><span class="w"> </span><span class="s1">'my-secure-password'</span><span class="p">);</span>
 </code></pre></div>
 </div>
 </div>
 </div>
 <h2 id="logging-in-with-a-password">Logging in with a password<a class="headerlink" href="#logging-in-with-a-password" title="Permanent link">&para;</a></h2>
-<p>Once registered, a user can recover their credentials and log in using only their password and username:</p>
+<p>Once registered, a user can recover their credentials and log in using only their username and password:</p>
 <div class="tabbed-set tabbed-alternate" data-tabs="3:2"><input checked="checked" id="__tabbed_3_1" name="__tabbed_3" type="radio" /><input id="__tabbed_3_2" name="__tabbed_3" type="radio" /><div class="tabbed-labels"><label for="__tabbed_3_1">Python</label><label for="__tabbed_3_2">TypeScript</label></div>
 <div class="tabbed-content">
 <div class="tabbed-block">
-<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">reeeductio.opaque</span><span class="w"> </span><span class="kn">import</span> <span class="n">login_with_opaque</span>
+<p><code>opaque_login()</code> returns the recovered credentials. Pass all three keys into a <code>Space</code>, including <code>user_symmetric_key</code>, so user-private data works:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="kn">from</span><span class="w"> </span><span class="nn">reeeductio</span><span class="w"> </span><span class="kn">import</span> <span class="n">Space</span><span class="p">,</span> <span class="n">opaque_login</span>
 <a id="__codelineno-4-2" name="__codelineno-4-2" href="#__codelineno-4-2"></a>
-<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="n">space</span> <span class="o">=</span> <span class="n">login_with_opaque</span><span class="p">(</span>
-<a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a>    <span class="n">base_url</span><span class="o">=</span><span class="s1">'http://localhost:8000'</span><span class="p">,</span>
-<a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>    <span class="n">space_id</span><span class="o">=</span><span class="s1">'S...'</span><span class="p">,</span>
-<a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a>    <span class="n">username</span><span class="o">=</span><span class="s1">'alice'</span><span class="p">,</span>
-<a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a>    <span class="n">password</span><span class="o">=</span><span class="s1">'my-secure-password'</span><span class="p">,</span>
-<a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a><span class="p">)</span>
-<a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a><span class="c1"># space is now authenticated and ready to use</span>
+<a id="__codelineno-4-3" name="__codelineno-4-3" href="#__codelineno-4-3"></a><span class="n">base_url</span> <span class="o">=</span> <span class="s1">'http://localhost:8000'</span>
+<a id="__codelineno-4-4" name="__codelineno-4-4" href="#__codelineno-4-4"></a><span class="n">space_id</span> <span class="o">=</span> <span class="s1">'S...'</span>
+<a id="__codelineno-4-5" name="__codelineno-4-5" href="#__codelineno-4-5"></a>
+<a id="__codelineno-4-6" name="__codelineno-4-6" href="#__codelineno-4-6"></a><span class="n">credentials</span> <span class="o">=</span> <span class="n">opaque_login</span><span class="p">(</span><span class="n">base_url</span><span class="p">,</span> <span class="n">space_id</span><span class="p">,</span> <span class="s1">'alice'</span><span class="p">,</span> <span class="s1">'my-secure-password'</span><span class="p">)</span>
+<a id="__codelineno-4-7" name="__codelineno-4-7" href="#__codelineno-4-7"></a>
+<a id="__codelineno-4-8" name="__codelineno-4-8" href="#__codelineno-4-8"></a><span class="n">space</span> <span class="o">=</span> <span class="n">Space</span><span class="p">(</span>
+<a id="__codelineno-4-9" name="__codelineno-4-9" href="#__codelineno-4-9"></a>    <span class="n">space_id</span><span class="o">=</span><span class="n">space_id</span><span class="p">,</span>
+<a id="__codelineno-4-10" name="__codelineno-4-10" href="#__codelineno-4-10"></a>    <span class="n">member_id</span><span class="o">=</span><span class="n">credentials</span><span class="o">.</span><span class="n">keypair</span><span class="o">.</span><span class="n">to_user_id</span><span class="p">(),</span>
+<a id="__codelineno-4-11" name="__codelineno-4-11" href="#__codelineno-4-11"></a>    <span class="n">private_key</span><span class="o">=</span><span class="n">credentials</span><span class="o">.</span><span class="n">keypair</span><span class="o">.</span><span class="n">private_key</span><span class="p">,</span>
+<a id="__codelineno-4-12" name="__codelineno-4-12" href="#__codelineno-4-12"></a>    <span class="n">symmetric_root</span><span class="o">=</span><span class="n">credentials</span><span class="o">.</span><span class="n">symmetric_root</span><span class="p">,</span>
+<a id="__codelineno-4-13" name="__codelineno-4-13" href="#__codelineno-4-13"></a>    <span class="n">user_symmetric_key</span><span class="o">=</span><span class="n">credentials</span><span class="o">.</span><span class="n">user_symmetric_key</span><span class="p">,</span>
+<a id="__codelineno-4-14" name="__codelineno-4-14" href="#__codelineno-4-14"></a>    <span class="n">base_url</span><span class="o">=</span><span class="n">base_url</span><span class="p">,</span>
+<a id="__codelineno-4-15" name="__codelineno-4-15" href="#__codelineno-4-15"></a><span class="p">)</span>
+<a id="__codelineno-4-16" name="__codelineno-4-16" href="#__codelineno-4-16"></a><span class="c1"># space authenticates on its first request</span>
 </code></pre></div>
+<p>For <code>AsyncSpace</code>, use <code>opaque_login_async()</code> with the same arguments.</p>
 </div>
 <div class="tabbed-block">
-<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">loginWithOpaque</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'reeeductio'</span><span class="p">;</span>
+<p><code>Space.fromOpaqueLogin()</code> recovers the credentials and returns a <code>Space</code> with the keypair, symmetric root and user key already set:</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">Space</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'reeeductio'</span><span class="p">;</span>
 <a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a>
-<a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="kd">const</span><span class="w"> </span><span class="nx">space</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">loginWithOpaque</span><span class="p">({</span>
+<a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="kd">const</span><span class="w"> </span><span class="nx">space</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">Space</span><span class="p">.</span><span class="nx">fromOpaqueLogin</span><span class="p">({</span>
 <a id="__codelineno-5-4" name="__codelineno-5-4" href="#__codelineno-5-4"></a><span class="w">  </span><span class="nx">baseUrl</span><span class="o">:</span><span class="w"> </span><span class="s1">'http://localhost:8000'</span><span class="p">,</span>
 <a id="__codelineno-5-5" name="__codelineno-5-5" href="#__codelineno-5-5"></a><span class="w">  </span><span class="nx">spaceId</span><span class="o">:</span><span class="w"> </span><span class="s1">'S...'</span><span class="p">,</span>
 <a id="__codelineno-5-6" name="__codelineno-5-6" href="#__codelineno-5-6"></a><span class="w">  </span><span class="nx">username</span><span class="o">:</span><span class="w"> </span><span class="s1">'alice'</span><span class="p">,</span>
 <a id="__codelineno-5-7" name="__codelineno-5-7" href="#__codelineno-5-7"></a><span class="w">  </span><span class="nx">password</span><span class="o">:</span><span class="w"> </span><span class="s1">'my-secure-password'</span><span class="p">,</span>
 <a id="__codelineno-5-8" name="__codelineno-5-8" href="#__codelineno-5-8"></a><span class="p">});</span>
-<a id="__codelineno-5-9" name="__codelineno-5-9" href="#__codelineno-5-9"></a><span class="c1">// space is now authenticated and ready to use</span>
+<a id="__codelineno-5-9" name="__codelineno-5-9" href="#__codelineno-5-9"></a><span class="c1">// space authenticates on its first request</span>
 </code></pre></div>
+<p>The lower-level <code>loginWithOpaque({ baseUrl, spaceId, username, password })</code> returns <code>{ credentials, keyPair }</code> instead of a <code>Space</code>.</p>
 </div>
 </div>
+</div>
+<div class="admonition note">
+<p class="admonition-title">Records registered with older TypeScript SDK versions</p>
+<p>Older TypeScript SDK versions stored only the private key and symmetric root, with no user key. Those records still log in, but the user key comes back as <code>None</code> / <code>null</code>, so user-private data and password changes are unavailable. To fix this, log in and call <code>opaque_register()</code> / <code>opaqueRegister()</code> again with the same username. That stores a new random user key, which the next login returns.</p>
 </div>
 <h2 id="changing-your-password">Changing your password<a class="headerlink" href="#changing-your-password" title="Permanent link">&para;</a></h2>
 <p>To change your password, re-register the same username with the new password. The SDKs wrap this up as:</p>
@@ -1744,7 +1785,8 @@
 <li>Python: <code>space.change_opaque_password(username, new_password)</code></li>
 <li>TypeScript: <code>space.changeOpaquePassword(username, newPassword)</code></li>
 </ul>
-<p>Both run the normal OPAQUE registration again and overwrite the stored record at <code>opaque/users/{username}</code>. The same <code>privateKey</code> and <code>symmetricRoot</code> are wrapped under the new password, so your public key and space ID do not change. Once the new record is stored, logging in with the new password works and the old password stops working.</p>
+<p>Both run the normal OPAQUE registration again and overwrite the stored record at <code>opaque/users/{username}</code>. The same <code>privateKey</code>, <code>symmetricRoot</code> and <code>userSymmetricKey</code> are wrapped under the new password, so your public key and space ID do not change. Once the new record is stored, logging in with the new password works and the old password stops working.</p>
+<p>The Space must have a user key, so log in with OPAQUE first (in Python, passing <code>user_symmetric_key</code> into the <code>Space</code> as shown above). If the Space has no user key, <code>change_opaque_password()</code> / <code>changeOpaquePassword()</code> raises an error rather than replace the stored key.</p>
 <p>Only the user who originally registered the username can change its password. The server checks that the existing record was signed by the authenticated caller. If someone else signed it, registration fails with <code>409 Conflict</code> ("already registered"), just as it does for a new registration of a name that is taken.</p>
 <div class="admonition note">
 <p class="admonition-title">Spaces set up before password change was added</p>
@@ -1769,7 +1811,7 @@
 </tr>
 <tr>
 <td>Credential recovery</td>
-<td>✅ You can recover <code>privateKey</code> and <code>symmetricRoot</code> from your password alone</td>
+<td>✅ You can recover <code>privateKey</code>, <code>symmetricRoot</code> and <code>userSymmetricKey</code> from your password alone</td>
 </tr>
 <tr>
 <td>Rate limiting</td>

@@ -925,6 +925,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../how-to/store-app-data/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Store App Data
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../how-to/manage-permissions/" class="md-nav__link">
         
   
@@ -1373,6 +1401,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#syncstate-promisestatereplay" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        syncState() → Promise&lt;StateReplay&gt;
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#getplaintextstatepath-promiseuint8array" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1517,10 +1556,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#getplaintextdatapath-promiseuint8array" class="md-nav__link">
+  <a href="#getplaintextdatapath-expectedsigner-promiseuint8array" class="md-nav__link">
     <span class="md-ellipsis">
       
-        getPlaintextData(path) → Promise&lt;Uint8Array&gt;
+        getPlaintextData(path, expectedSigner?) → Promise&lt;Uint8Array&gt;
       
     </span>
   </a>
@@ -1528,10 +1567,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#getencrypteddatapath-promiseuint8array" class="md-nav__link">
+  <a href="#getencrypteddatapath-key-expectedsigner-promiseuint8array" class="md-nav__link">
     <span class="md-ellipsis">
       
-        getEncryptedData(path) → Promise&lt;Uint8Array&gt;
+        getEncryptedData(path, key?, expectedSigner?) → Promise&lt;Uint8Array&gt;
       
     </span>
   </a>
@@ -1550,10 +1589,32 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#setencrypteddatapath-data-promisedatasetresponse" class="md-nav__link">
+  <a href="#setencrypteddatapath-data-key-promisedatasetresponse" class="md-nav__link">
     <span class="md-ellipsis">
       
-        setEncryptedData(path, data) → Promise&lt;DataSetResponse&gt;
+        setEncryptedData(path, data, key?) → Promise&lt;DataSetResponse&gt;
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#setencrypteduserdatapath-data-promisedatasetresponse" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        setEncryptedUserData(path, data) → Promise&lt;DataSetResponse&gt;
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#getencrypteduserdatapath-promiseuint8array" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        getEncryptedUserData(path) → Promise&lt;Uint8Array&gt;
       
     </span>
   </a>
@@ -2285,6 +2346,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#syncstate-promisestatereplay" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        syncState() → Promise&lt;StateReplay&gt;
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#getplaintextstatepath-promiseuint8array" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2429,10 +2501,10 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
-  <a href="#getplaintextdatapath-promiseuint8array" class="md-nav__link">
+  <a href="#getplaintextdatapath-expectedsigner-promiseuint8array" class="md-nav__link">
     <span class="md-ellipsis">
       
-        getPlaintextData(path) → Promise&lt;Uint8Array&gt;
+        getPlaintextData(path, expectedSigner?) → Promise&lt;Uint8Array&gt;
       
     </span>
   </a>
@@ -2440,10 +2512,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#getencrypteddatapath-promiseuint8array" class="md-nav__link">
+  <a href="#getencrypteddatapath-key-expectedsigner-promiseuint8array" class="md-nav__link">
     <span class="md-ellipsis">
       
-        getEncryptedData(path) → Promise&lt;Uint8Array&gt;
+        getEncryptedData(path, key?, expectedSigner?) → Promise&lt;Uint8Array&gt;
       
     </span>
   </a>
@@ -2462,10 +2534,32 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#setencrypteddatapath-data-promisedatasetresponse" class="md-nav__link">
+  <a href="#setencrypteddatapath-data-key-promisedatasetresponse" class="md-nav__link">
     <span class="md-ellipsis">
       
-        setEncryptedData(path, data) → Promise&lt;DataSetResponse&gt;
+        setEncryptedData(path, data, key?) → Promise&lt;DataSetResponse&gt;
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#setencrypteduserdatapath-data-promisedatasetresponse" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        setEncryptedUserData(path, data) → Promise&lt;DataSetResponse&gt;
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#getencrypteduserdatapath-promiseuint8array" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        getEncryptedUserData(path) → Promise&lt;Uint8Array&gt;
       
     </span>
   </a>
@@ -2808,7 +2902,8 @@
 <a id="__codelineno-1-5" name="__codelineno-1-5" href="#__codelineno-1-5"></a><span class="w">  </span><span class="nx">baseUrl?</span><span class="o">:</span><span class="w"> </span><span class="kt">string</span><span class="p">,</span>
 <a id="__codelineno-1-6" name="__codelineno-1-6" href="#__codelineno-1-6"></a><span class="w">  </span><span class="nx">fetch?</span><span class="o">:</span><span class="w"> </span><span class="kt">typeof</span><span class="w"> </span><span class="nx">fetch</span><span class="p">,</span>
 <a id="__codelineno-1-7" name="__codelineno-1-7" href="#__codelineno-1-7"></a><span class="w">  </span><span class="nx">localStore?</span><span class="o">:</span><span class="w"> </span><span class="kt">MessageStore</span><span class="p">,</span>
-<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="p">})</span>
+<a id="__codelineno-1-8" name="__codelineno-1-8" href="#__codelineno-1-8"></a><span class="w">  </span><span class="nx">userSymmetricKey?</span><span class="o">:</span><span class="w"> </span><span class="kt">Uint8Array</span><span class="p">,</span>
+<a id="__codelineno-1-9" name="__codelineno-1-9" href="#__codelineno-1-9"></a><span class="p">})</span>
 </code></pre></div>
 <table>
 <thead>
@@ -2848,6 +2943,11 @@
 <td><code>localStore</code></td>
 <td><code>MessageStore \| undefined</code></td>
 <td>Optional local message cache</td>
+</tr>
+<tr>
+<td><code>userSymmetricKey</code></td>
+<td><code>Uint8Array \| undefined</code></td>
+<td>Optional 32-byte key that only this user holds. Enables <code>setEncryptedUserData</code> / <code>getEncryptedUserData</code>. Stored by <code>opaqueRegister</code> and recovered by <code>Space.fromOpaqueLogin</code>.</td>
 </tr>
 </tbody>
 </table>
@@ -2891,7 +2991,12 @@
 <tr>
 <td><code>dataKey</code></td>
 <td><code>Uint8Array</code></td>
-<td>Derived data encryption key</td>
+<td>Derived data encryption key (shared by all members)</td>
+</tr>
+<tr>
+<td><code>userDataKey</code></td>
+<td><code>Uint8Array \| null</code></td>
+<td>User-private data key derived from <code>userSymmetricKey</code>, or <code>null</code></td>
 </tr>
 </tbody>
 </table>
@@ -2906,7 +3011,7 @@
 <div class="highlight"><pre><span></span><code><a id="__codelineno-4-1" name="__codelineno-4-1" href="#__codelineno-4-1"></a><span class="kd">const</span><span class="w"> </span><span class="nx">token</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">space</span><span class="p">.</span><span class="nx">authenticate</span><span class="p">();</span>
 </code></pre></div>
 <h3 id="static-spacefromopaqueloginoptions-promisespace"><code>static Space.fromOpaqueLogin(options) → Promise&lt;Space&gt;</code><a class="headerlink" href="#static-spacefromopaqueloginoptions-promisespace" title="Permanent link">&para;</a></h3>
-<p>Create a <code>Space</code> by logging in with a username and password via OPAQUE.</p>
+<p>Create a <code>Space</code> by logging in with a username and password via OPAQUE. The returned <code>Space</code> has the user's keypair, symmetric root and <code>userSymmetricKey</code> recovered from the stored credentials.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="kd">const</span><span class="w"> </span><span class="nx">space</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">Space</span><span class="p">.</span><span class="nx">fromOpaqueLogin</span><span class="p">({</span>
 <a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="w">  </span><span class="nx">baseUrl</span><span class="o">:</span><span class="w"> </span><span class="s1">'https://my-server.example.com'</span><span class="p">,</span>
 <a id="__codelineno-5-3" name="__codelineno-5-3" href="#__codelineno-5-3"></a><span class="w">  </span><span class="nx">spaceId</span><span class="o">:</span><span class="w"> </span><span class="s1">'S...'</span><span class="p">,</span>
@@ -2916,6 +3021,7 @@
 </code></pre></div>
 <hr />
 <h2 id="messages">Messages<a class="headerlink" href="#messages" title="Permanent link">&para;</a></h2>
+<p>Every message the SDK reads from the server is verified: from <code>getMessages</code>, <code>getMessage</code>, <code>handleIncomingMessage</code>, state reads and state history. The SDK checks that it is the message asked for (topic, hash, and path for state), that its hash matches its content, and that its sender signed it. A failure throws <code>ChainError</code> (wrong message or hash) or <code>SignatureError</code> (bad signature). These checks don't yet prove the sender is a member of the space.</p>
 <h3 id="postmessagetopicid-msgtype-data-prevhash-promisemessagecreated"><code>postMessage(topicId, msgType, data, prevHash?) → Promise&lt;MessageCreated&gt;</code><a class="headerlink" href="#postmessagetopicid-msgtype-data-prevhash-promisemessagecreated" title="Permanent link">&para;</a></h3>
 <p>Post raw (unencrypted) bytes to a topic.</p>
 <p>Omit <code>prevHash</code> to append after the newest message, retrying if another writer gets in first. Pass a hash (or <code>null</code> for an empty topic) for compare-and-swap, which throws <code>ChainConflictError</code> instead of retrying. See <a href="../../how-to/send-messages/#appending-vs-compare-and-swap">Appending vs. compare-and-swap</a>.</p>
@@ -2980,6 +3086,10 @@
 <p>Derive the 32-byte encryption key for a topic. Rarely needed directly.</p>
 <hr />
 <h2 id="state">State<a class="headerlink" href="#state" title="Permanent link">&para;</a></h2>
+<p>State reads come from <strong>verified state</strong>, not from the server's answer. The SDK fetches the state chain from its first message and checks each change against the state just before it, using the same rules the server applies on write. It also checks that the chain extends what this client has already seen, so a fork or rollback is detected. A deleted path (empty data) has no value. If a check fails, the SDK throws <code>ChainError</code>, <code>SignatureError</code> or <code>UnauthorizedWriteError</code>.</p>
+<p>The same verified state is used to check every message sender (as of the message's timestamp) and every data writer (as of the entry's <code>state_head</code>).</p>
+<h3 id="syncstate-promisestatereplay"><code>syncState() → Promise&lt;StateReplay&gt;</code><a class="headerlink" href="#syncstate-promisestatereplay" title="Permanent link">&para;</a></h3>
+<p>Bring the verified state up to date and return it. The first call replays the whole chain, or starts from the local store if there is one. Later calls fetch only new messages. State reads, message reads and data reads call this for you.</p>
 <h3 id="getplaintextstatepath-promiseuint8array"><code>getPlaintextState(path) → Promise&lt;Uint8Array&gt;</code><a class="headerlink" href="#getplaintextstatepath-promiseuint8array" title="Permanent link">&para;</a></h3>
 <p>Get the current value at a state path as raw bytes.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="kd">const</span><span class="w"> </span><span class="nx">data</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">space</span><span class="p">.</span><span class="nx">getPlaintextState</span><span class="p">(</span><span class="s1">'profiles/alice'</span><span class="p">);</span>
@@ -3018,22 +3128,35 @@
 <p>Delete a blob.</p>
 <hr />
 <h2 id="data-kv-store">Data (KV store)<a class="headerlink" href="#data-kv-store" title="Permanent link">&para;</a></h2>
-<h3 id="getplaintextdatapath-promiseuint8array"><code>getPlaintextData(path) → Promise&lt;Uint8Array&gt;</code><a class="headerlink" href="#getplaintextdatapath-promiseuint8array" title="Permanent link">&para;</a></h3>
-<p>Get a value from the key-value store.</p>
-<h3 id="getencrypteddatapath-promiseuint8array"><code>getEncryptedData(path) → Promise&lt;Uint8Array&gt;</code><a class="headerlink" href="#getencrypteddatapath-promiseuint8array" title="Permanent link">&para;</a></h3>
-<p>Get and decrypt a value.</p>
+<p>The general-purpose store for application records. Each path holds one signed value, with no history. Writing again replaces the value. See <a href="../../concepts/state-and-data/">State &amp; Data</a> for when to use data instead of state.</p>
+<p>Non-admin members need a capability on <code>data/{path}</code> to read or write. See <a href="../../concepts/state-and-data/#granting-access-to-data">Granting access to data</a>.</p>
+<h3 id="getplaintextdatapath-expectedsigner-promiseuint8array"><code>getPlaintextData(path, expectedSigner?) → Promise&lt;Uint8Array&gt;</code><a class="headerlink" href="#getplaintextdatapath-expectedsigner-promiseuint8array" title="Permanent link">&para;</a></h3>
+<p>Get a value from the key-value store. Throws <code>NotFoundError</code> if nothing is stored at <code>path</code>.</p>
+<p>The SDK checks the entry's signature against this space and <code>path</code>, so the server can't hand you a value written somewhere else. Throws <code>SignatureError</code> if the check fails. Pass <code>expectedSigner</code> (a typed user or tool ID) to also require that a particular member wrote the value.</p>
+<h3 id="getencrypteddatapath-key-expectedsigner-promiseuint8array"><code>getEncryptedData(path, key?, expectedSigner?) → Promise&lt;Uint8Array&gt;</code><a class="headerlink" href="#getencrypteddatapath-key-expectedsigner-promiseuint8array" title="Permanent link">&para;</a></h3>
+<p>Get and decrypt a value. Decrypts with <code>dataKey</code> (shared by all space members) unless you pass <code>key</code>. The signature is checked as for <code>getPlaintextData</code> before decrypting.</p>
 <h3 id="setplaintextdatapath-data-promisedatasetresponse"><code>setPlaintextData(path, data) → Promise&lt;DataSetResponse&gt;</code><a class="headerlink" href="#setplaintextdatapath-data-promisedatasetresponse" title="Permanent link">&para;</a></h3>
 <p>Set a value. Returns the response with a signed timestamp.</p>
-<h3 id="setencrypteddatapath-data-promisedatasetresponse"><code>setEncryptedData(path, data) → Promise&lt;DataSetResponse&gt;</code><a class="headerlink" href="#setencrypteddatapath-data-promisedatasetresponse" title="Permanent link">&para;</a></h3>
-<p>Encrypt and set a value.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a><span class="k">await</span><span class="w"> </span><span class="nx">space</span><span class="p">.</span><span class="nx">setPlaintextData</span><span class="p">(</span><span class="s1">'presence/alice'</span><span class="p">,</span><span class="w"> </span><span class="nx">stringToBytes</span><span class="p">(</span><span class="s1">'online'</span><span class="p">));</span>
+</code></pre></div>
+<h3 id="setencrypteddatapath-data-key-promisedatasetresponse"><code>setEncryptedData(path, data, key?) → Promise&lt;DataSetResponse&gt;</code><a class="headerlink" href="#setencrypteddatapath-data-key-promisedatasetresponse" title="Permanent link">&para;</a></h3>
+<p>Encrypt with <code>dataKey</code> (or <code>key</code>) and set a value. Every space member can decrypt it; the server cannot.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a><span class="k">await</span><span class="w"> </span><span class="nx">space</span><span class="p">.</span><span class="nx">setEncryptedData</span><span class="p">(</span><span class="s1">'docs/D123'</span><span class="p">,</span><span class="w"> </span><span class="nx">stringToBytes</span><span class="p">(</span><span class="s1">'{"title": "Q3 plan"}'</span><span class="p">));</span>
+</code></pre></div>
+<h3 id="setencrypteduserdatapath-data-promisedatasetresponse"><code>setEncryptedUserData(path, data) → Promise&lt;DataSetResponse&gt;</code><a class="headerlink" href="#setencrypteduserdatapath-data-promisedatasetresponse" title="Permanent link">&para;</a></h3>
+<p>Store a value that only this user can read. Writes to <code>user/{userId}/{path}</code>, encrypted with <code>userDataKey</code>, which is derived from <code>userSymmetricKey</code>. Other space members and the server cannot decrypt it. Throws if the <code>Space</code> was constructed without <code>userSymmetricKey</code>.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-17-1" name="__codelineno-17-1" href="#__codelineno-17-1"></a><span class="k">await</span><span class="w"> </span><span class="nx">space</span><span class="p">.</span><span class="nx">setEncryptedUserData</span><span class="p">(</span><span class="s1">'settings'</span><span class="p">,</span><span class="w"> </span><span class="nx">stringToBytes</span><span class="p">(</span><span class="s1">'{"theme": "dark"}'</span><span class="p">));</span><span class="w">  </span><span class="c1">// stored at user/U.../settings</span>
+</code></pre></div>
+<h3 id="getencrypteduserdatapath-promiseuint8array"><code>getEncryptedUserData(path) → Promise&lt;Uint8Array&gt;</code><a class="headerlink" href="#getencrypteduserdatapath-promiseuint8array" title="Permanent link">&para;</a></h3>
+<p>Read and decrypt a value written with <code>setEncryptedUserData</code>. <code>path</code> is relative to <code>user/{userId}/</code>.</p>
 <hr />
 <h2 id="authorization">Authorization<a class="headerlink" href="#authorization" title="Permanent link">&para;</a></h2>
 <h3 id="createuseruserid-description-prevhash-promisemessagecreated"><code>createUser(userId, description?, prevHash?) → Promise&lt;MessageCreated&gt;</code><a class="headerlink" href="#createuseruserid-description-prevhash-promisemessagecreated" title="Permanent link">&para;</a></h3>
 <p>Register a user in the space (writes to <code>auth/users/{userId}</code>).</p>
 <h3 id="createtooldescription-options-promisetoolcreated"><code>createTool(description, options?) → Promise&lt;ToolCreated&gt;</code><a class="headerlink" href="#createtooldescription-options-promisetoolcreated" title="Permanent link">&para;</a></h3>
 <p>Register a tool account. Returns a <code>ToolCreated</code> with the tool's <code>keyPair</code>.</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-15-1" name="__codelineno-15-1" href="#__codelineno-15-1"></a><span class="kd">const</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">keyPair</span><span class="p">,</span><span class="w"> </span><span class="nx">tool</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">space</span><span class="p">.</span><span class="nx">createTool</span><span class="p">(</span><span class="s1">'CI/CD poster'</span><span class="p">);</span>
-<a id="__codelineno-15-2" name="__codelineno-15-2" href="#__codelineno-15-2"></a><span class="c1">// Save keyPair.privateKey securely</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-18-1" name="__codelineno-18-1" href="#__codelineno-18-1"></a><span class="kd">const</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">keyPair</span><span class="p">,</span><span class="w"> </span><span class="nx">tool</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">space</span><span class="p">.</span><span class="nx">createTool</span><span class="p">(</span><span class="s1">'CI/CD poster'</span><span class="p">);</span>
+<a id="__codelineno-18-2" name="__codelineno-18-2" href="#__codelineno-18-2"></a><span class="c1">// Save keyPair.privateKey securely</span>
 </code></pre></div>
 <h3 id="createrolerolename-description-prevhash-promisemessagecreated"><code>createRole(roleName, description?, prevHash?) → Promise&lt;MessageCreated&gt;</code><a class="headerlink" href="#createrolerolename-description-prevhash-promisemessagecreated" title="Permanent link">&para;</a></h3>
 <p>Create a role definition.</p>
@@ -3049,30 +3172,30 @@
 <h2 id="websocket">WebSocket<a class="headerlink" href="#websocket" title="Permanent link">&para;</a></h2>
 <h3 id="getwebsocketconnectionurl-promisestring"><code>getWebSocketConnectionUrl() → Promise&lt;string&gt;</code><a class="headerlink" href="#getwebsocketconnectionurl-promisestring" title="Permanent link">&para;</a></h3>
 <p>Get an authenticated WebSocket URL. The token is embedded in the URL query string.</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-16-1" name="__codelineno-16-1" href="#__codelineno-16-1"></a><span class="kd">const</span><span class="w"> </span><span class="nx">wsUrl</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">space</span><span class="p">.</span><span class="nx">getWebSocketConnectionUrl</span><span class="p">();</span>
-<a id="__codelineno-16-2" name="__codelineno-16-2" href="#__codelineno-16-2"></a><span class="kd">const</span><span class="w"> </span><span class="nx">ws</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">WebSocket</span><span class="p">(</span><span class="nx">wsUrl</span><span class="p">);</span>
-<a id="__codelineno-16-3" name="__codelineno-16-3" href="#__codelineno-16-3"></a><span class="nx">ws</span><span class="p">.</span><span class="nx">onmessage</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">(</span><span class="nx">event</span><span class="p">)</span><span class="w"> </span><span class="p">=&gt;</span><span class="w"> </span><span class="p">{</span>
-<a id="__codelineno-16-4" name="__codelineno-16-4" href="#__codelineno-16-4"></a><span class="w">  </span><span class="kd">const</span><span class="w"> </span><span class="nx">msg</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nb">JSON</span><span class="p">.</span><span class="nx">parse</span><span class="p">(</span><span class="nx">event</span><span class="p">.</span><span class="nx">data</span><span class="p">)</span><span class="w"> </span><span class="kr">as</span><span class="w"> </span><span class="nx">Message</span><span class="p">;</span>
-<a id="__codelineno-16-5" name="__codelineno-16-5" href="#__codelineno-16-5"></a><span class="w">  </span><span class="kd">const</span><span class="w"> </span><span class="nx">plaintext</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">space</span><span class="p">.</span><span class="nx">decryptMessageData</span><span class="p">(</span><span class="nx">msg</span><span class="p">,</span><span class="w"> </span><span class="nx">msg</span><span class="p">.</span><span class="nx">topic_id</span><span class="p">);</span>
-<a id="__codelineno-16-6" name="__codelineno-16-6" href="#__codelineno-16-6"></a><span class="p">};</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-19-1" name="__codelineno-19-1" href="#__codelineno-19-1"></a><span class="kd">const</span><span class="w"> </span><span class="nx">wsUrl</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">space</span><span class="p">.</span><span class="nx">getWebSocketConnectionUrl</span><span class="p">();</span>
+<a id="__codelineno-19-2" name="__codelineno-19-2" href="#__codelineno-19-2"></a><span class="kd">const</span><span class="w"> </span><span class="nx">ws</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">WebSocket</span><span class="p">(</span><span class="nx">wsUrl</span><span class="p">);</span>
+<a id="__codelineno-19-3" name="__codelineno-19-3" href="#__codelineno-19-3"></a><span class="nx">ws</span><span class="p">.</span><span class="nx">onmessage</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">(</span><span class="nx">event</span><span class="p">)</span><span class="w"> </span><span class="p">=&gt;</span><span class="w"> </span><span class="p">{</span>
+<a id="__codelineno-19-4" name="__codelineno-19-4" href="#__codelineno-19-4"></a><span class="w">  </span><span class="kd">const</span><span class="w"> </span><span class="nx">msg</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nb">JSON</span><span class="p">.</span><span class="nx">parse</span><span class="p">(</span><span class="nx">event</span><span class="p">.</span><span class="nx">data</span><span class="p">)</span><span class="w"> </span><span class="kr">as</span><span class="w"> </span><span class="nx">Message</span><span class="p">;</span>
+<a id="__codelineno-19-5" name="__codelineno-19-5" href="#__codelineno-19-5"></a><span class="w">  </span><span class="kd">const</span><span class="w"> </span><span class="nx">plaintext</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nx">space</span><span class="p">.</span><span class="nx">decryptMessageData</span><span class="p">(</span><span class="nx">msg</span><span class="p">,</span><span class="w"> </span><span class="nx">msg</span><span class="p">.</span><span class="nx">topic_id</span><span class="p">);</span>
+<a id="__codelineno-19-6" name="__codelineno-19-6" href="#__codelineno-19-6"></a><span class="p">};</span>
 </code></pre></div>
 <h3 id="handleincomingmessagemessage-promisevoid"><code>handleIncomingMessage(message) → Promise&lt;void&gt;</code><a class="headerlink" href="#handleincomingmessagemessage-promisevoid" title="Permanent link">&para;</a></h3>
-<p>Process and cache an incoming WebSocket message in the local store.</p>
+<p>Verify an incoming WebSocket message, then cache it in the local store if there is one. Call this for every streamed message: it is where streamed messages are verified, whether or not you use a local store. Throws <code>ChainError</code> or <code>SignatureError</code> if the message fails verification.</p>
 <hr />
 <h2 id="crypto-utilities">Crypto utilities<a class="headerlink" href="#crypto-utilities" title="Permanent link">&para;</a></h2>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-17-1" name="__codelineno-17-1" href="#__codelineno-17-1"></a><span class="k">import</span><span class="w"> </span><span class="p">{</span>
-<a id="__codelineno-17-2" name="__codelineno-17-2" href="#__codelineno-17-2"></a><span class="w">  </span><span class="nx">generateKeyPair</span><span class="p">,</span>
-<a id="__codelineno-17-3" name="__codelineno-17-3" href="#__codelineno-17-3"></a><span class="w">  </span><span class="nx">toSpaceId</span><span class="p">,</span>
-<a id="__codelineno-17-4" name="__codelineno-17-4" href="#__codelineno-17-4"></a><span class="w">  </span><span class="nx">toUserId</span><span class="p">,</span>
-<a id="__codelineno-17-5" name="__codelineno-17-5" href="#__codelineno-17-5"></a><span class="w">  </span><span class="nx">toToolId</span><span class="p">,</span>
-<a id="__codelineno-17-6" name="__codelineno-17-6" href="#__codelineno-17-6"></a><span class="w">  </span><span class="nx">stringToBytes</span><span class="p">,</span>
-<a id="__codelineno-17-7" name="__codelineno-17-7" href="#__codelineno-17-7"></a><span class="w">  </span><span class="nx">bytesToString</span><span class="p">,</span>
-<a id="__codelineno-17-8" name="__codelineno-17-8" href="#__codelineno-17-8"></a><span class="w">  </span><span class="nx">encodeBase64</span><span class="p">,</span>
-<a id="__codelineno-17-9" name="__codelineno-17-9" href="#__codelineno-17-9"></a><span class="w">  </span><span class="nx">decodeBase64</span><span class="p">,</span>
-<a id="__codelineno-17-10" name="__codelineno-17-10" href="#__codelineno-17-10"></a><span class="w">  </span><span class="nx">encodeUrlSafeBase64</span><span class="p">,</span>
-<a id="__codelineno-17-11" name="__codelineno-17-11" href="#__codelineno-17-11"></a><span class="w">  </span><span class="nx">decodeUrlSafeBase64</span><span class="p">,</span>
-<a id="__codelineno-17-12" name="__codelineno-17-12" href="#__codelineno-17-12"></a><span class="w">  </span><span class="nx">deriveKey</span><span class="p">,</span>
-<a id="__codelineno-17-13" name="__codelineno-17-13" href="#__codelineno-17-13"></a><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'@reeeductio/client'</span><span class="p">;</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-20-1" name="__codelineno-20-1" href="#__codelineno-20-1"></a><span class="k">import</span><span class="w"> </span><span class="p">{</span>
+<a id="__codelineno-20-2" name="__codelineno-20-2" href="#__codelineno-20-2"></a><span class="w">  </span><span class="nx">generateKeyPair</span><span class="p">,</span>
+<a id="__codelineno-20-3" name="__codelineno-20-3" href="#__codelineno-20-3"></a><span class="w">  </span><span class="nx">toSpaceId</span><span class="p">,</span>
+<a id="__codelineno-20-4" name="__codelineno-20-4" href="#__codelineno-20-4"></a><span class="w">  </span><span class="nx">toUserId</span><span class="p">,</span>
+<a id="__codelineno-20-5" name="__codelineno-20-5" href="#__codelineno-20-5"></a><span class="w">  </span><span class="nx">toToolId</span><span class="p">,</span>
+<a id="__codelineno-20-6" name="__codelineno-20-6" href="#__codelineno-20-6"></a><span class="w">  </span><span class="nx">stringToBytes</span><span class="p">,</span>
+<a id="__codelineno-20-7" name="__codelineno-20-7" href="#__codelineno-20-7"></a><span class="w">  </span><span class="nx">bytesToString</span><span class="p">,</span>
+<a id="__codelineno-20-8" name="__codelineno-20-8" href="#__codelineno-20-8"></a><span class="w">  </span><span class="nx">encodeBase64</span><span class="p">,</span>
+<a id="__codelineno-20-9" name="__codelineno-20-9" href="#__codelineno-20-9"></a><span class="w">  </span><span class="nx">decodeBase64</span><span class="p">,</span>
+<a id="__codelineno-20-10" name="__codelineno-20-10" href="#__codelineno-20-10"></a><span class="w">  </span><span class="nx">encodeUrlSafeBase64</span><span class="p">,</span>
+<a id="__codelineno-20-11" name="__codelineno-20-11" href="#__codelineno-20-11"></a><span class="w">  </span><span class="nx">decodeUrlSafeBase64</span><span class="p">,</span>
+<a id="__codelineno-20-12" name="__codelineno-20-12" href="#__codelineno-20-12"></a><span class="w">  </span><span class="nx">deriveKey</span><span class="p">,</span>
+<a id="__codelineno-20-13" name="__codelineno-20-13" href="#__codelineno-20-13"></a><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'@reeeductio/client'</span><span class="p">;</span>
 </code></pre></div>
 <h3 id="generatekeypair-promisekeypair"><code>generateKeyPair() → Promise&lt;KeyPair&gt;</code><a class="headerlink" href="#generatekeypair-promisekeypair" title="Permanent link">&para;</a></h3>
 <p>Returns <code>{ privateKey, publicKey }</code> as 32-byte <code>Uint8Array</code> values.</p>
@@ -3087,7 +3210,7 @@
 <hr />
 <h2 id="opaque-password-based-key-recovery">OPAQUE (password-based key recovery)<a class="headerlink" href="#opaque-password-based-key-recovery" title="Permanent link">&para;</a></h2>
 <h3 id="opaqueregisterusername-password-promiseopaqueregistrationresult"><code>opaqueRegister(username, password) → Promise&lt;OpaqueRegistrationResult&gt;</code><a class="headerlink" href="#opaqueregisterusername-password-promiseopaqueregistrationresult" title="Permanent link">&para;</a></h3>
-<p>Register OPAQUE credentials for the current user.</p>
+<p>Register OPAQUE credentials for the current user. Wraps the keypair, symmetric root and <code>userSymmetricKey</code>; if the <code>Space</code> has no <code>userSymmetricKey</code>, a random one is generated and stored, and the next <code>fromOpaqueLogin</code> returns it.</p>
 <h3 id="enableopaque-promiseenableopaqueresult"><code>enableOpaque() → Promise&lt;EnableOpaqueResult&gt;</code><a class="headerlink" href="#enableopaque-promiseenableopaqueresult" title="Permanent link">&para;</a></h3>
 <p>Enable OPAQUE for this space (admin only).</p>
 <hr />
@@ -3115,6 +3238,14 @@
 <tr>
 <td><code>ValidationError</code></td>
 <td>Invalid request or data (400)</td>
+</tr>
+<tr>
+<td><code>SignatureError</code></td>
+<td>Subclass of <code>ValidationError</code>: a message's or data entry's signature is invalid. For data, this includes a signature that doesn't cover the requested space and path, or one not made by <code>expectedSigner</code></td>
+</tr>
+<tr>
+<td><code>UnauthorizedWriteError</code></td>
+<td>The server presented a write its signer wasn't allowed to make: a state change the state before it didn't allow, a message from someone who couldn't post to its topic, or a data entry its writer couldn't write as of its <code>state_head</code>. An honest server rejects these</td>
 </tr>
 <tr>
 <td><code>ChainError</code></td>
@@ -3146,15 +3277,15 @@
 </tr>
 </tbody>
 </table>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-18-1" name="__codelineno-18-1" href="#__codelineno-18-1"></a><span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">NotFoundError</span><span class="p">,</span><span class="w"> </span><span class="nx">ChainError</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'@reeeductio/client'</span><span class="p">;</span>
-<a id="__codelineno-18-2" name="__codelineno-18-2" href="#__codelineno-18-2"></a>
-<a id="__codelineno-18-3" name="__codelineno-18-3" href="#__codelineno-18-3"></a><span class="k">try</span><span class="w"> </span><span class="p">{</span>
-<a id="__codelineno-18-4" name="__codelineno-18-4" href="#__codelineno-18-4"></a><span class="w">  </span><span class="kd">const</span><span class="w"> </span><span class="nx">data</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">space</span><span class="p">.</span><span class="nx">getPlaintextState</span><span class="p">(</span><span class="s1">'profiles/alice'</span><span class="p">);</span>
-<a id="__codelineno-18-5" name="__codelineno-18-5" href="#__codelineno-18-5"></a><span class="p">}</span><span class="w"> </span><span class="k">catch</span><span class="w"> </span><span class="p">(</span><span class="nx">e</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
-<a id="__codelineno-18-6" name="__codelineno-18-6" href="#__codelineno-18-6"></a><span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="nx">e</span><span class="w"> </span><span class="ow">instanceof</span><span class="w"> </span><span class="nx">NotFoundError</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
-<a id="__codelineno-18-7" name="__codelineno-18-7" href="#__codelineno-18-7"></a><span class="w">    </span><span class="nx">console</span><span class="p">.</span><span class="nx">log</span><span class="p">(</span><span class="s1">'No profile yet'</span><span class="p">);</span>
-<a id="__codelineno-18-8" name="__codelineno-18-8" href="#__codelineno-18-8"></a><span class="w">  </span><span class="p">}</span>
-<a id="__codelineno-18-9" name="__codelineno-18-9" href="#__codelineno-18-9"></a><span class="p">}</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-21-1" name="__codelineno-21-1" href="#__codelineno-21-1"></a><span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">NotFoundError</span><span class="p">,</span><span class="w"> </span><span class="nx">ChainError</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'@reeeductio/client'</span><span class="p">;</span>
+<a id="__codelineno-21-2" name="__codelineno-21-2" href="#__codelineno-21-2"></a>
+<a id="__codelineno-21-3" name="__codelineno-21-3" href="#__codelineno-21-3"></a><span class="k">try</span><span class="w"> </span><span class="p">{</span>
+<a id="__codelineno-21-4" name="__codelineno-21-4" href="#__codelineno-21-4"></a><span class="w">  </span><span class="kd">const</span><span class="w"> </span><span class="nx">data</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">space</span><span class="p">.</span><span class="nx">getPlaintextState</span><span class="p">(</span><span class="s1">'profiles/alice'</span><span class="p">);</span>
+<a id="__codelineno-21-5" name="__codelineno-21-5" href="#__codelineno-21-5"></a><span class="p">}</span><span class="w"> </span><span class="k">catch</span><span class="w"> </span><span class="p">(</span><span class="nx">e</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<a id="__codelineno-21-6" name="__codelineno-21-6" href="#__codelineno-21-6"></a><span class="w">  </span><span class="k">if</span><span class="w"> </span><span class="p">(</span><span class="nx">e</span><span class="w"> </span><span class="ow">instanceof</span><span class="w"> </span><span class="nx">NotFoundError</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<a id="__codelineno-21-7" name="__codelineno-21-7" href="#__codelineno-21-7"></a><span class="w">    </span><span class="nx">console</span><span class="p">.</span><span class="nx">log</span><span class="p">(</span><span class="s1">'No profile yet'</span><span class="p">);</span>
+<a id="__codelineno-21-8" name="__codelineno-21-8" href="#__codelineno-21-8"></a><span class="w">  </span><span class="p">}</span>
+<a id="__codelineno-21-9" name="__codelineno-21-9" href="#__codelineno-21-9"></a><span class="p">}</span>
 </code></pre></div>
 <hr />
 <h2 id="models">Models<a class="headerlink" href="#models" title="Permanent link">&para;</a></h2>
@@ -3206,7 +3337,7 @@
 </tbody>
 </table>
 <h3 id="capabilityop"><code>CapabilityOp</code><a class="headerlink" href="#capabilityop" title="Permanent link">&para;</a></h3>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-19-1" name="__codelineno-19-1" href="#__codelineno-19-1"></a><span class="kr">type</span><span class="w"> </span><span class="nx">CapabilityOp</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'read'</span><span class="w"> </span><span class="o">|</span><span class="w"> </span><span class="s1">'create'</span><span class="w"> </span><span class="o">|</span><span class="w"> </span><span class="s1">'modify'</span><span class="w"> </span><span class="o">|</span><span class="w"> </span><span class="s1">'delete'</span><span class="w"> </span><span class="o">|</span><span class="w"> </span><span class="s1">'write'</span><span class="p">;</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-22-1" name="__codelineno-22-1" href="#__codelineno-22-1"></a><span class="kr">type</span><span class="w"> </span><span class="nx">CapabilityOp</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">'read'</span><span class="w"> </span><span class="o">|</span><span class="w"> </span><span class="s1">'create'</span><span class="w"> </span><span class="o">|</span><span class="w"> </span><span class="s1">'modify'</span><span class="w"> </span><span class="o">|</span><span class="w"> </span><span class="s1">'delete'</span><span class="w"> </span><span class="o">|</span><span class="w"> </span><span class="s1">'write'</span><span class="p">;</span>
 </code></pre></div>
 <hr />
 <h2 id="local-message-store">Local message store<a class="headerlink" href="#local-message-store" title="Permanent link">&para;</a></h2>
@@ -3232,10 +3363,10 @@
 </tr>
 </tbody>
 </table>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-20-1" name="__codelineno-20-1" href="#__codelineno-20-1"></a><span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">Space</span><span class="p">,</span><span class="w"> </span><span class="nx">InMemoryMessageStore</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'@reeeductio/client'</span><span class="p">;</span>
-<a id="__codelineno-20-2" name="__codelineno-20-2" href="#__codelineno-20-2"></a>
-<a id="__codelineno-20-3" name="__codelineno-20-3" href="#__codelineno-20-3"></a><span class="kd">const</span><span class="w"> </span><span class="nx">store</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">InMemoryMessageStore</span><span class="p">();</span>
-<a id="__codelineno-20-4" name="__codelineno-20-4" href="#__codelineno-20-4"></a><span class="kd">const</span><span class="w"> </span><span class="nx">space</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">Space</span><span class="p">({</span><span class="w"> </span><span class="p">...,</span><span class="w"> </span><span class="nx">localStore</span><span class="o">:</span><span class="w"> </span><span class="kt">store</span><span class="w"> </span><span class="p">});</span>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-23-1" name="__codelineno-23-1" href="#__codelineno-23-1"></a><span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">Space</span><span class="p">,</span><span class="w"> </span><span class="nx">InMemoryMessageStore</span><span class="w"> </span><span class="p">}</span><span class="w"> </span><span class="kr">from</span><span class="w"> </span><span class="s1">'@reeeductio/client'</span><span class="p">;</span>
+<a id="__codelineno-23-2" name="__codelineno-23-2" href="#__codelineno-23-2"></a>
+<a id="__codelineno-23-3" name="__codelineno-23-3" href="#__codelineno-23-3"></a><span class="kd">const</span><span class="w"> </span><span class="nx">store</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">InMemoryMessageStore</span><span class="p">();</span>
+<a id="__codelineno-23-4" name="__codelineno-23-4" href="#__codelineno-23-4"></a><span class="kd">const</span><span class="w"> </span><span class="nx">space</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="ow">new</span><span class="w"> </span><span class="nx">Space</span><span class="p">({</span><span class="w"> </span><span class="p">...,</span><span class="w"> </span><span class="nx">localStore</span><span class="o">:</span><span class="w"> </span><span class="kt">store</span><span class="w"> </span><span class="p">});</span>
 </code></pre></div>
 
 
