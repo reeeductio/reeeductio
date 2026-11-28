@@ -17,7 +17,7 @@
 17. ~~Submit opaque_snake and python-sdk to pypi~~
 18. ~~Submit typescript-sdk to npm~~
 19. ~~Submit backend container image to GHCR~~
-20. Add user symmetric key to client SDKs
+20. ~~Add user symmetric key to client SDKs~~ ✓
 21. Refactor WebSocket design
     - Add `subscribe` and `unsubscribe` commands
     - Only send messages on topics to which the client is subscribed
@@ -47,3 +47,10 @@
     - Take a `useLimit` and default it to the number of writes the invitee needs (create the user, plus one per role), so an invitation is single-use by default. The server already enforces `use_limit` on tools, but `createInvitation` never sets it
     - Add the matching "accept invitation" helper on the invitee's side: authenticate as the tool, create `auth/users/{U}` for a fresh keypair, and assign each role the invitation allows
     - Motivated by Absurd Money issue 0031
+26. Make OPAQUE login work across SDKs
+    - A username registered from the TypeScript SDK can't log in from the Python SDK, and vice versa. Each SDK works on its own against the backend
+    - It fails in the OPAQUE handshake (`finish_login` in `opaque_snake` raises `AuthenticationError`; `finishLogin` in `@serenity-kit/opaque` fails), before the credential blob is unwrapped. The credential wrap format itself is now the same in both SDKs, with cross-SDK test vectors
+    - `opaque_snake` was designed to be compatible with `@serenity-kit/opaque`, so this should work. The fix may be in the SDKs or in `opaque_snake` itself
+    - Suspects: client-side key stretching settings (`keyStretching`), client/server identity values, or the base64 conversion between the two libraries (`urlSafeToStandardBase64` in `typescript-sdk/src/opaque.ts`)
+    - Start with a test that registers through one library and logs in through the other, using fixed inputs
+    - Once it works, remove the warning in `docs/how-to/password-login.md`
