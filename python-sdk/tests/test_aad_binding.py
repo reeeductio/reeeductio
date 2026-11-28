@@ -15,15 +15,17 @@ from cryptography.exceptions import InvalidTag
 from reeeductio import UnauthorizedWriteError
 from reeeductio.crypto import data_aad, decrypt_aes_gcm, encrypt_aes_gcm, generate_keypair, message_aad
 
+from .parity import both_classes, call
 from .test_chain_writes import FakeChainServer
 from .test_chain_writes import make_space as make_chain_space
-from .test_data_verification import FakeDataServer
-from .test_data_verification import _patch_clients  # noqa: F401  (autouse fixture)
+from .test_data_verification import (
+    FakeDataServer,
+    _patch_clients,  # noqa: F401  (autouse fixture)
+    add_members,
+)
 from .test_data_verification import make_space as make_data_space
-from .test_data_verification import add_members
 from .test_message_verification import FakeServer, StateChain, make_msg
 from .test_message_verification import make_space as make_msg_space
-from .parity import both_classes, call
 
 
 @pytest.fixture

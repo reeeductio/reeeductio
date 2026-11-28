@@ -14,6 +14,7 @@ from reeeductio import ChainError, NotFoundError, UnauthorizedWriteError
 from reeeductio.crypto import generate_keypair
 from reeeductio.local_store import LocalMessageStore
 
+from .parity import both_classes, call
 from .test_data_verification import (
     FakeDataServer,
     _patch_clients,  # noqa: F401  (autouse fixture)
@@ -43,8 +44,8 @@ def state(server, owner):
 
 
 @pytest.fixture
-def space(server, owner):
-    return make_space(server, owner)
+def space(server, owner, cls):
+    return make_space(server, owner, cls=cls)
 
 
 def uid(kp):
@@ -64,7 +65,8 @@ def chat_msg(space_id, sender, ts, prev=None, text=b"hi"):
 # ------------------------------------------------------------------
 
 
-def test_honest_delegation_chain_replays(space, state, owner):
+@both_classes
+async def test_honest_delegation_chain_replays(space, state, owner, cls):
     alice, bob = generate_keypair(), generate_keypair()
     state.set_json("auth/roles/user/rights/chat", CHAT_WRITE, owner)
     state.register(owner, alice, {"users": {"op": "write", "path": "state/auth/users/{...}"}, "chat": CHAT_WRITE})
@@ -74,16 +76,17 @@ def test_honest_delegation_chain_replays(space, state, owner):
     state.set_json(f"auth/users/{uid(bob)}/roles/user", {"user_id": uid(bob), "role_id": "user"}, alice)
     state.set_json(f"auth/users/{uid(bob)}/rights/chat", CHAT_WRITE, alice)
 
-    replay = space.sync_state()
+    replay = await call(space.sync_state())
     assert replay.head == state.messages[-1].message_hash
-    assert json.loads(space.get_plaintext_state(f"auth/users/{uid(bob)}")) == {"user_id": uid(bob)}
+    assert json.loads(await call(space.get_plaintext_state(f"auth/users/{uid(bob)}"))) == {"user_id": uid(bob)}
 
 
-def test_sync_is_incremental(space, state, owner):
+@both_classes
+async def test_sync_is_incremental(space, state, owner, cls):
     state.set_json("profiles/a", 1, owner)
-    space.sync_state()
+    await call(space.sync_state())
     state.set_json("profiles/b", 2, owner)
-    assert space.get_plaintext_state("profiles/b") == "2"
+    assert await call(space.get_plaintext_state("profiles/b")) == "2"
 
 
 # ------------------------------------------------------------------
@@ -91,60 +94,67 @@ def test_sync_is_incremental(space, state, owner):
 # ------------------------------------------------------------------
 
 
-def test_non_member_write_rejected(space, state):
+@both_classes
+async def test_non_member_write_rejected(space, state, cls):
     state.set_json("profiles/x", 1, generate_keypair())
     with pytest.raises(UnauthorizedWriteError):
-        space.sync_state()
+        await call(space.sync_state())
 
 
-def test_self_registration_rejected(space, state):
+@both_classes
+async def test_self_registration_rejected(space, state, cls):
     """A key that registers itself (as if inserted into the database)."""
     attacker = generate_keypair()
     state.set_json(f"auth/users/{uid(attacker)}", {"user_id": uid(attacker)}, attacker)
     with pytest.raises(UnauthorizedWriteError):
-        space.sync_state()
+        await call(space.sync_state())
 
 
-def test_member_without_permission_rejected(space, state, owner):
+@both_classes
+async def test_member_without_permission_rejected(space, state, owner, cls):
     alice = generate_keypair()
     state.register(owner, alice)
     state.set_json("profiles/x", 1, alice)
     with pytest.raises(UnauthorizedWriteError):
-        space.sync_state()
+        await call(space.sync_state())
 
 
-def test_privilege_escalation_rejected(space, state, owner):
+@both_classes
+async def test_privilege_escalation_rejected(space, state, owner, cls):
     """Alice can grant rights, but not ones she doesn't hold."""
     alice, bob = generate_keypair(), generate_keypair()
     state.register(owner, alice, {"grant": {"op": "write", "path": "state/auth/users/{...}"}})
     state.set_json(f"auth/users/{uid(bob)}", {"user_id": uid(bob)}, alice)
     state.set_json(f"auth/users/{uid(bob)}/rights/god", {"op": "write", "path": "{...}"}, alice)
     with pytest.raises(UnauthorizedWriteError):
-        space.sync_state()
+        await call(space.sync_state())
 
 
-def test_removed_member_cannot_write(space, state, owner):
+@both_classes
+async def test_removed_member_cannot_write(space, state, owner, cls):
     alice = generate_keypair()
     state.register(owner, alice, {"profiles": {"op": "write", "path": "state/profiles/{...}"}})
     state.set_json("profiles/before", 1, alice)
     state.add(f"auth/users/{uid(alice)}", b"", owner)
-    space.sync_state()  # Everything so far is fine
+    await call(space.sync_state())  # Everything so far is fine
 
     state.set_json("profiles/after", 1, alice)
     with pytest.raises(UnauthorizedWriteError):
-        space.sync_state()
+        await call(space.sync_state())
 
 
-def test_revoked_capability_no_longer_applies(space, state, owner):
+@both_classes
+async def test_revoked_capability_no_longer_applies(space, state, owner, cls):
     alice = generate_keypair()
     state.register(owner, alice, {"profiles": {"op": "write", "path": "state/profiles/{...}"}})
     state.add(f"auth/users/{uid(alice)}/rights/profiles", b"", owner)
     state.set_json("profiles/x", 1, alice)
     with pytest.raises(UnauthorizedWriteError):
-        space.sync_state()
+        await call(space.sync_state())
 
 
-def test_removal_does_not_cascade(space, state, owner):
+@both_classes
+async def test_removal_does_not_cascade(space, state, owner, cls):
     """Users who joined with an invitation tool stay members after it's deleted."""
     tool, carol = generate_keypair(), generate_keypair()
     state.set_json("auth/roles/user/rights/profiles", {"op": "write", "path": "state/profiles/{...}"}, owner)
@@ -158,15 +168,16 @@ def test_removal_does_not_cascade(space, state, owner):
     state.add(f"auth/tools/{tid(tool)}", b"", owner)
     state.set_json("profiles/carol", 1, carol)
 
-    space.sync_state()
+    await call(space.sync_state())
 
     # The deleted tool can't add anyone else
     state.set_json(f"auth/users/{uid(generate_keypair())}", {}, tool, as_tool=True)
     with pytest.raises(UnauthorizedWriteError, match="trusted"):
-        space.sync_state()
+        await call(space.sync_state())
 
 
-def test_tool_cannot_grant_other_roles(space, state, owner):
+@both_classes
+async def test_tool_cannot_grant_other_roles(space, state, owner, cls):
     tool, carol = generate_keypair(), generate_keypair()
     state.set_json("auth/roles/mod/rights/all", {"op": "write", "path": "{...}"}, owner)
     state.set_json(f"auth/tools/{tid(tool)}", {"tool_id": tid(tool)}, owner)
@@ -175,33 +186,35 @@ def test_tool_cannot_grant_other_roles(space, state, owner):
         f"auth/tools/{tid(tool)}/rights/role", {"op": "create", "path": "state/auth/users/{any}/roles/user"}, owner
     )
     state.set_json(f"auth/users/{uid(carol)}", {"user_id": uid(carol)}, tool, as_tool=True)
-    space.sync_state()  # Adding carol is allowed
+    await call(space.sync_state())  # Adding carol is allowed
     state.set_json(f"auth/users/{uid(carol)}/roles/mod", {"user_id": uid(carol), "role_id": "mod"}, tool, as_tool=True)
     with pytest.raises(UnauthorizedWriteError, match="roles/mod"):
-        space.sync_state()
+        await call(space.sync_state())
 
 
-def test_expired_role_grants_nothing(space, state, owner):
+@both_classes
+async def test_expired_role_grants_nothing(space, state, owner, cls):
     alice = generate_keypair()
     state.set_json("auth/roles/user/rights/profiles", {"op": "write", "path": "state/profiles/{...}"}, owner)
     state.register(owner, alice)
     grant = {"user_id": uid(alice), "role_id": "user", "expires_at": 105}
     state.set_json(f"auth/users/{uid(alice)}/roles/user", grant, owner)  # ts 102
     state.set_json("profiles/early", 1, alice)  # ts 103: still valid
-    space.sync_state()
+    await call(space.sync_state())
 
     state.add("profiles/pad1", b'"x"', owner)  # ts 104
     state.add("profiles/pad2", b'"x"', owner)  # ts 105
     state.set_json("profiles/late", 1, alice)  # ts 106: expired
     with pytest.raises(UnauthorizedWriteError):
-        space.sync_state()
+        await call(space.sync_state())
 
 
-def test_deleted_path_reads_as_absent(space, state, owner):
+@both_classes
+async def test_deleted_path_reads_as_absent(space, state, owner, cls):
     state.set_json("profiles/x", 1, owner)
     state.add("profiles/x", b"", owner)
     with pytest.raises(NotFoundError):
-        space.get_plaintext_state("profiles/x")
+        await call(space.get_plaintext_state("profiles/x"))
 
 
 # ------------------------------------------------------------------
@@ -209,18 +222,20 @@ def test_deleted_path_reads_as_absent(space, state, owner):
 # ------------------------------------------------------------------
 
 
-def test_chain_must_start_at_the_beginning(space, server, owner):
+@both_classes
+async def test_chain_must_start_at_the_beginning(space, server, owner, cls):
     m0 = make_msg(owner.to_space_id(), "state", "profiles/a", None, b"1", owner, ts=100)
     m1 = make_msg(owner.to_space_id(), "state", "profiles/b", m0.message_hash, b"1", owner, ts=101)
     server.routes["topics/state/messages"] = [m1]  # Server hides the first message
     with pytest.raises(ChainError):
-        space.sync_state()
+        await call(space.sync_state())
 
 
-def test_fork_detected(space, state, owner):
+@both_classes
+async def test_fork_detected(space, state, owner, cls):
     state.set_json("profiles/a", 1, owner)
     state.set_json("profiles/b", 1, owner)
-    space.sync_state()
+    await call(space.sync_state())
 
     # The server drops the last message and builds a different future on the one before
     dropped = state.messages.pop()
@@ -232,16 +247,17 @@ def test_fork_detected(space, state, owner):
     )
     state.messages[-1] = rebuilt
     with pytest.raises(ChainError):
-        space.sync_state()
+        await call(space.sync_state())
 
 
-def test_fork_detected_across_restarts_with_local_store(server, owner, tmp_path):
+@both_classes
+async def test_fork_detected_across_restarts_with_local_store(server, owner, tmp_path, cls):
     store_path = tmp_path / "local.db"
     state = StateChain(owner.to_space_id())
     server.routes["topics/state/messages"] = state
     state.set_json("profiles/a", 1, owner)
     state.set_json("profiles/b", 1, owner)
-    make_space(server, owner, local_store=LocalMessageStore(store_path)).sync_state()
+    await call(make_space(server, owner, local_store=LocalMessageStore(store_path), cls=cls).sync_state())
 
     # Server rewrites history; a new client with the same local store notices
     rewritten = StateChain(owner.to_space_id())
@@ -253,16 +269,17 @@ def test_fork_detected_across_restarts_with_local_store(server, owner, tmp_path)
     rewritten.set_json("profiles/more", 1, owner)
     server.routes["topics/state/messages"] = rewritten
     with pytest.raises(ChainError):
-        make_space(server, owner, local_store=LocalMessageStore(store_path)).sync_state()
+        await call(make_space(server, owner, local_store=LocalMessageStore(store_path), cls=cls).sync_state())
 
 
-def test_timestamps_must_increase(space, server, owner):
+@both_classes
+async def test_timestamps_must_increase(space, server, owner, cls):
     sid = owner.to_space_id()
     m0 = make_msg(sid, "state", "profiles/a", None, b"1", owner, ts=100)
     m1 = make_msg(sid, "state", "profiles/b", m0.message_hash, b"1", owner, ts=100)
     server.routes["topics/state/messages"] = [m0, m1]
     with pytest.raises(ChainError):
-        space.sync_state()
+        await call(space.sync_state())
 
 
 # ------------------------------------------------------------------
@@ -270,7 +287,8 @@ def test_timestamps_must_increase(space, server, owner):
 # ------------------------------------------------------------------
 
 
-def test_message_senders_checked_against_state_at_their_time(space, server, state, owner):
+@both_classes
+async def test_message_senders_checked_against_state_at_their_time(space, server, state, owner, cls):
     sid = owner.to_space_id()
     alice = generate_keypair()
     state.register(owner, alice, {"chat": CHAT_WRITE})  # ts 100, 101
@@ -278,35 +296,38 @@ def test_message_senders_checked_against_state_at_their_time(space, server, stat
 
     before = chat_msg(sid, alice, ts=101)
     server.routes["topics/chat/messages"] = [before]
-    assert len(space.get_messages("chat", use_cache=False)) == 1
+    assert len(await call(space.get_messages("chat", use_cache=False))) == 1
 
     after = chat_msg(sid, alice, ts=102 + 10_000, prev=before.message_hash)
     server.routes["topics/chat/messages"] = [before, after]
     with pytest.raises(UnauthorizedWriteError):
-        space.get_messages("chat", use_cache=False)
+        await call(space.get_messages("chat", use_cache=False))
 
 
-def test_message_from_non_member_rejected(space, server, state, owner):
+@both_classes
+async def test_message_from_non_member_rejected(space, server, state, owner, cls):
     state.set_json("profiles/a", 1, owner)
     server.routes["topics/chat/messages"] = [chat_msg(owner.to_space_id(), generate_keypair(), ts=200)]
     with pytest.raises(UnauthorizedWriteError):
-        space.get_messages("chat", use_cache=False)
+        await call(space.get_messages("chat", use_cache=False))
 
 
-def test_message_from_member_without_topic_rights_rejected(space, server, state, owner):
+@both_classes
+async def test_message_from_member_without_topic_rights_rejected(space, server, state, owner, cls):
     alice = generate_keypair()
     state.register(owner, alice, {"other": {"op": "write", "path": "topics/other/{...}"}})
     server.routes["topics/chat/messages"] = [chat_msg(owner.to_space_id(), alice, ts=200)]
     with pytest.raises(UnauthorizedWriteError):
-        space.get_messages("chat", use_cache=False)
+        await call(space.get_messages("chat", use_cache=False))
 
 
-def test_state_message_not_in_chain_rejected(space, server, state, owner):
+@both_classes
+async def test_state_message_not_in_chain_rejected(space, server, state, owner, cls):
     state.set_json("profiles/a", 1, owner)
     stray = make_msg(owner.to_space_id(), "state", "profiles/b", None, b"1", owner, ts=300)
     server.routes["state"] = [stray]
     with pytest.raises(ChainError):
-        space.get_state_history()
+        await call(space.get_state_history())
 
 
 # ------------------------------------------------------------------
@@ -321,56 +342,62 @@ def data_server(owner):
     return server
 
 
-def test_data_from_member_with_rights_accepted(data_server, owner):
+@both_classes
+async def test_data_from_member_with_rights_accepted(data_server, owner, cls):
     alice = generate_keypair()
     data_server.state.register(owner, alice, {"data": DATA_WRITE})
-    make_data_space(data_server, alice, space_id=owner.to_space_id()).set_plaintext_data("notes/a", b"x")
-    reader = make_data_space(data_server, owner, space_id=owner.to_space_id())
-    assert reader.get_plaintext_data("notes/a") == b"x"
+    await call(make_data_space(data_server, alice, space_id=owner.to_space_id(), cls=cls).set_plaintext_data("notes/a", b"x"))
+    reader = make_data_space(data_server, owner, space_id=owner.to_space_id(), cls=cls)
+    assert await call(reader.get_plaintext_data("notes/a")) == b"x"
 
 
-def test_data_from_member_without_rights_rejected(data_server, owner):
+@both_classes
+async def test_data_from_member_without_rights_rejected(data_server, owner, cls):
     alice = generate_keypair()
     data_server.state.register(owner, alice, {"chat": CHAT_WRITE})
-    make_data_space(data_server, alice, space_id=owner.to_space_id()).set_plaintext_data("notes/a", b"x")
-    reader = make_data_space(data_server, owner, space_id=owner.to_space_id())
+    await call(make_data_space(data_server, alice, space_id=owner.to_space_id(), cls=cls).set_plaintext_data("notes/a", b"x"))
+    reader = make_data_space(data_server, owner, space_id=owner.to_space_id(), cls=cls)
     with pytest.raises(UnauthorizedWriteError):
-        reader.get_plaintext_data("notes/a")
+        await call(reader.get_plaintext_data("notes/a"))
 
 
-def test_data_anchored_before_rights_were_granted_rejected(data_server, owner):
+@both_classes
+async def test_data_anchored_before_rights_were_granted_rejected(data_server, owner, cls):
     """The writer's rights are checked at the entry's own state head, not now."""
     alice = generate_keypair()
     sid = owner.to_space_id()
     data_server.state.register(owner, alice)
-    make_data_space(data_server, alice, space_id=sid).set_plaintext_data("notes/a", b"x")
+    await call(make_data_space(data_server, alice, space_id=sid, cls=cls).set_plaintext_data("notes/a", b"x"))
     data_server.state.set_json(f"auth/users/{uid(alice)}/rights/data", DATA_WRITE, owner)
 
     with pytest.raises(UnauthorizedWriteError):
-        make_data_space(data_server, owner, space_id=sid).get_plaintext_data("notes/a")
+        await call(make_data_space(data_server, owner, space_id=sid, cls=cls).get_plaintext_data("notes/a"))
 
 
-def test_data_anchored_to_unknown_state_head_rejected(data_server, owner):
+@both_classes
+async def test_data_anchored_to_unknown_state_head_rejected(data_server, owner, cls):
     sid = owner.to_space_id()
     data_server.state.set_json("profiles/a", 1, owner)
-    make_data_space(data_server, owner, space_id=sid).set_plaintext_data("notes/a", b"x")
+    await call(make_data_space(data_server, owner, space_id=sid, cls=cls).set_plaintext_data("notes/a", b"x"))
     # The server drops the state message the entry is anchored to
     data_server.state.messages.clear()
     with pytest.raises(UnauthorizedWriteError):
-        make_data_space(data_server, owner, space_id=sid).get_plaintext_data("notes/a")
+        await call(make_data_space(data_server, owner, space_id=sid, cls=cls).get_plaintext_data("notes/a"))
 
 
-def test_data_from_removed_member_anchored_after_removal_rejected(data_server, owner):
+@both_classes
+async def test_data_from_removed_member_anchored_after_removal_rejected(data_server, owner, cls):
     alice = generate_keypair()
     sid = owner.to_space_id()
     data_server.state.register(owner, alice, {"data": DATA_WRITE})
     data_server.state.add(f"auth/users/{uid(alice)}", b"", owner)
-    make_data_space(data_server, alice, space_id=sid).set_plaintext_data("notes/a", b"x")
+    await call(make_data_space(data_server, alice, space_id=sid, cls=cls).set_plaintext_data("notes/a", b"x"))
     with pytest.raises(UnauthorizedWriteError):
-        make_data_space(data_server, owner, space_id=sid).get_plaintext_data("notes/a")
+        await call(make_data_space(data_server, owner, space_id=sid, cls=cls).get_plaintext_data("notes/a"))
 
 
-def test_known_limit_backdated_data_from_removed_member_accepted(data_server, owner):
+@both_classes
+async def test_known_limit_backdated_data_from_removed_member_accepted(data_server, owner, cls):
     """
     Known limit: a removed member working with the server can anchor a new write
     to a state head from before their removal. Nothing in the data store can
@@ -384,9 +411,9 @@ def test_known_limit_backdated_data_from_removed_member_accepted(data_server, ow
     old_head = data_server.state.messages[-1].message_hash
     data_server.state.add(f"auth/users/{uid(alice)}", b"", owner)
 
-    alice_space = make_data_space(data_server, alice, space_id=sid)
+    alice_space = make_data_space(data_server, alice, space_id=sid)  # writes with the sync kvdata helper
     kvdata.set_data(alice_space.client, sid, "notes/a", b"x", uid(alice), alice.private_key, state_head=old_head)
-    assert make_data_space(data_server, owner, space_id=sid).get_plaintext_data("notes/a") == b"x"
+    assert await call(make_data_space(data_server, owner, space_id=sid, cls=cls).get_plaintext_data("notes/a")) == b"x"
 
 
 def _pruned_store(tmp_path, owner, messages):
@@ -396,7 +423,8 @@ def _pruned_store(tmp_path, owner, messages):
     return store
 
 
-def test_fork_detected_with_gaps_in_the_local_store(server, owner, tmp_path):
+@both_classes
+async def test_fork_detected_with_gaps_in_the_local_store(server, owner, tmp_path, cls):
     """The cache can't seed the replay, but its newest message must still be in the server's chain."""
     sid = owner.to_space_id()
     seen = StateChain(sid)
@@ -409,30 +437,15 @@ def test_fork_detected_with_gaps_in_the_local_store(server, owner, tmp_path):
     rewritten.add("profiles/other", b"1", owner)  # replaces the third message
     server.routes["topics/state/messages"] = rewritten
     with pytest.raises(ChainError, match="seen earlier"):
-        make_space(server, owner, local_store=store).sync_state()
+        await call(make_space(server, owner, local_store=store, cls=cls).sync_state())
 
 
-def test_gaps_in_the_local_store_are_fine_with_an_honest_server(server, owner, tmp_path):
+@both_classes
+async def test_gaps_in_the_local_store_are_fine_with_an_honest_server(server, owner, tmp_path, cls):
     state = StateChain(owner.to_space_id())
     for p in ("a", "b", "c"):
         state.set_json(f"profiles/{p}", 1, owner)
     store = _pruned_store(tmp_path, owner, state.messages[1:])
     server.routes["topics/state/messages"] = state
-    assert make_space(server, owner, local_store=store).sync_state().head == state.messages[-1].message_hash
+    assert (await call(make_space(server, owner, local_store=store, cls=cls).sync_state())).head == state.messages[-1].message_hash
 
-
-@pytest.mark.asyncio
-async def test_async_fork_detected_with_gaps_in_the_local_store(server, owner, tmp_path):
-    from reeeductio.client import AsyncSpace
-
-    sid = owner.to_space_id()
-    seen = StateChain(sid)
-    for p in ("a", "b", "c"):
-        seen.set_json(f"profiles/{p}", 1, owner)
-    store = _pruned_store(tmp_path, owner, seen.messages[1:])
-    rewritten = StateChain(sid)
-    rewritten.messages = seen.messages[:2]
-    rewritten.add("profiles/other", b"1", owner)
-    server.routes["topics/state/messages"] = rewritten
-    with pytest.raises(ChainError, match="seen earlier"):
-        await make_space(server, owner, cls=AsyncSpace, local_store=store).sync_state()
