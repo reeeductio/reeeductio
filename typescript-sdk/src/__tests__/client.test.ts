@@ -250,7 +250,9 @@ describe('Space', () => {
       mockFetch
         .mockResolvedValueOnce({ ok: true, json: async () => ({ challenge: encodeBase64(new Uint8Array(32).fill(1)) }) })
         .mockResolvedValueOnce({ ok: true, json: async () => ({ token: 'mock-token', expires_at: Date.now() + 3600000 }) })
-        .mockResolvedValueOnce({ ok: true, json: async () => entry });
+        .mockResolvedValueOnce({ ok: true, json: async () => entry })
+        // State sync after the read: no state, so only the space admin may write
+        .mockResolvedValueOnce({ ok: true, json: async () => ({ messages: [], has_more: false }) });
 
       const space = new Space({
         spaceId, keyPair, symmetricRoot, baseUrl: 'https://api.example.com', fetch: mockFetch,
@@ -317,7 +319,9 @@ describe('Space', () => {
           stored = decodeBase64((storedEntry as { data: string }).data);
           return { ok: true, json: async () => ({ path: `user/${userId}/notes`, signed_at: 123 }) };
         })
-        .mockImplementationOnce(async () => ({ ok: true, json: async () => storedEntry }));
+        .mockImplementationOnce(async () => ({ ok: true, json: async () => storedEntry }))
+        // State sync after the read
+        .mockResolvedValueOnce({ ok: true, json: async () => ({ messages: [], has_more: false }) });
 
       await space.setEncryptedUserData('notes', plaintext);
       expect(putUrl).toContain(`/data/user/${userId}/notes`);
@@ -507,7 +511,7 @@ describe('Space', () => {
       // server_timestamp <= from are returned.
       const head = { message_hash: 'server-head-hash', server_timestamp: SERVER_NOW };
       const getMessagesSpy = vi
-        .spyOn(space, 'getMessages')
+        .spyOn(space as unknown as { _fetchMessagesFromServer: Space['getMessages'] }, '_fetchMessagesFromServer')
         .mockImplementation(async (_topicId, query) => {
           const from = query?.from ?? Infinity;
           const messages = head.server_timestamp <= from ? [head] : [];
@@ -582,7 +586,7 @@ describe('Space', () => {
 
       const server = { head: 'h0' as string | null, n: 0, racersLeft: racers };
       const getMessagesSpy = vi
-        .spyOn(space, 'getMessages')
+        .spyOn(space as unknown as { _fetchMessagesFromServer: Space['getMessages'] }, '_fetchMessagesFromServer')
         .mockImplementation(async () => {
           const messages = server.head ? [{ message_hash: server.head, server_timestamp: 1 }] : [];
           return { messages, has_more: false } as never;
@@ -620,10 +624,8 @@ describe('Space', () => {
       const result = await space.postMessage('chat', 'text', new Uint8Array([1]));
 
       expect(sentPrevHashes).toEqual(['h0', 'other-1', 'other-2']);
+      // One fresh head lookup per attempt, straight from the server (never the cache)
       expect(getMessagesSpy).toHaveBeenCalledTimes(3);
-      for (const call of getMessagesSpy.mock.calls) {
-        expect(call[2]).toEqual({ useCache: false });
-      }
       expect(server.head).toBe(result.message_hash);
     });
 

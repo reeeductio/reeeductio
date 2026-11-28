@@ -22,7 +22,8 @@ import {
   dataAad,
 } from '../crypto.js';
 import type { KeyPair, Message } from '../types.js';
-import { makeSignedMessage } from './messageFixtures.js';
+import { makeSignedMessage, selectMessages, StateChain } from './messageFixtures.js';
+import { UnauthorizedWriteError } from '../exceptions.js';
 
 const BASE_URL = 'https://fake-backend';
 
@@ -34,6 +35,8 @@ class FakeServer {
   data = new Map<string, Record<string, unknown>>(); // path -> KVData body
   posts: { topic: string; body: Record<string, unknown> }[] = [];
   routes = new Map<string, unknown>();
+  /** State chain served at topics/state/messages */
+  state: StateChain | null = null;
 
   fetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = new URL(typeof input === 'string' ? input : input.toString());
@@ -62,6 +65,9 @@ class FakeServer {
       const body = JSON.parse(init.body as string);
       this.posts.push({ topic: topicMatch[1], body });
       return json(201, { message_hash: body.message_hash, server_timestamp: 1 });
+    }
+    if (route === 'topics/state/messages' && this.state) {
+      return json(200, { messages: selectMessages(this.state.messages, url.searchParams), has_more: false });
     }
     if (this.routes.has(route)) return json(200, this.routes.get(route));
     if (topicMatch) return json(200, { messages: [], has_more: false });
@@ -124,8 +130,11 @@ describe('AAD binding', () => {
     });
 
     it('binds user-private data too', async () => {
-      const { server, spaceId } = await setup();
-      const alice = makeSpace(server, await generateKeyPair(), spaceId, new Uint8Array(32).fill(2));
+      const { server, owner, spaceId } = await setup();
+      const aliceKp = await generateKeyPair();
+      server.state = new StateChain(spaceId);
+      await server.state.register(owner, aliceKp, { data: { op: 'write', path: 'data/{...}' } });
+      const alice = makeSpace(server, aliceKp, spaceId, new Uint8Array(32).fill(2));
       await alice.setEncryptedUserData('notes', stringToBytes('notes'));
       expect(await alice.getEncryptedUserData('notes')).toEqual(stringToBytes('notes'));
 
@@ -171,26 +180,29 @@ describe('AAD binding', () => {
     const ciphertext = (space: Space, key: Uint8Array, topic: string, type: string, text: string) =>
       encryptAesGcm(stringToBytes(text), key, messageAad(space.spaceId, topic, type, space.getUserId()));
 
-    it("rejects alice's state re-signed at bob's path", async () => {
+    it.each(['profiles/bob', 'profiles/alice'])(
+      "catches alice's state ciphertext re-sent by a server key at %s",
+      async (target) => {
+        // The replay rejects it (the key isn't a member), and the ciphertext
+        // wouldn't decrypt there anyway (the path and sender are bound into it)
+        const { server, owner, spaceId, space } = await setup();
+        const ct = ciphertext(space, space.stateKey, 'state', 'profiles/alice', 'alice');
+        const madeUp = await generateKeyPair();
+        server.state = new StateChain(spaceId);
+        await server.state.add('profiles/alice', ct, owner);
+        await server.state.add(target, ct, madeUp);
+
+        await expect(space.getEncryptedState(target)).rejects.toThrow(UnauthorizedWriteError);
+        expect(() => decryptAesGcm(ct, space.stateKey, messageAad(spaceId, 'state', target, toUserId(madeUp.publicKey))))
+          .toThrow();
+      }
+    );
+
+    it('reads honestly written encrypted state', async () => {
       const { server, owner, spaceId, space } = await setup();
-      const ct = ciphertext(space, space.stateKey, 'state', 'profiles/alice', 'alice');
-      server.routes.set('state/profiles/alice', await makeSignedMessage(spaceId, 'state', 'profiles/alice', null, ct, owner));
+      server.state = new StateChain(spaceId);
+      await server.state.add('profiles/alice', ciphertext(space, space.stateKey, 'state', 'profiles/alice', 'alice'), owner);
       expect(await space.getEncryptedState('profiles/alice')).toEqual(stringToBytes('alice'));
-
-      server.routes.set('state/profiles/bob',
-        await makeSignedMessage(spaceId, 'state', 'profiles/bob', null, ct, await generateKeyPair()));
-      await expect(space.getEncryptedState('profiles/bob')).rejects.toThrow();
-    });
-
-    it('rejects state re-signed at the same path by a server key', async () => {
-      const { server, owner, spaceId, space } = await setup();
-      const ct = ciphertext(space, space.stateKey, 'state', 'profiles/alice', 'alice');
-      server.routes.set('state/profiles/alice', await makeSignedMessage(spaceId, 'state', 'profiles/alice', null, ct, owner));
-      expect(await space.getEncryptedState('profiles/alice')).toEqual(stringToBytes('alice'));
-
-      server.routes.set('state/profiles/alice',
-        await makeSignedMessage(spaceId, 'state', 'profiles/alice', null, ct, await generateKeyPair()));
-      await expect(space.getEncryptedState('profiles/alice')).rejects.toThrow();
     });
 
     it.each([

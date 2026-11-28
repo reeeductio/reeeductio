@@ -1,0 +1,298 @@
+/**
+ * Client-side state replay and authorization (mirrors python-sdk/tests/test_state_replay.py).
+ *
+ * A fake server serves hand-built state chains. Honest chains must replay;
+ * chains containing a change the state before it didn't allow must be
+ * rejected, as must forks, rollbacks and messages or data from writers who
+ * weren't allowed.
+ */
+import { describe, it, expect } from 'vitest';
+import { Space } from '../client.js';
+import { generateKeyPair, toSpaceId, toUserId, toToolId, encodeBase64 } from '../crypto.js';
+import { ChainError, NotFoundError, UnauthorizedWriteError } from '../exceptions.js';
+import { setData } from '../kvdata.js';
+import type { KeyPair, Message } from '../types.js';
+import { makeSignedMessage, selectMessages, StateChain } from './messageFixtures.js';
+
+const BASE_URL = 'https://fake-backend';
+const CHAT_WRITE = { op: 'write', path: 'topics/chat/{...}' };
+const DATA_WRITE = { op: 'write', path: 'data/{...}' };
+const PROFILES_WRITE = { op: 'write', path: 'state/profiles/{...}' };
+
+/** Fake backend: state chain, other topics, and a data store. */
+class FakeServer {
+  state: StateChain;
+  topics = new Map<string, Message[]>();
+  data = new Map<string, Record<string, unknown>>();
+
+  constructor(spaceId: string) {
+    this.state = new StateChain(spaceId);
+  }
+
+  fetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = new URL(input.toString());
+    const route = url.pathname.replace(/^\/spaces\/[^/]+\//, '');
+    const json = (status: number, body: unknown) =>
+      new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+    if (route === 'auth/challenge') return json(200, { challenge: encodeBase64(new Uint8Array(32)), expires_at: Date.now() + 60_000 });
+    if (route === 'auth/verify') return json(200, { token: 't', expires_at: Date.now() + 3_600_000 });
+    const topic = route.match(/^topics\/([^/]+)\/messages$/);
+    if (topic) {
+      const msgs = topic[1] === 'state' ? this.state.messages : this.topics.get(topic[1]) ?? [];
+      return json(200, { messages: selectMessages(msgs, url.searchParams), has_more: false });
+    }
+    if (route.startsWith('data/')) {
+      const path = route.slice('data/'.length);
+      if (init?.method === 'PUT') {
+        const body = JSON.parse(init.body as string);
+        this.data.set(path, body);
+        return json(200, { path, signed_at: body.signed_at });
+      }
+      const entry = this.data.get(path);
+      return entry ? json(200, entry) : json(404, { error: 'not found' });
+    }
+    return json(404, { error: 'not found' });
+  }) as typeof fetch;
+}
+
+async function setup() {
+  const owner = await generateKeyPair();
+  const spaceId = toSpaceId(owner.publicKey);
+  const server = new FakeServer(spaceId);
+  return { owner, spaceId, server, space: spaceFor(server, owner, spaceId) };
+}
+
+function spaceFor(server: FakeServer, keyPair: KeyPair, spaceId: string): Space {
+  return new Space({ spaceId, keyPair, symmetricRoot: new Uint8Array(32).fill(1), baseUrl: BASE_URL, fetch: server.fetch });
+}
+
+const uid = (kp: KeyPair) => toUserId(kp.publicKey);
+const tid = (kp: KeyPair) => toToolId(kp.publicKey);
+
+describe('state replay', () => {
+  describe('honest chains', () => {
+    it('replays a delegation chain', async () => {
+      const { owner, server, space } = await setup();
+      const alice = await generateKeyPair();
+      const bob = await generateKeyPair();
+      const s = server.state;
+      await s.setJson('auth/roles/user/rights/chat', CHAT_WRITE, owner);
+      await s.register(owner, alice, { users: { op: 'write', path: 'state/auth/users/{...}' }, chat: CHAT_WRITE });
+      await s.setJson(`auth/users/${uid(alice)}/roles/user`, { user_id: uid(alice), role_id: 'user' }, owner);
+      await s.setJson(`auth/users/${uid(bob)}`, { user_id: uid(bob) }, alice);
+      await s.setJson(`auth/users/${uid(bob)}/roles/user`, { user_id: uid(bob), role_id: 'user' }, alice);
+      await s.setJson(`auth/users/${uid(bob)}/rights/chat`, CHAT_WRITE, alice);
+
+      const replay = await space.syncState();
+      expect(replay.head).toBe(s.messages[s.messages.length - 1].message_hash);
+    });
+
+    it('syncs incrementally', async () => {
+      const { owner, server, space } = await setup();
+      await server.state.setJson('profiles/a', 1, owner);
+      await space.syncState();
+      await server.state.setJson('profiles/b', 2, owner);
+      expect(new TextDecoder().decode(await space.getPlaintextState('profiles/b'))).toBe('2');
+    });
+
+    it('reads a deleted path as absent', async () => {
+      const { owner, server, space } = await setup();
+      await server.state.setJson('profiles/x', 1, owner);
+      await server.state.add('profiles/x', '', owner);
+      await expect(space.getPlaintextState('profiles/x')).rejects.toThrow(NotFoundError);
+    });
+  });
+
+  describe('changes the state before them did not allow', () => {
+    it('rejects a write from a non-member', async () => {
+      const { server, space } = await setup();
+      await server.state.setJson('profiles/x', 1, await generateKeyPair());
+      await expect(space.syncState()).rejects.toThrow(UnauthorizedWriteError);
+    });
+
+    it('rejects a self-registration (as if inserted into the database)', async () => {
+      const { server, space } = await setup();
+      const attacker = await generateKeyPair();
+      await server.state.setJson(`auth/users/${uid(attacker)}`, { user_id: uid(attacker) }, attacker);
+      await expect(space.syncState()).rejects.toThrow(UnauthorizedWriteError);
+    });
+
+    it('rejects privilege escalation', async () => {
+      const { owner, server, space } = await setup();
+      const alice = await generateKeyPair();
+      const bob = await generateKeyPair();
+      await server.state.register(owner, alice, { grant: { op: 'write', path: 'state/auth/users/{...}' } });
+      await server.state.setJson(`auth/users/${uid(bob)}`, { user_id: uid(bob) }, alice);
+      await server.state.setJson(`auth/users/${uid(bob)}/rights/god`, { op: 'write', path: '{...}' }, alice);
+      await expect(space.syncState()).rejects.toThrow(UnauthorizedWriteError);
+    });
+
+    it('rejects writes by a removed member', async () => {
+      const { owner, server, space } = await setup();
+      const alice = await generateKeyPair();
+      await server.state.register(owner, alice, { profiles: PROFILES_WRITE });
+      await server.state.setJson('profiles/before', 1, alice);
+      await server.state.add(`auth/users/${uid(alice)}`, '', owner);
+      await space.syncState();
+
+      await server.state.setJson('profiles/after', 1, alice);
+      await expect(space.syncState()).rejects.toThrow(UnauthorizedWriteError);
+    });
+
+    it('stops honoring a revoked capability', async () => {
+      const { owner, server, space } = await setup();
+      const alice = await generateKeyPair();
+      await server.state.register(owner, alice, { profiles: PROFILES_WRITE });
+      await server.state.add(`auth/users/${uid(alice)}/rights/profiles`, '', owner);
+      await server.state.setJson('profiles/x', 1, alice);
+      await expect(space.syncState()).rejects.toThrow(UnauthorizedWriteError);
+    });
+
+    it("doesn't cascade removal: users who joined with a deleted tool stay members", async () => {
+      const { owner, server, space } = await setup();
+      const tool = await generateKeyPair();
+      const carol = await generateKeyPair();
+      const s = server.state;
+      await s.setJson('auth/roles/user/rights/profiles', PROFILES_WRITE, owner);
+      await s.setJson(`auth/tools/${tid(tool)}`, { tool_id: tid(tool) }, owner);
+      await s.setJson(`auth/tools/${tid(tool)}/rights/add`, { op: 'create', path: 'state/auth/users/{any}' }, owner);
+      await s.setJson(`auth/tools/${tid(tool)}/rights/role`, { op: 'create', path: 'state/auth/users/{any}/roles/user' }, owner);
+      await s.setJson(`auth/users/${uid(carol)}`, { user_id: uid(carol) }, tool, { asTool: true });
+      await s.setJson(`auth/users/${uid(carol)}/roles/user`, { user_id: uid(carol), role_id: 'user' }, tool, { asTool: true });
+      await s.add(`auth/tools/${tid(tool)}`, '', owner);
+      await s.setJson('profiles/carol', 1, carol);
+      await space.syncState();
+
+      await s.setJson(`auth/users/${uid(await generateKeyPair())}`, {}, tool, { asTool: true });
+      await expect(space.syncState()).rejects.toThrow(/trusted/);
+    });
+
+    it("doesn't let a tool grant roles outside its path", async () => {
+      const { owner, server, space } = await setup();
+      const tool = await generateKeyPair();
+      const carol = await generateKeyPair();
+      const s = server.state;
+      await s.setJson('auth/roles/mod/rights/all', { op: 'write', path: '{...}' }, owner);
+      await s.setJson(`auth/tools/${tid(tool)}`, { tool_id: tid(tool) }, owner);
+      await s.setJson(`auth/tools/${tid(tool)}/rights/add`, { op: 'create', path: 'state/auth/users/{any}' }, owner);
+      await s.setJson(`auth/tools/${tid(tool)}/rights/role`, { op: 'create', path: 'state/auth/users/{any}/roles/user' }, owner);
+      await s.setJson(`auth/users/${uid(carol)}`, { user_id: uid(carol) }, tool, { asTool: true });
+      await space.syncState();
+      await s.setJson(`auth/users/${uid(carol)}/roles/mod`, { user_id: uid(carol), role_id: 'mod' }, tool, { asTool: true });
+      await expect(space.syncState()).rejects.toThrow(/roles\/mod/);
+    });
+
+    it('stops honoring an expired role', async () => {
+      const { owner, server, space } = await setup();
+      const alice = await generateKeyPair();
+      const s = server.state;
+      await s.setJson('auth/roles/user/rights/profiles', PROFILES_WRITE, owner); // ts 100
+      await s.register(owner, alice); // ts 101
+      await s.setJson(`auth/users/${uid(alice)}/roles/user`, { user_id: uid(alice), role_id: 'user', expires_at: 105 }, owner); // 102
+      await s.setJson('profiles/early', 1, alice); // 103
+      await space.syncState();
+      await s.setJson('profiles/pad1', 1, owner); // 104
+      await s.setJson('profiles/pad2', 1, owner); // 105
+      await s.setJson('profiles/late', 1, alice); // 106: expired
+      await expect(space.syncState()).rejects.toThrow(UnauthorizedWriteError);
+    });
+  });
+
+  describe('forks, rollbacks and ordering', () => {
+    it('requires the chain to start at the beginning', async () => {
+      const { owner, spaceId, server, space } = await setup();
+      const m0 = await makeSignedMessage(spaceId, 'state', 'profiles/a', null, '1', owner, { serverTimestamp: 100 });
+      const m1 = await makeSignedMessage(spaceId, 'state', 'profiles/b', m0.message_hash, '1', owner, { serverTimestamp: 101 });
+      server.state.messages = [m1];
+      await expect(space.syncState()).rejects.toThrow(ChainError);
+    });
+
+    it('detects a fork', async () => {
+      const { owner, spaceId, server, space } = await setup();
+      await server.state.setJson('profiles/a', 1, owner);
+      await server.state.setJson('profiles/b', 1, owner);
+      await space.syncState();
+
+      // Drop the last message and build a different future on the one before
+      const dropped = server.state.messages.pop()!;
+      server.state.messages.push(
+        await makeSignedMessage(spaceId, 'state', 'profiles/c', server.state.messages[0].message_hash, '1', owner, {
+          serverTimestamp: dropped.server_timestamp + 1,
+        })
+      );
+      await expect(space.syncState()).rejects.toThrow(ChainError);
+    });
+
+    it('requires timestamps to increase', async () => {
+      const { owner, spaceId, server, space } = await setup();
+      const m0 = await makeSignedMessage(spaceId, 'state', 'profiles/a', null, '1', owner, { serverTimestamp: 100 });
+      const m1 = await makeSignedMessage(spaceId, 'state', 'profiles/b', m0.message_hash, '1', owner, { serverTimestamp: 100 });
+      server.state.messages = [m0, m1];
+      await expect(space.syncState()).rejects.toThrow(ChainError);
+    });
+  });
+
+  describe('messages on other topics', () => {
+    it('checks senders against state as of their timestamp', async () => {
+      const { owner, spaceId, server, space } = await setup();
+      const alice = await generateKeyPair();
+      await server.state.register(owner, alice, { chat: CHAT_WRITE }); // 100, 101
+      await server.state.add(`auth/users/${uid(alice)}`, '', owner); // 102: removed
+
+      const before = await makeSignedMessage(spaceId, 'chat', 'chat.text', null, 'hi', alice, { serverTimestamp: 101 });
+      server.topics.set('chat', [before]);
+      expect((await space.getMessages('chat', undefined, { useCache: false })).messages).toHaveLength(1);
+
+      const after = await makeSignedMessage(spaceId, 'chat', 'chat.text', before.message_hash, 'hi', alice, {
+        serverTimestamp: 102 + 10_000,
+      });
+      server.topics.set('chat', [before, after]);
+      await expect(space.getMessages('chat', undefined, { useCache: false })).rejects.toThrow(UnauthorizedWriteError);
+    });
+
+    it('rejects a message from a member without rights on the topic', async () => {
+      const { owner, spaceId, server, space } = await setup();
+      const alice = await generateKeyPair();
+      await server.state.register(owner, alice, { other: { op: 'write', path: 'topics/other/{...}' } });
+      server.topics.set('chat', [await makeSignedMessage(spaceId, 'chat', 'chat.text', null, 'hi', alice, { serverTimestamp: 200 })]);
+      await expect(space.getMessages('chat', undefined, { useCache: false })).rejects.toThrow(UnauthorizedWriteError);
+    });
+  });
+
+  describe('data, checked as of its state head', () => {
+    it('accepts data from a member with rights', async () => {
+      const { owner, spaceId, server, space } = await setup();
+      const alice = await generateKeyPair();
+      await server.state.register(owner, alice, { data: DATA_WRITE });
+      await spaceFor(server, alice, spaceId).setPlaintextData('notes/a', new Uint8Array([1]));
+      expect(await space.getPlaintextData('notes/a')).toEqual(new Uint8Array([1]));
+    });
+
+    it('rejects data anchored before the writer was granted rights', async () => {
+      const { owner, spaceId, server, space } = await setup();
+      const alice = await generateKeyPair();
+      await server.state.register(owner, alice);
+      await spaceFor(server, alice, spaceId).setPlaintextData('notes/a', new Uint8Array([1]));
+      await server.state.setJson(`auth/users/${uid(alice)}/rights/data`, DATA_WRITE, owner);
+      await expect(space.getPlaintextData('notes/a')).rejects.toThrow(UnauthorizedWriteError);
+    });
+
+    it('rejects data anchored to a state head not in the chain', async () => {
+      const { owner, spaceId, server } = await setup();
+      await server.state.setJson('profiles/a', 1, owner);
+      await spaceFor(server, owner, spaceId).setPlaintextData('notes/a', new Uint8Array([1]));
+      server.state.messages = [];
+      await expect(spaceFor(server, owner, spaceId).getPlaintextData('notes/a')).rejects.toThrow(UnauthorizedWriteError);
+    });
+
+    it('known limit: accepts backdated data from a removed member', async () => {
+      const { owner, spaceId, server, space } = await setup();
+      const alice = await generateKeyPair();
+      await server.state.register(owner, alice, { data: DATA_WRITE });
+      const oldHead = server.state.messages[server.state.messages.length - 1].message_hash;
+      await server.state.add(`auth/users/${uid(alice)}`, '', owner);
+      await setData(server.fetch, BASE_URL, 't', spaceId, 'notes/a', new Uint8Array([1]), uid(alice), alice.privateKey, oldHead);
+      expect(await space.getPlaintextData('notes/a')).toEqual(new Uint8Array([1]));
+    });
+  });
+});

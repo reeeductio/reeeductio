@@ -26,8 +26,9 @@ import {
   validateMessageChainWithAnchor,
 } from './messages.js';
 import type { MessageStore } from './local_store.js';
-import { ChainError, ChainConflictError, SignatureError } from './exceptions.js';
-import { getState, setState, getStateHistory } from './state.js';
+import { ChainError, ChainConflictError, SignatureError, NotFoundError } from './exceptions.js';
+import { StateReplay, authorizeMessage, authorizeDataEntry } from './replay.js';
+import { setState, getStateHistory } from './state.js';
 import { getData, setData } from './kvdata.js';
 import { uploadBlob, downloadBlob, deleteBlob, encryptAndUploadBlob, downloadAndDecryptBlob } from './blobs.js';
 import {
@@ -113,6 +114,10 @@ export class Space {
 
   private fetchFn: typeof fetch;
   private localStore: MessageStore | null;
+  /** Verified state, replayed from the start of the state chain (see syncState) */
+  private stateReplay: StateReplay | null = null;
+  /** Serializes syncState calls so concurrent reads share one replay */
+  private stateSync: Promise<StateReplay> | null = null;
 
   constructor(options: {
     spaceId: string;
@@ -205,9 +210,78 @@ export class Space {
    * @returns State data
    */
   async getPlaintextState(path: string): Promise<Uint8Array> {
-    const token = await this.auth.getToken();
-    const message = await getState(this.fetchFn, this.baseUrl, token, this.spaceId, path);
+    const message = await this.verifiedState(path);
     return decodeBase64(message.data);
+  }
+
+  /**
+   * Bring the verified state up to date with the server.
+   *
+   * The first call replays the state chain from its start (or from the local
+   * store, if there is one), checking every state change against the state
+   * just before it. Later calls fetch and check only new messages. A server
+   * whose chain no longer extends what this client has already seen is
+   * caught here (fork or rollback).
+   *
+   * @returns The verified state replay
+   * @throws ChainError if the chain forks, rolls back or fails hash checks
+   * @throws SignatureError if a state message's signature is invalid
+   * @throws UnauthorizedWriteError if a state change wasn't allowed
+   */
+  async syncState(): Promise<StateReplay> {
+    // One sync at a time: a second caller waits for the first, then syncs again
+    while (this.stateSync) {
+      await this.stateSync.catch(() => undefined);
+    }
+    this.stateSync = this._syncState();
+    try {
+      return await this.stateSync;
+    } finally {
+      this.stateSync = null;
+    }
+  }
+
+  private async _syncState(): Promise<StateReplay> {
+    const PAGE = 1000;
+    let replay = this.stateReplay;
+    if (replay === null) {
+      replay = new StateReplay(this.spaceId);
+      if (this.localStore) {
+        const cached = await this.localStore.getMessages(this.spaceId, 'state', {
+          fromTimestamp: 0,
+          limit: Number.MAX_SAFE_INTEGER,
+        });
+        cached.sort((a, b) => a.server_timestamp - b.server_timestamp);
+        for (const msg of cached) {
+          if (msg.prev_hash !== replay.head) break; // A gap in the cache; fetch the rest from the server
+          await replay.apply(msg);
+        }
+      }
+      this.stateReplay = replay;
+    }
+    for (;;) {
+      const headTs = replay.headTimestamp;
+      const response = await this._fetchMessagesFromServer('state', {
+        from: headTs !== null ? headTs + 1 : 0,
+        limit: PAGE,
+      });
+      const batch = [...response.messages].sort((a, b) => a.server_timestamp - b.server_timestamp);
+      for (const msg of batch) {
+        await replay.apply(msg);
+      }
+      if (batch.length > 0 && this.localStore) {
+        await this.localStore.putMessages(this.spaceId, batch);
+      }
+      if (batch.length < PAGE) return replay;
+    }
+  }
+
+  private async verifiedState(path: string): Promise<Message> {
+    const msg = (await this.syncState()).get(path);
+    if (msg === null) {
+      throw new NotFoundError(`No state found at path: ${path}`);
+    }
+    return msg;
   }
 
   /**
@@ -217,12 +291,7 @@ export class Space {
    * @returns Decrypted plaintext data
    */
   async getEncryptedState(path: string): Promise<Uint8Array> {
-    const token = await this.auth.getToken();
-    const message = await getState(this.fetchFn, this.baseUrl, token, this.spaceId, path);
-
-    if (!message.data || message.data.length === 0) {
-      return new Uint8Array([]);
-    }
+    const message = await this.verifiedState(path);
 
     // Base64 decode to get encrypted bytes
     const encryptedBytes = decodeBase64(message.data);
@@ -322,7 +391,7 @@ export class Space {
     }
 
     for (let attempt = 1; ; attempt++) {
-      const msgs = await this.getMessages(topicId, CHAIN_HEAD_QUERY, { useCache: false });
+      const msgs = await this._fetchMessagesFromServer(topicId, CHAIN_HEAD_QUERY);
       const head = msgs.messages.length > 0 ? msgs.messages[0].message_hash : null;
       try {
         return await write(head);
@@ -343,7 +412,12 @@ export class Space {
    */
   async getStateHistory(query?: MessageQuery): Promise<MessagesResponse> {
     const token = await this.auth.getToken();
-    return getStateHistory(this.fetchFn, this.baseUrl, token, this.spaceId, query);
+    const response = await getStateHistory(this.fetchFn, this.baseUrl, token, this.spaceId, query);
+    if (response.messages.length > 0) {
+      const replay = await this.syncState();
+      for (const msg of response.messages) authorizeMessage(replay, msg);
+    }
+    return response;
   }
 
   // ============================================================
@@ -367,6 +441,28 @@ export class Space {
    * @returns Messages response
    */
   async getMessages(
+    topicId: string,
+    query?: MessageQuery,
+    options?: {
+      /** Whether to use local cache (default true) */
+      useCache?: boolean;
+      /**
+       * Whether to check that messages link into a chain (default true).
+       * Each message's hash and signature are verified either way.
+       */
+      validateChain?: boolean;
+    }
+  ): Promise<MessagesResponse> {
+    const response = await this._getMessagesUnauthorized(topicId, query, options);
+    if (response.messages.length > 0) {
+      const replay = await this.syncState();
+      for (const msg of response.messages) authorizeMessage(replay, msg);
+    }
+    return response;
+  }
+
+  /** getMessages without checking senders against verified state. */
+  private async _getMessagesUnauthorized(
     topicId: string,
     query?: MessageQuery,
     options?: {
@@ -505,6 +601,7 @@ export class Space {
     if (useCache && this.localStore) {
       const cached = await this.localStore.getMessage(this.spaceId, topicId, messageHash);
       if (cached) {
+        authorizeMessage(await this.syncState(), cached);
         return cached;
       }
     }
@@ -512,6 +609,7 @@ export class Space {
     // Fetch from server
     const token = await this.auth.getToken();
     const message = await getMessage(this.fetchFn, this.baseUrl, token, this.spaceId, topicId, messageHash);
+    authorizeMessage(await this.syncState(), message);
 
     // Cache the message
     if (useCache && this.localStore) {
@@ -735,6 +833,7 @@ export class Space {
   async getPlaintextData(path: string, expectedSigner?: string): Promise<Uint8Array> {
     const token = await this.auth.getToken();
     const entry = await getData(this.fetchFn, this.baseUrl, token, this.spaceId, path, expectedSigner);
+    authorizeDataEntry(await this.syncState(), path, entry.signed_by, entry.signed_at, entry.state_head);
     return decodeBase64(entry.data);
   }
 
@@ -753,6 +852,7 @@ export class Space {
   async getEncryptedData(path: string, key?: Uint8Array, expectedSigner?: string): Promise<Uint8Array> {
     const token = await this.auth.getToken();
     const entry = await getData(this.fetchFn, this.baseUrl, token, this.spaceId, path, expectedSigner);
+    authorizeDataEntry(await this.syncState(), path, entry.signed_by, entry.signed_at, entry.state_head);
     const encryptedBytes = decodeBase64(entry.data);
     return decryptAesGcm(encryptedBytes, key ?? this.dataKey, dataAad(this.spaceId, path, entry.signed_by));
   }
@@ -882,8 +982,9 @@ export class Space {
    * @throws SignatureError if the message's signature is invalid
    */
   async handleIncomingMessage(message: Message): Promise<void> {
-    // Verify the message's hash and signature
+    // Verify the message's hash and signature, then its sender's permission
     await verifyMessage(this.spaceId, message);
+    authorizeMessage(await this.syncState(), message);
 
     if (!this.localStore) {
       return;

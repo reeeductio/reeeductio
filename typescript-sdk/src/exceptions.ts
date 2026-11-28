@@ -57,6 +57,20 @@ export class SignatureError extends ValidationError {
 }
 
 /**
+ * Error when the server presents a write its signer wasn't allowed to make:
+ * for example, a state change the state before it didn't allow, a message
+ * from someone without permission to post to its topic, or a data entry whose
+ * writer couldn't write that path as of its state head. An honest server
+ * rejects these, so this means the server misbehaved.
+ */
+export class UnauthorizedWriteError extends ReeeductioError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UnauthorizedWriteError';
+  }
+}
+
+/**
  * Error when a resource is not found (404 Not Found).
  */
 export class NotFoundError extends ReeeductioError {

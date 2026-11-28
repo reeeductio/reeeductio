@@ -13,16 +13,16 @@
 import { describe, it, expect } from 'vitest';
 import { Space } from '../client.js';
 import { generateKeyPair, toSpaceId, toUserId, encodeBase64, stringToBytes } from '../crypto.js';
-import { ChainError, SignatureError } from '../exceptions.js';
+import { ChainError, SignatureError, NotFoundError, UnauthorizedWriteError } from '../exceptions.js';
 import { InMemoryMessageStore } from '../local_store.js';
 import type { KeyPair, Message } from '../types.js';
-import { makeSignedMessage, makeChain } from './messageFixtures.js';
+import { makeSignedMessage, makeChain, selectMessages, StateChain } from './messageFixtures.js';
 
 const BASE_URL = 'https://fake-backend';
 
 /** Serves whatever the test puts in `routes`, keyed by URL path after /spaces/{id}/. */
 class FakeServer {
-  routes = new Map<string, Message | Message[]>();
+  routes = new Map<string, Message | Message[] | StateChain>();
 
   fetch = (async (input: string | URL | Request): Promise<Response> => {
     const url = new URL(typeof input === 'string' ? input : input.toString());
@@ -36,9 +36,13 @@ class FakeServer {
     if (route === 'auth/verify') {
       return json(200, { token: 'mock-token', expires_at: Date.now() + 3_600_000 });
     }
-    const body = this.routes.get(route);
+    let body = this.routes.get(route);
     if (body === undefined) return json(404, { error: 'not found' });
-    return json(200, Array.isArray(body) ? { messages: body, has_more: false } : body);
+    if (body instanceof StateChain) body = body.messages;
+    if (Array.isArray(body)) {
+      return json(200, { messages: selectMessages(body, url.searchParams), has_more: false });
+    }
+    return json(200, body);
   }) as typeof fetch;
 }
 
@@ -73,9 +77,10 @@ describe('message verification', () => {
       const msgs = await makeChain(spaceId, 'chat', owner, 3);
       server.routes.set('topics/chat/messages', msgs);
       server.routes.set(`topics/chat/messages/${msgs[1].message_hash}`, msgs[1]);
-      const stateMsg = await makeSignedMessage(spaceId, 'state', 'profiles/alice', null, 'hello', owner);
-      server.routes.set('state/profiles/alice', stateMsg);
-      server.routes.set('state', [stateMsg]);
+      const state = new StateChain(spaceId);
+      await state.add('profiles/alice', 'hello', owner);
+      server.routes.set('topics/state/messages', state);
+      server.routes.set('state', state.messages);
 
       const got = await space.getMessages('chat', undefined, { useCache: false });
       expect(got.messages.map((m) => m.message_hash)).toEqual(msgs.map((m) => m.message_hash));
@@ -87,15 +92,24 @@ describe('message verification', () => {
 
     it('verifies a state delete (empty data) instead of skipping it', async () => {
       const { server, owner, spaceId, space } = await setup();
-      const del = await makeSignedMessage(spaceId, 'state', 'auth/users/U_x', null, '', owner);
+      const state = new StateChain(spaceId);
+      await state.setJson('profiles/x', { v: 1 }, owner);
+      const del = await state.add('profiles/x', '', owner);
       expect(del.data).toBe('');
-      server.routes.set('state/auth/users/U_x', del);
-      expect(await space.getPlaintextState('auth/users/U_x')).toEqual(new Uint8Array());
+      server.routes.set('topics/state/messages', state);
+      await expect(space.getPlaintextState('profiles/x')).rejects.toThrow(NotFoundError);
 
       // ...and a tampered delete is caught, which the old `!msg.data` skip missed
       const other = toUserId((await generateKeyPair()).publicKey);
-      server.routes.set('state/auth/users/U_x', forged(del, { sender: other }));
-      await expect(space.getPlaintextState('auth/users/U_x')).rejects.toThrow(ChainError);
+      const tampered = new StateChain(spaceId);
+      await tampered.setJson('profiles/x', { v: 1 }, owner);
+      tampered.messages.push(forged(del, { sender: other }));
+      const server2 = new FakeServer();
+      server2.routes.set('topics/state/messages', tampered);
+      const space2 = new Space({
+        spaceId, keyPair: owner, symmetricRoot: new Uint8Array(32).fill(1), baseUrl: BASE_URL, fetch: server2.fetch,
+      });
+      await expect(space2.getPlaintextState('profiles/x')).rejects.toThrow(ChainError);
     });
   });
 
@@ -118,7 +132,7 @@ describe('message verification', () => {
     it('getState and getStateHistory reject it', async () => {
       const { server, owner, spaceId, space } = await setup();
       const m = await badSig(spaceId, 'state', 'profiles/alice', owner);
-      server.routes.set('state/profiles/alice', m);
+      server.routes.set('topics/state/messages', [m]);
       server.routes.set('state', [m]);
       await expect(space.getPlaintextState('profiles/alice')).rejects.toThrow(SignatureError);
       await expect(space.getStateHistory()).rejects.toThrow(SignatureError);
@@ -169,15 +183,17 @@ describe('message verification', () => {
       await expect(space.getMessage('chat', m0.message_hash, { useCache: false })).rejects.toThrow(ChainError);
     });
 
-    it("getState rejects another path's value", async () => {
-      const { server, owner, spaceId, space } = await setup();
-      server.routes.set('state/profiles/bob', await makeSignedMessage(spaceId, 'state', 'profiles/alice', null, 'a', owner));
-      await expect(space.getPlaintextState('profiles/bob')).rejects.toThrow(ChainError);
+    it('getState rejects a state write from a non-member', async () => {
+      const { server, spaceId, space } = await setup();
+      const state = new StateChain(spaceId);
+      await state.setJson('profiles/alice', 'a', await generateKeyPair()); // never added to the space
+      server.routes.set('topics/state/messages', state);
+      await expect(space.getPlaintextState('profiles/alice')).rejects.toThrow(UnauthorizedWriteError);
     });
 
-    it('getState rejects a message from another topic', async () => {
+    it('getState rejects a message from another topic in the state chain', async () => {
       const { server, owner, spaceId, space } = await setup();
-      server.routes.set('state/profiles/alice', await makeSignedMessage(spaceId, 'chat', 'profiles/alice', null, 'a', owner));
+      server.routes.set('topics/state/messages', [await makeSignedMessage(spaceId, 'chat', 'profiles/alice', null, 'a', owner)]);
       await expect(space.getPlaintextState('profiles/alice')).rejects.toThrow(ChainError);
     });
 

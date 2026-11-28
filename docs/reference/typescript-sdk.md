@@ -167,6 +167,14 @@ Derive the 32-byte encryption key for a topic. Rarely needed directly.
 
 ## State
 
+State reads come from **verified state**, not from the server's answer. The SDK fetches the state chain from its first message and checks each change against the state just before it, using the same rules the server applies on write. It also checks that the chain extends what this client has already seen, so a fork or rollback is detected. A deleted path (empty data) has no value. If a check fails, the SDK throws `ChainError`, `SignatureError` or `UnauthorizedWriteError`.
+
+The same verified state is used to check every message sender (as of the message's timestamp) and every data writer (as of the entry's `state_head`).
+
+### `syncState() → Promise<StateReplay>`
+
+Bring the verified state up to date and return it. The first call replays the whole chain, or starts from the local store if there is one. Later calls fetch only new messages. State reads, message reads and data reads call this for you.
+
 ### `getPlaintextState(path) → Promise<Uint8Array>`
 
 Get the current value at a state path as raw bytes.
@@ -400,6 +408,7 @@ Enable OPAQUE for this space (admin only).
 | `NotFoundError` | Resource does not exist (404) |
 | `ValidationError` | Invalid request or data (400) |
 | `SignatureError` | Subclass of `ValidationError`: a message's or data entry's signature is invalid. For data, this includes a signature that doesn't cover the requested space and path, or one not made by `expectedSigner` |
+| `UnauthorizedWriteError` | The server presented a write its signer wasn't allowed to make: a state change the state before it didn't allow, a message from someone who couldn't post to its topic, or a data entry its writer couldn't write as of its `state_head`. An honest server rejects these |
 | `ChainError` | Message chain integrity check failed |
 | `ChainConflictError` | Subclass of `ChainError`: another writer posted first (409). Thrown for compare-and-swap writes, or after the append retries run out |
 | `BlobError` | Blob upload or download failed |

@@ -84,6 +84,7 @@ export {
   AuthorizationError,
   ValidationError,
   SignatureError,
+  UnauthorizedWriteError,
   NotFoundError,
   ChainError,
   ChainConflictError,
@@ -189,3 +190,5 @@ export {
 
 // High-level clients
 export { Space, AdminClient } from './client.js';
+export { StateReplay, authorizeMessage, authorizeDataEntry } from './replay.js';
+export type { StateView } from './authz.js';

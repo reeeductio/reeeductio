@@ -11,10 +11,10 @@
 import { describe, it, expect } from 'vitest';
 import { Space } from '../client.js';
 import { generateKeyPair, toSpaceId, encodeBase64 } from '../crypto.js';
-import { SignatureError, ValidationError } from '../exceptions.js';
+import { SignatureError, ValidationError, UnauthorizedWriteError } from '../exceptions.js';
 import { verifyDataEntry, computeDataSignature } from '../kvdata.js';
 import type { KeyPair } from '../types.js';
-import { makeSignedMessage } from './messageFixtures.js';
+import { makeSignedMessage, selectMessages, StateChain } from './messageFixtures.js';
 
 const BASE_URL = 'https://fake-backend';
 
@@ -26,6 +26,8 @@ class FakeDataServer {
   redirects = new Map<Key, Key>();
   /** requested key -> field overrides applied to the served entry */
   tamper = new Map<Key, Record<string, unknown>>();
+  /** State chain served at topics/state/messages, if any */
+  state: StateChain | null = null;
 
   fetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = new URL(typeof input === 'string' ? input : input.toString());
@@ -40,8 +42,7 @@ class FakeDataServer {
       return json(200, { token: 'mock-token', expires_at: Date.now() + 3_600_000 });
     }
     if (parts[2] === 'topics' && (init?.method ?? 'GET') === 'GET') {
-      // State head lookup before a write: this fake has no state, so the head is null
-      return json(200, { messages: [], has_more: false });
+      return json(200, { messages: selectMessages(this.state?.messages ?? [], url.searchParams), has_more: false });
     }
     if (parts[0] !== 'spaces' || parts[2] !== 'data') {
       throw new Error(`unexpected request ${url.pathname}`);
@@ -78,6 +79,14 @@ function makeSpace(
     baseUrl: BASE_URL,
     fetch: server.fetch,
   });
+}
+
+const DATA_WRITE = { op: 'write', path: 'data/{...}' };
+
+/** The admin (owner) adds each keypair to the space, with data write rights. */
+async function addMembers(server: FakeDataServer, owner: KeyPair, ...members: KeyPair[]) {
+  if (!server.state) server.state = new StateChain(toSpaceId(owner.publicKey));
+  for (const m of members) await server.state.register(owner, m, { data: DATA_WRITE });
 }
 
 async function setup() {
@@ -151,10 +160,20 @@ describe('data entry verification', () => {
       await expect(space.getPlaintextData('profiles/alice')).rejects.toThrow(SignatureError);
     });
 
-    it('catches a re-signed value only when the signer is pinned', async () => {
+    it('rejects a value re-signed by a key that is not a member', async () => {
       const { server, space, spaceId } = await setup();
       await space.setPlaintextData('profiles/alice', new Uint8Array([1]));
-      const mallory = makeSpace(server, await generateKeyPair(), spaceId);
+      const madeUp = makeSpace(server, await generateKeyPair(), spaceId);
+      await madeUp.setPlaintextData('profiles/alice', new Uint8Array([6]));
+      await expect(space.getPlaintextData('profiles/alice')).rejects.toThrow(UnauthorizedWriteError);
+    });
+
+    it('catches a member re-signing a value only when the signer is pinned', async () => {
+      const { server, owner, space, spaceId } = await setup();
+      await space.setPlaintextData('profiles/alice', new Uint8Array([1]));
+      const malloryKp = await generateKeyPair();
+      await addMembers(server, owner, malloryKp);
+      const mallory = makeSpace(server, malloryKp, spaceId);
       await mallory.setPlaintextData('profiles/alice', new Uint8Array([6]));
 
       // Signature is valid for this path, so only expectedSigner catches it
@@ -167,21 +186,26 @@ describe('data entry verification', () => {
     const userKey = new Uint8Array(32).fill(2);
 
     it('must be signed by this user', async () => {
-      const { server, spaceId } = await setup();
-      const alice = makeSpace(server, await generateKeyPair(), spaceId, userKey);
+      const { server, owner, spaceId } = await setup();
+      const aliceKp = await generateKeyPair();
+      const malloryKp = await generateKeyPair();
+      await addMembers(server, owner, aliceKp, malloryKp);
+      const alice = makeSpace(server, aliceKp, spaceId, userKey);
       await alice.setEncryptedUserData('notes', new Uint8Array([1]));
       expect(await alice.getEncryptedUserData('notes')).toEqual(new Uint8Array([1]));
 
-      // Someone else writes into alice's namespace with a valid signature for that path
-      const mallory = makeSpace(server, await generateKeyPair(), spaceId);
+      // Another member, allowed to write there, writes into alice's namespace
+      const mallory = makeSpace(server, malloryKp, spaceId);
       await mallory.setPlaintextData(`user/${alice.getUserId()}/notes`, new Uint8Array([6]));
 
       await expect(alice.getEncryptedUserData('notes')).rejects.toThrow(SignatureError);
     });
 
     it('rejects entries swapped within the namespace', async () => {
-      const { server, spaceId } = await setup();
-      const alice = makeSpace(server, await generateKeyPair(), spaceId, userKey);
+      const { server, owner, spaceId } = await setup();
+      const aliceKp = await generateKeyPair();
+      await addMembers(server, owner, aliceKp);
+      const alice = makeSpace(server, aliceKp, spaceId, userKey);
       await alice.setEncryptedUserData('notes', new Uint8Array([1]));
       await alice.setEncryptedUserData('password-hint', new Uint8Array([2]));
       const me = alice.getUserId();

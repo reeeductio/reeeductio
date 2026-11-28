@@ -1,0 +1,402 @@
+/**
+ * Client-side authorization rules, matching what the backend enforces.
+ *
+ * These functions answer "was this write allowed?" against a snapshot of a
+ * space's state (a StateView). The state replay (replay.ts) uses them to check
+ * every state change against the state just before it, and to check message
+ * senders and data writers against the state at the time they wrote.
+ *
+ * They are ported from backend/authorization.py and backend/space.py (and
+ * mirror python-sdk/reeeductio/authz.py), and must stay in step with them: an
+ * honest server applies the same rules on write, so anything these reject
+ * means the server misbehaved. Where the backend documents a rule it doesn't
+ * actually enforce, these follow what it enforces.
+ *
+ * Known gaps compared to the server:
+ * - Tool use limits are counted by the server across all topics; not checked.
+ * - For data, the client can't see earlier versions of an entry, so it can't
+ *   tell create from modify, or check must_be_owner on modify.
+ */
+
+import { extractPublicKey, getIdentifierType, decodeBase64, bytesToString } from './crypto.js';
+import { IdType } from './types.js';
+import type { Message } from './types.js';
+
+/** State as of one point in the chain. Deleted paths are absent. */
+export interface StateView {
+  get(path: string): Message | null;
+  list(prefix: string): Message[];
+}
+
+interface Capability {
+  op: string;
+  path: string;
+  must_be_owner?: boolean;
+}
+
+const SEGMENT = /^[a-zA-Z0-9._-]+$/;
+const WILDCARDS = new Set(['{self}', '{any}', '{other}', '{...}']);
+const RESOURCE_TYPES = new Set(['state', 'data', 'topics', 'blobs']);
+
+const strip = (p: string) => p.replace(/^\/+|\/+$/g, '');
+
+// ------------------------------------------------------------------
+// Path validation (backend/path_validation.py)
+// ------------------------------------------------------------------
+
+function validSegment(segment: string, allowWildcards: boolean): boolean {
+  if (!segment) return false;
+  if (WILDCARDS.has(segment)) return allowWildcards;
+  if (segment.includes('{') || segment.includes('}')) return false;
+  return SEGMENT.test(segment);
+}
+
+export function validUserPath(path: string): boolean {
+  const normalized = strip(path);
+  if (!normalized) return false;
+  return normalized.split('/').every((seg) => validSegment(seg, false));
+}
+
+export function validCapabilityPath(path: string): boolean {
+  const normalized = strip(path);
+  if (!normalized) return false;
+  if (normalized === '{any}' || normalized === '{...}') return true;
+  const slash = normalized.indexOf('/');
+  const resourceType = slash < 0 ? normalized : normalized.slice(0, slash);
+  if (!RESOURCE_TYPES.has(resourceType)) return false;
+  const subpath = slash < 0 ? '' : normalized.slice(slash + 1);
+  if (!subpath) return true;
+  return subpath.split('/').every((seg) => seg === '' || validSegment(seg, true));
+}
+
+// ------------------------------------------------------------------
+// Identities
+// ------------------------------------------------------------------
+
+function sameKey(a: string, b: string): boolean {
+  try {
+    const ka = extractPublicKey(a);
+    const kb = extractPublicKey(b);
+    return ka.length === kb.length && ka.every((v, i) => v === kb[i]);
+  } catch {
+    return false;
+  }
+}
+
+/** The space admin's key is the space key. */
+export function isAdmin(spaceId: string, memberId: string): boolean {
+  return sameKey(spaceId, memberId);
+}
+
+function isTool(memberId: string): boolean {
+  try {
+    return getIdentifierType(memberId) === IdType.TOOL;
+  } catch {
+    return false;
+  }
+}
+
+function registrationPath(memberId: string): string {
+  return isTool(memberId) ? `auth/tools/${memberId}` : `auth/users/${memberId}`;
+}
+
+/**
+ * The admin, or a member with a current (not deleted) registration.
+ *
+ * Every registration in the view was checked when it was written, so its
+ * signer was trusted then. Removal doesn't cascade.
+ */
+export function isTrusted(view: StateView, spaceId: string, memberId: string): boolean {
+  if (isAdmin(spaceId, memberId)) return true;
+  try {
+    extractPublicKey(memberId);
+  } catch {
+    return false;
+  }
+  return view.get(registrationPath(memberId)) !== null;
+}
+
+// ------------------------------------------------------------------
+// Capabilities
+// ------------------------------------------------------------------
+
+function decodeJson(msg: Message): unknown {
+  return JSON.parse(bytesToString(decodeBase64(msg.data)));
+}
+
+function decodeAll(messages: Message[]): Capability[] {
+  const caps: Capability[] = [];
+  for (const msg of messages) {
+    try {
+      caps.push(decodeJson(msg) as Capability);
+    } catch {
+      // The server skips entries it can't decode
+    }
+  }
+  return caps;
+}
+
+function userCaps(view: StateView, spaceId: string, userId: string): Capability[] {
+  if (!isTrusted(view, spaceId, userId)) return [];
+  return decodeAll(view.list(`auth/users/${userId}/rights`));
+}
+
+function roleCaps(view: StateView, spaceId: string, userId: string, atTime: number): Capability[] {
+  if (!isTrusted(view, spaceId, userId)) return [];
+  const caps: Capability[] = [];
+  for (const grantMsg of view.list(`auth/users/${userId}/roles/`)) {
+    try {
+      const grant = decodeJson(grantMsg) as { role_id?: string; expires_at?: number };
+      if (!grant.role_id) continue;
+      if (grant.expires_at && grant.expires_at < atTime) continue; // Expired as of the event
+      caps.push(...decodeAll(view.list(`auth/roles/${grant.role_id}/rights/`)));
+    } catch {
+      continue;
+    }
+  }
+  return caps;
+}
+
+function toolCaps(view: StateView, spaceId: string, toolId: string): Capability[] {
+  if (!isTrusted(view, spaceId, toolId)) return [];
+  return decodeAll(view.list(`auth/tools/${toolId}/rights/`));
+}
+
+export function pathMatches(pattern: string, path: string, memberId?: string): boolean {
+  pattern = strip(pattern);
+  path = strip(path);
+  if (pattern === '') return true;
+  let patternParts = pattern.split('/');
+  const pathParts = path.split('/');
+  const hasRest = patternParts.length > 0 && patternParts[patternParts.length - 1] === '{...}';
+  if (hasRest) patternParts = patternParts.slice(0, -1);
+  if (patternParts.length > pathParts.length) return false;
+  for (let i = 0; i < patternParts.length; i++) {
+    const part = patternParts[i];
+    if (part === '{any}') continue;
+    if (part === '{self}') {
+      if (memberId === undefined || pathParts[i] !== memberId) return false;
+    } else if (part === '{other}') {
+      if (memberId !== undefined && pathParts[i] === memberId) return false;
+    } else if (part !== pathParts[i]) {
+      return false;
+    }
+  }
+  if (hasRest) return true;
+  return patternParts.length === pathParts.length;
+}
+
+function requireCap(cap: Capability): Capability {
+  // The server fails the check if a stored capability is missing a field
+  if (typeof cap?.op !== 'string' || typeof cap?.path !== 'string') {
+    throw new Error('malformed capability');
+  }
+  return cap;
+}
+
+export function capabilityGrants(cap: Capability, operation: string, resourcePath: string, memberId?: string): boolean {
+  requireCap(cap);
+  if (!pathMatches(cap.path, resourcePath, memberId)) return false;
+  if (cap.op === 'write') return ['read', 'create', 'modify', 'delete', 'write'].includes(operation);
+  return cap.op === operation && ['create', 'modify', 'delete', 'read'].includes(cap.op);
+}
+
+function capWithOwnership(
+  view: StateView,
+  cap: Capability,
+  operation: string,
+  resourcePath: string,
+  memberId: string,
+  ownerUnknownOk: boolean
+): boolean {
+  if (!capabilityGrants(cap, operation, resourcePath, memberId)) return false;
+  if (!cap.must_be_owner || operation === 'create') return true;
+  const normalized = strip(resourcePath);
+  const slash = normalized.indexOf('/');
+  const resourceType = slash < 0 ? normalized : normalized.slice(0, slash);
+  const subpath = slash < 0 ? '' : normalized.slice(slash + 1);
+  if (resourceType === 'state') {
+    const entry = view.get(subpath);
+    return entry !== null && entry.sender === memberId;
+  }
+  if (resourceType === 'data' || resourceType === 'blobs') {
+    return ownerUnknownOk; // The client can't see who owned the earlier version
+  }
+  return false;
+}
+
+/** Whether memberId may perform operation on resourcePath, as of view and atTime. */
+export function checkPermission(
+  view: StateView,
+  spaceId: string,
+  memberId: string,
+  operation: string,
+  resourcePath: string,
+  atTime: number,
+  ownerUnknownOk = false
+): boolean {
+  let caps: Capability[];
+  if (isTool(memberId)) {
+    caps = toolCaps(view, spaceId, memberId);
+  } else {
+    if (isAdmin(spaceId, memberId)) return true;
+    caps = [...userCaps(view, spaceId, memberId), ...roleCaps(view, spaceId, memberId, atTime)];
+  }
+  return caps.some((cap) => capWithOwnership(view, cap, operation, resourcePath, memberId, ownerUnknownOk));
+}
+
+// ------------------------------------------------------------------
+// Grants (no privilege escalation)
+// ------------------------------------------------------------------
+
+function wildcardSubsumes(granterSeg: string, requestedSeg: string): boolean {
+  if (granterSeg === '{...}') return true;
+  if (granterSeg === '{any}') return requestedSeg !== '{...}';
+  return granterSeg === requestedSeg;
+}
+
+function pathCovers(grantPath: string, reqPath: string): boolean {
+  if (grantPath === reqPath) return true;
+  let grantParts = strip(grantPath).split('/');
+  const reqParts = strip(reqPath).split('/');
+  if (grantParts.length > 0 && grantParts[grantParts.length - 1] === '{...}') {
+    grantParts = grantParts.slice(0, -1);
+    if (grantParts.length > reqParts.length) return false;
+    return grantParts.every((g, i) => wildcardSubsumes(g, reqParts[i]));
+  }
+  if (grantParts.length !== reqParts.length) return false;
+  return grantParts.every((g, i) => wildcardSubsumes(g, reqParts[i]));
+}
+
+function hasSuperset(granterCaps: Capability[], requestedCaps: Capability[]): boolean {
+  for (const req of requestedCaps) {
+    requireCap(req);
+    const reqOwner = req.must_be_owner ?? false;
+    const found = granterCaps.some((grant) => {
+      requireCap(grant);
+      if (!pathCovers(grant.path, req.path)) return false;
+      if (!(grant.op === 'write' || grant.op === req.op)) return false;
+      if ((grant.must_be_owner ?? false) && !reqOwner) return false;
+      return true;
+    });
+    if (!found) return false;
+  }
+  return true;
+}
+
+function isCapabilityPath(path: string): boolean {
+  const parts = strip(path).split('/');
+  return parts.length >= 5 && parts[0] === 'auth' && ['users', 'roles', 'tools'].includes(parts[1]) && parts[3] === 'rights';
+}
+
+function isRoleGrantPath(path: string): boolean {
+  const parts = strip(path).split('/');
+  return parts.length >= 5 && parts[0] === 'auth' && parts[1] === 'users' && parts[3] === 'roles';
+}
+
+function capabilityGrantOk(view: StateView, spaceId: string, path: string, cap: Capability, grantedBy: string): boolean {
+  if (!validCapabilityPath(cap?.path ?? '')) return false;
+  if (strip(path).split('/').length < 3) return false;
+  if (isAdmin(spaceId, grantedBy)) return true;
+  if (isTool(grantedBy)) return true; // Tools need only write permission on the path, checked separately
+  const granterCaps = userCaps(view, spaceId, grantedBy);
+  if (!granterCaps.some((c) => capabilityGrants(c, 'create', 'state/auth/users/{any}/rights/', grantedBy))) return false;
+  return hasSuperset(granterCaps, [cap]);
+}
+
+function roleGrantOk(view: StateView, spaceId: string, path: string, grantedBy: string, atTime: number): boolean {
+  const parts = strip(path).split('/');
+  if (parts.length < 5) return false;
+  const roleId = parts[4];
+  if (isAdmin(spaceId, grantedBy)) return true;
+  if (isTool(grantedBy)) return true; // Limited by permission on the role path, checked separately
+  const rCaps = decodeAll(view.list(`auth/roles/${roleId}/rights/`));
+  if (rCaps.length === 0) return true;
+  const granterCaps = [...userCaps(view, spaceId, grantedBy), ...roleCaps(view, spaceId, grantedBy, atTime)];
+  if (!granterCaps.some((c) => capabilityGrants(c, 'create', 'state/auth/users/{any}/roles/', grantedBy))) return false;
+  return hasSuperset(granterCaps, rCaps);
+}
+
+// ------------------------------------------------------------------
+// Whole writes
+// ------------------------------------------------------------------
+
+/**
+ * Why a state message wasn't allowed against the state just before it, or
+ * null if it was. Mirrors Space.post_message and Space._check_state_operation
+ * on the server, for the state topic.
+ */
+export function stateWriteRejection(view: StateView, spaceId: string, msg: Message): string | null {
+  try {
+    return stateWriteRejectionInner(view, spaceId, msg);
+  } catch (e) {
+    return `invalid state write: ${e}`; // The server fails the write on any error too
+  }
+}
+
+function stateWriteRejectionInner(view: StateView, spaceId: string, msg: Message): string | null {
+  const path = msg.type;
+  const sender = msg.sender;
+  const data = msg.data;
+  const atTime = msg.server_timestamp;
+  if (!validUserPath(path)) return `invalid state path '${path}'`;
+
+  const parts = strip(path).split('/');
+  // Member creation and every other write alike: the signer must be trusted
+  if (!isTrusted(view, spaceId, sender)) return `${sender} isn't a trusted member`;
+
+  // A delete (empty data) revokes a grant, so it needs only delete permission
+  if (data && isCapabilityPath(path)) {
+    let cap: Capability;
+    try {
+      cap = JSON.parse(bytesToString(decodeBase64(data)));
+    } catch {
+      return `capability at ${path} isn't JSON`;
+    }
+    if (!capabilityGrantOk(view, spaceId, path, cap, sender)) return `invalid capability grant at ${path}`;
+  }
+
+  if (data && isRoleGrantPath(path)) {
+    let grant: { user_id?: string; role_id?: string };
+    try {
+      grant = JSON.parse(bytesToString(decodeBase64(data)));
+    } catch {
+      return `role grant at ${path} isn't JSON`;
+    }
+    if (grant?.user_id !== parts[2] || grant?.role_id !== parts[4]) return `role grant at ${path} doesn't match its path`;
+    if (!roleGrantOk(view, spaceId, path, sender, atTime)) return `invalid role grant at ${path}`;
+  }
+
+  const operation = data ? (view.get(path) !== null ? 'modify' : 'create') : 'delete';
+  if (!checkPermission(view, spaceId, sender, operation, `state/${path}`, atTime)) {
+    return `${sender} has no ${operation} permission on state/${path}`;
+  }
+  return null;
+}
+
+/** Whether msg's sender could post to its topic, as of view. */
+export function messageAllowed(view: StateView, spaceId: string, msg: Message): boolean {
+  try {
+    return checkPermission(view, spaceId, msg.sender, 'create', `topics/${msg.topic_id}/messages/`, msg.server_timestamp);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether signedBy could write a data entry at path, as of view (the entry's
+ * state_head). The client can't see earlier versions, so a write is accepted
+ * if it would be allowed as either a create or a modify, with must_be_owner on
+ * modify taken on trust.
+ */
+export function dataWriteAllowed(view: StateView, spaceId: string, path: string, signedBy: string, signedAt: number): boolean {
+  try {
+    const resource = `data/${path}`;
+    return (
+      checkPermission(view, spaceId, signedBy, 'create', resource, signedAt) ||
+      checkPermission(view, spaceId, signedBy, 'modify', resource, signedAt, true)
+    );
+  } catch {
+    return false;
+  }
+}

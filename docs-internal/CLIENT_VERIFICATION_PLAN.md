@@ -88,7 +88,18 @@ The writer's ID is in the AAD so the server can't re-sign the same ciphertext un
 
 Blobs already accept optional AAD, and their DEKs live inside encrypted data or messages that step 2 already binds. No change is needed unless an app wants blob-level binding.
 
-### Step 3: client-side authorization (both SDKs)
+### Step 3: client-side authorization (both SDKs) — done 2026-11-27
+
+Built as `authz.py` / `authz.ts` (the rules) and `replay.py` / `replay.ts` (the replay, plus `authorize_message` and `authorize_data_entry`). State reads, message reads and data reads all check against the verified replay. Messages are checked as of their timestamp, with a 5-second allowance for grants committed while a post is in flight. Tests: [test_state_replay.py](../python-sdk/tests/test_state_replay.py), [stateReplay.test.ts](../typescript-sdk/src/__tests__/stateReplay.test.ts), and parity tests against the real backend ([test_state_replay_e2e.py](../python-sdk/tests/test_state_replay_e2e.py), [stateReplay.e2e.test.ts](../typescript-sdk/src/__tests__/e2e/stateReplay.e2e.test.ts)).
+
+Two more backend bugs turned up while porting, now fixed on both sides: deleting a capability or role grant failed (the grant check ran on the empty data), and a tool could only grant roles with no rights (role grants checked the tool's user rights, which tools never have).
+
+Still open:
+- The TypeScript SDK can't act as a tool, so invitation flows are covered end to end only from Python.
+- Tool use limits aren't checked on the client.
+- For data, the client can't tell create from modify, so `must_be_owner` on modify is taken on trust.
+- The admin space's extra rules (space registrations) aren't replayed; the general rules still apply.
+
 
 This protects plaintext content, above all `auth/` state and state deletes (which have empty data and so no ciphertext). It also replaces `expected_signer` as the general check on who wrote something. The client checks capabilities, not just membership.
 

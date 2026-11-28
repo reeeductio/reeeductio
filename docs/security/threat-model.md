@@ -21,7 +21,7 @@ A server that follows the protocol correctly but reads everything it can.
 - **Message content**: Server sees only AES-GCM ciphertext. Without the `symmetricRoot`, content cannot be decrypted.
 - **State content**: Same — encrypted at rest.
 - **Blob content**: Encrypted with a per-blob DEK. The server stores ciphertext only.
-- **Forgery**: The server cannot forge messages or state entries *from existing members*, because it doesn't have their Ed25519 private keys. Clients check every message's hash and signature. They don't yet check that the signer is a member of the space, so a server could present plaintext signed by a keypair it made itself. It can't do this for encrypted content: the server has no keys to make ciphertexts, and moved ciphertexts fail to decrypt (see [associated data](internals.md#binding-ciphertexts-to-their-context)).
+- **Forgery**: The server cannot forge messages, state or data *from existing members*, because it doesn't have their Ed25519 private keys. It also can't get away with writes signed by a keypair it made up. Clients replay the state chain from the start and check each change against the state before it, then check every message sender and data writer against that verified state. Encrypted content has a second layer: the server has no keys to make ciphertexts, and moved ciphertexts fail to decrypt (see [associated data](internals.md#binding-ciphertexts-to-their-context)).
 
 ### Message tampering
 
@@ -49,6 +49,14 @@ A server that follows the protocol correctly but reads everything it can.
 A malicious server can refuse to deliver messages. Clients cannot force delivery. However:
 - The hash chain means clients that do receive messages can verify they form a contiguous, unforked sequence.
 - A gap between the last cached message and new messages is detectable.
+
+### Forks and rollbacks
+
+A malicious server can drop the end of the state chain, and a member working with it can then build a different history. Clients detect this, but can't prevent it. A client that has seen a later head (kept in its local store between runs) finds the server's chain doesn't extend it, and fails with `ChainError`. A brand-new client can't tell.
+
+### Removed members working with the server
+
+A removed member still holds their key. Working with a malicious server, they can write a data entry anchored to a `state_head` from before their removal, and clients will accept it. Nothing in the data store can show when an entry was really written. Rotating the data key on removal would stop it for encrypted data; that isn't implemented yet.
 
 ### Message replay (state and data)
 
