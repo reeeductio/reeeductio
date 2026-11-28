@@ -21,7 +21,7 @@ from .crypto import (
     to_message_id,
     verify_signature,
 )
-from .exceptions import ChainConflictError, ChainError, SignatureError, ValidationError
+from .exceptions import ChainConflictError, ChainError, NotFoundError, SignatureError, ValidationError
 from .models import Message, MessageCreated
 
 
@@ -210,44 +210,18 @@ async def post_message_async(
         raise ChainError(f"Failed to post message: {e}") from e
 
 
-async def get_messages_async(
-    client: httpx.AsyncClient,
-    space_id: str,
-    topic_id: str,
-    from_timestamp: int | None = None,
-    to_timestamp: int | None = None,
-    limit: int = 100,
-) -> list[Message]:
-    """
-    Get messages from a topic asynchronously.
+def _list_params(from_timestamp: int | None, to_timestamp: int | None, limit: int) -> dict[str, int]:
+    params: dict[str, int] = {"limit": limit}
+    if from_timestamp is not None:
+        params["from"] = from_timestamp
+    if to_timestamp is not None:
+        params["to"] = to_timestamp
+    return params
 
-    Args:
-        client: Authenticated async httpx client
-        space_id: Typed space identifier
-        topic_id: Topic identifier
-        from_timestamp: Optional start timestamp (milliseconds)
-        to_timestamp: Optional end timestamp (milliseconds)
-        limit: Maximum number of messages to return
 
-    Returns:
-        List of messages, each verified with verify_message
-
-    Raises:
-        ChainError: If a message's hash or topic doesn't match
-        SignatureError: If a message's signature is invalid
-        ValidationError: If request fails
-    """
+def _messages_from_response(space_id: str, topic_id: str, response: httpx.Response) -> list[Message]:
+    """Parse and verify a message-list response. Shared by get_messages and get_messages_async."""
     try:
-        params: dict[str, int] = {"limit": limit}
-        if from_timestamp is not None:
-            params["from"] = from_timestamp
-        if to_timestamp is not None:
-            params["to"] = to_timestamp
-
-        response = await client.get(
-            f"/spaces/{space_id}/topics/{topic_id}/messages",
-            params=params,
-        )
         response.raise_for_status()
         data = response.json()
         messages = [Message(**msg) for msg in data.get("messages", [])]
@@ -257,9 +231,147 @@ async def get_messages_async(
         raise ValidationError(f"Failed to get messages: {e.response.text}") from e
     except Exception as e:
         raise ValidationError(f"Failed to get messages: {e}") from e
+    # Outside the try, so verification errors aren't rewrapped as ValidationError
     for msg in messages:
         verify_message(space_id, msg, topic_id=topic_id)
     return messages
+
+
+def _message_from_response(
+    space_id: str,
+    topic_id: str,
+    message_hash: str,
+    response: httpx.Response,
+    none_on_http_error: bool,
+) -> Message | None:
+    """Parse and verify a single-message response. Shared by get_message and get_message_async."""
+    try:
+        response.raise_for_status()
+        msg = Message(**response.json())
+    except httpx.HTTPStatusError as e:
+        if none_on_http_error:
+            return None
+        if e.response.status_code == 404:
+            raise NotFoundError(f"Message not found: {message_hash}") from e
+        raise ValidationError(f"Failed to get message: {e.response.text}") from e
+    except Exception as e:
+        raise ValidationError(f"Failed to get message: {e}") from e
+    # Outside the try, so verification errors aren't rewrapped as ValidationError
+    verify_message(space_id, msg, topic_id=topic_id, message_hash=message_hash)
+    return msg
+
+
+def get_messages(
+    client: httpx.Client,
+    space_id: str,
+    topic_id: str,
+    from_timestamp: int | None = None,
+    to_timestamp: int | None = None,
+    limit: int = 100,
+) -> list[Message]:
+    """
+    Get messages from a topic.
+
+    Each message's hash, signature and topic are verified. Whether its
+    sender was allowed to post it is not: that needs the verified state,
+    which Space.get_messages checks.
+
+    Args:
+        client: Authenticated httpx client
+        space_id: Typed space identifier
+        topic_id: Topic identifier
+        from_timestamp: Optional start timestamp (milliseconds)
+        to_timestamp: Optional end timestamp (milliseconds)
+        limit: Maximum number of messages to return
+
+    Returns:
+        List of messages, each verified with verify_message (empty if the topic doesn't exist)
+
+    Raises:
+        ChainError: If a message's hash or topic doesn't match
+        SignatureError: If a message's signature is invalid
+        ValidationError: If request fails
+    """
+    try:
+        response = client.get(
+            f"/spaces/{space_id}/topics/{topic_id}/messages",
+            params=_list_params(from_timestamp, to_timestamp, limit),
+        )
+    except Exception as e:
+        raise ValidationError(f"Failed to get messages: {e}") from e
+    return _messages_from_response(space_id, topic_id, response)
+
+
+async def get_messages_async(
+    client: httpx.AsyncClient,
+    space_id: str,
+    topic_id: str,
+    from_timestamp: int | None = None,
+    to_timestamp: int | None = None,
+    limit: int = 100,
+) -> list[Message]:
+    """Async version of get_messages."""
+    try:
+        response = await client.get(
+            f"/spaces/{space_id}/topics/{topic_id}/messages",
+            params=_list_params(from_timestamp, to_timestamp, limit),
+        )
+    except Exception as e:
+        raise ValidationError(f"Failed to get messages: {e}") from e
+    return _messages_from_response(space_id, topic_id, response)
+
+
+def get_message(
+    client: httpx.Client,
+    space_id: str,
+    topic_id: str,
+    message_hash: str,
+    none_on_http_error: bool = False,
+) -> Message | None:
+    """
+    Get one message by hash.
+
+    The message's hash, signature and topic are verified, and it must be the
+    message asked for. Whether its sender was allowed to post it is not: that
+    needs the verified state, which Space.get_message checks.
+
+    Args:
+        client: Authenticated httpx client
+        space_id: Typed space identifier
+        topic_id: Topic identifier
+        message_hash: Typed message identifier
+        none_on_http_error: Return None instead of raising on any HTTP error
+            status (used when filling gaps, where a missing message ends the walk)
+
+    Returns:
+        The verified message, or None (only with none_on_http_error)
+
+    Raises:
+        NotFoundError: If the server has no such message (HTTP 404)
+        ChainError: If the message isn't the one asked for, or its hash is wrong
+        SignatureError: If the message's signature is invalid
+        ValidationError: If the request fails
+    """
+    try:
+        response = client.get(f"/spaces/{space_id}/topics/{topic_id}/messages/{message_hash}")
+    except Exception as e:
+        raise ValidationError(f"Failed to get message: {e}") from e
+    return _message_from_response(space_id, topic_id, message_hash, response, none_on_http_error)
+
+
+async def get_message_async(
+    client: httpx.AsyncClient,
+    space_id: str,
+    topic_id: str,
+    message_hash: str,
+    none_on_http_error: bool = False,
+) -> Message | None:
+    """Async version of get_message."""
+    try:
+        response = await client.get(f"/spaces/{space_id}/topics/{topic_id}/messages/{message_hash}")
+    except Exception as e:
+        raise ValidationError(f"Failed to get message: {e}") from e
+    return _message_from_response(space_id, topic_id, message_hash, response, none_on_http_error)
 
 
 def verify_message_hash(space_id: str, msg: Message) -> bool:
