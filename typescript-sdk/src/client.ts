@@ -1284,10 +1284,13 @@ export class Space {
    *
    * This enables password-based key recovery for the current user or a tool account.
    * After registration, users can log in with `Space.fromOpaqueLogin()` using their
-   * username and password to recover their keypair and symmetric root.
+   * username and password to recover their keypair, symmetric root and user symmetric key.
    *
    * **Important**: The caller must already be authenticated to the space. This method
-   * registers the current space's keypair and symmetric root under the given username.
+   * registers the current space's keypair, symmetric root and `userSymmetricKey` under
+   * the given username. If this Space has no `userSymmetricKey`, a fresh random one is
+   * generated and stored (it is not attached to this Space instance; it is returned by
+   * the next `Space.fromOpaqueLogin()`).
    * The stored record is signed by the current user, which makes them its owner: only
    * they can later overwrite it (see {@link changeOpaquePassword}). Registering a
    * username already owned by another user throws an OpaqueError.
@@ -1323,6 +1326,10 @@ export class Space {
       password,
       keyPair: this.keyPair,
       symmetricRoot: this.symmetricRoot,
+      // Use the existing user key if present; otherwise performOpaqueRegistration
+      // generates a fresh random one so a user key is always stored and
+      // recovered at the next OPAQUE login (same as the Python SDK).
+      userSymmetricKey: this.userSymmetricKey,
       signingPrivateKey: this.keyPair.privateKey,
       signerId: this.getUserId(),
     });
@@ -1332,7 +1339,7 @@ export class Space {
    * Change the OPAQUE password for a username registered by the current user.
    *
    * Re-runs OPAQUE registration for `username` with the new password, wrapping the
-   * current user's keypair and symmetric root, and overwrites the record at
+   * current user's keypair, symmetric root and `userSymmetricKey`, and overwrites the record at
    * `opaque/users/{username}`. The record is signed by the current user, so this
    * only succeeds if the existing record was also signed by the current user
    * (i.e. it was registered with {@link opaqueRegister} by this same account).
@@ -1346,10 +1353,12 @@ export class Space {
    * @param newPassword - The new password
    * @returns Registration result with username and public key
    * @throws OpaqueError if the username is registered by another user
+   * @throws Error if this Space has no `userSymmetricKey` (it is needed so the new
+   *   record holds the same user key as the old one)
    *
    * @example
    * ```typescript
-   * await space.opaqueRegister('alice', 'old-password');
+   * const space = await Space.fromOpaqueLogin({ baseUrl, spaceId, username: 'alice', password: 'old-password' });
    * await space.changeOpaquePassword('alice', 'new-password');
    * ```
    */
@@ -1357,6 +1366,15 @@ export class Space {
     username: string,
     newPassword: string
   ): Promise<OpaqueRegistrationResult> {
+    // Without the existing user key, re-registering would store a fresh random
+    // one and silently replace the user's private key material (same check as
+    // the Python SDK).
+    if (this.userSymmetricKey === null) {
+      throw new Error(
+        'userSymmetricKey is required to change an OPAQUE password; ' +
+          "without it the user's private key material would be replaced"
+      );
+    }
     // Same protocol as registration: the server permits re-registering a
     // username whose existing record is signed by the caller.
     return this.opaqueRegister(username, newPassword);
@@ -1475,8 +1493,10 @@ export class Space {
   /**
    * Create a Space client by logging in with OPAQUE.
    *
-   * This performs the OPAQUE login protocol to recover the user's Ed25519 keypair
-   * and symmetric root from their password, then creates and authenticates a Space client.
+   * This performs the OPAQUE login protocol to recover the user's Ed25519 keypair,
+   * symmetric root and user symmetric key from their password, then creates and
+   * authenticates a Space client. The Space's `userSymmetricKey` is null only for
+   * legacy records written by older TypeScript SDK versions.
    *
    * @param options - Login options
    * @returns Authenticated Space client
@@ -1515,6 +1535,7 @@ export class Space {
       symmetricRoot: credentials.symmetricRoot,
       baseUrl: options.baseUrl,
       fetch: options.fetch,
+      userSymmetricKey: credentials.userSymmetricKey ?? undefined,
     });
   }
 }

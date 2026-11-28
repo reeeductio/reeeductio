@@ -11,7 +11,7 @@ rEEEductio handles encryption, key management, authentication, and access contro
 
 - **Encrypted messaging** — end-to-end encrypted message streams, organized into topics
 - **Encrypted file storage** — content-addressed blob storage with client-side encryption
-- **Encrypted key-value state** — a structured store for app data and configuration
+- **Encrypted key-value data** — a store for app records and per-user private data, plus a hash-chained state log for membership and auditable config
 - **Capability-based access control** — fine-grained, signed permissions for users, roles, and bots
 
 The server stores only ciphertext. It never sees your data.

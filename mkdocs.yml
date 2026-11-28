@@ -67,6 +67,7 @@ nav:
     - Add Users: how-to/add-users.md
     - Send Messages: how-to/send-messages.md
     - Store Files: how-to/store-files.md
+    - Store App Data: how-to/store-app-data.md
     - Manage Permissions: how-to/manage-permissions.md
     - Password Login (OPAQUE): how-to/password-login.md
     - Tool Accounts: how-to/tool-accounts.md

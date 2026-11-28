@@ -219,9 +219,19 @@ def list_tools(ctx, space_key: str, symmetric_root: str, output_format: str):
     required=True,
     help="Resource path for the capability",
 )
+@click.option(
+    "--must-be-owner",
+    is_flag=True,
+    default=False,
+    help=(
+        "Restrict non-create operations to resources the holder owns "
+        "(state entry sender, data entry signer, or blob uploader). "
+        "Create is always allowed. Not supported for topics."
+    ),
+)
 @click.pass_context
 @handle_errors
-def grant_tool(ctx, tool_id: str, space_key: str, symmetric_root: str, cap_id: str, op: str, path: str):
+def grant_tool(ctx, tool_id: str, space_key: str, symmetric_root: str, cap_id: str, op: str, path: str, must_be_owner: bool):
     """Grant a capability to a tool.
 
     TOOL_ID: The tool's 44-character identifier (starting with 'T')
@@ -244,6 +254,10 @@ def grant_tool(ctx, tool_id: str, space_key: str, symmetric_root: str, cap_id: s
     space_id = keypair.to_space_id()
     echo_verbose(ctx, f"Space ID: {space_id}")
 
+    capability = {"op": op, "path": path}
+    if must_be_owner:
+        capability["must_be_owner"] = True
+
     with Space(
         space_id=space_id,
         member_id=keypair.to_user_id(),
@@ -251,9 +265,9 @@ def grant_tool(ctx, tool_id: str, space_key: str, symmetric_root: str, cap_id: s
         symmetric_root=sym_root,
         base_url=base_url,
     ) as space:
-        space.grant_capability_to_tool(tool_id, cap_id, {"op": op, "path": path})
+        space.grant_capability_to_tool(tool_id, cap_id, capability)
 
-    click.echo(f"Capability granted to tool {tool_id}: {op} on {path}")
+    click.echo(f"Capability granted to tool {tool_id}: {op} on {path}{' (owner only)' if must_be_owner else ''}")
     click.echo(f"Space: {space_id}")
 
 

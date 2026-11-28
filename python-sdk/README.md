@@ -9,8 +9,8 @@ A clean, modern Python SDK for the [reeeductio Spaces API](https://github.com/cv
 - **Capability-based authorization**: Granular, signed permissions
 - **Multiple storage types**:
   - Messages: Append-only topic streams
-  - State: Event-sourced key-value store
-  - Data: Simple signed key-value store
+  - State: Event-sourced, hash-chained key-value store (membership, permissions, auditable config)
+  - Data: Signed key-value store for app records, per-user private data, and write-once records
   - Blobs: Content-addressed binary storage
 - **Real-time streaming**: WebSocket support (coming soon)
 - **Async support**: Built on httpx for both sync and async usage
@@ -72,12 +72,13 @@ with Space(
     blob = space.encrypt_and_upload_blob(b"file contents")
     print(f"Uploaded blob: {blob.blob_id}")
 
-    # Set state
-    space.set_state("profiles/alice", b'{"name": "Alice"}')
+    # Store app data, encrypted with the space's data key
+    space.set_encrypted_data("docs/D123", b'{"title": "Q3 plan"}')
+    print(space.get_encrypted_data("docs/D123"))
 
-    # Get state
-    state_msg = space.get_state("profiles/alice")
-    print(f"State: {state_msg.data}")
+    # Store hash-chained state (for config that needs an audit trail)
+    space.set_plaintext_state("config/space-name", "Design Team")
+    print(space.get_plaintext_state("config/space-name"))
 ```
 
 ## Architecture
@@ -87,7 +88,7 @@ with Space(
 - **Space**: High-level client for interacting with a space
 - **Topics**: Blockchain-style append-only message streams
 - **State**: Event-sourced key-value store (stored as messages in the special `state` topic)
-- **Data**: Simple signed key-value store
+- **Data**: Signed key-value store (latest value only; supports user-private encryption)
 - **Blobs**: Content-addressed encrypted file storage
 - **Auth**: Challenge-response authentication with Ed25519 signatures
 
@@ -168,13 +169,19 @@ class Space:
     def get_message(self, topic_id: str, message_hash: str, use_cache: bool = True) -> Message
 
     # State
-    def get_state(self, path: str) -> Message
-    def set_state(self, path: str, data: bytes, prev_hash: str | None = None) -> MessageCreated
+    def get_plaintext_state(self, path: str) -> str
+    def get_encrypted_state(self, path: str, key: bytes | None = None) -> str
+    def set_plaintext_state(self, path: str, data: str, prev_hash: PrevHash = APPEND) -> MessageCreated
+    def set_encrypted_state(self, path: str, data: str, prev_hash: PrevHash = APPEND, key: bytes | None = None) -> MessageCreated
     def get_state_history(self, from_timestamp: int | None = None, to_timestamp: int | None = None, limit: int = 100) -> list[Message]
 
     # Data (KV)
-    def get_data(self, path: str) -> DataEntry
-    def set_data(self, path: str, data: bytes) -> int
+    def get_plaintext_data(self, path: str) -> bytes
+    def get_encrypted_data(self, path: str, key: bytes | None = None) -> bytes
+    def set_plaintext_data(self, path: str, data: bytes) -> int
+    def set_encrypted_data(self, path: str, data: bytes, key: bytes | None = None) -> int
+    def get_encrypted_user_data(self, path: str) -> bytes        # user/{member_id}/{path}, needs user_symmetric_key
+    def set_encrypted_user_data(self, path: str, data: bytes) -> int
 
     # Blobs
     def upload_plaintext_blob(self, data: bytes) -> BlobCreated

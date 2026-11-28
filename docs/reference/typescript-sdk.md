@@ -25,6 +25,7 @@ new Space({
   baseUrl?: string,
   fetch?: typeof fetch,
   localStore?: MessageStore,
+  userSymmetricKey?: Uint8Array,
 })
 ```
 
@@ -36,6 +37,7 @@ new Space({
 | `baseUrl` | `string` | Server URL (default: `http://localhost:8000`) |
 | `fetch` | `typeof fetch` | Custom fetch implementation (Node.js or browser) |
 | `localStore` | `MessageStore \| undefined` | Optional local message cache |
+| `userSymmetricKey` | `Uint8Array \| undefined` | Optional 32-byte key that only this user holds. Enables `setEncryptedUserData` / `getEncryptedUserData`. Stored by `opaqueRegister` and recovered by `Space.fromOpaqueLogin`. |
 
 ```typescript
 const space = new Space({
@@ -54,7 +56,8 @@ const space = new Space({
 | `keyPair` | `KeyPair` | This member's key pair |
 | `messageKey` | `Uint8Array` | Derived message encryption key |
 | `stateKey` | `Uint8Array` | Derived state encryption key |
-| `dataKey` | `Uint8Array` | Derived data encryption key |
+| `dataKey` | `Uint8Array` | Derived data encryption key (shared by all members) |
+| `userDataKey` | `Uint8Array \| null` | User-private data key derived from `userSymmetricKey`, or `null` |
 
 ### `getUserId() → string`
 
@@ -78,7 +81,7 @@ const token = await space.authenticate();
 
 ### `static Space.fromOpaqueLogin(options) → Promise<Space>`
 
-Create a `Space` by logging in with a username and password via OPAQUE.
+Create a `Space` by logging in with a username and password via OPAQUE. The returned `Space` has the user's keypair, symmetric root and `userSymmetricKey` recovered from the stored credentials.
 
 ```typescript
 const space = await Space.fromOpaqueLogin({
@@ -232,21 +235,45 @@ Delete a blob.
 
 ## Data (KV store)
 
+The general-purpose store for application records. Each path holds one signed value, with no history. Writing again replaces the value. See [State & Data](../concepts/state-and-data.md) for when to use data instead of state.
+
+Non-admin members need a capability on `data/{path}` to read or write. See [Granting access to data](../concepts/state-and-data.md#granting-access-to-data).
+
 ### `getPlaintextData(path) → Promise<Uint8Array>`
 
-Get a value from the key-value store.
+Get a value from the key-value store. Throws `NotFoundError` if nothing is stored at `path`.
 
-### `getEncryptedData(path) → Promise<Uint8Array>`
+### `getEncryptedData(path, key?) → Promise<Uint8Array>`
 
-Get and decrypt a value.
+Get and decrypt a value. Decrypts with `dataKey` (shared by all space members) unless you pass `key`.
 
 ### `setPlaintextData(path, data) → Promise<DataSetResponse>`
 
 Set a value. Returns the response with a signed timestamp.
 
-### `setEncryptedData(path, data) → Promise<DataSetResponse>`
+```typescript
+await space.setPlaintextData('presence/alice', stringToBytes('online'));
+```
 
-Encrypt and set a value.
+### `setEncryptedData(path, data, key?) → Promise<DataSetResponse>`
+
+Encrypt with `dataKey` (or `key`) and set a value. Every space member can decrypt it; the server cannot.
+
+```typescript
+await space.setEncryptedData('docs/D123', stringToBytes('{"title": "Q3 plan"}'));
+```
+
+### `setEncryptedUserData(path, data) → Promise<DataSetResponse>`
+
+Store a value that only this user can read. Writes to `user/{userId}/{path}`, encrypted with `userDataKey`, which is derived from `userSymmetricKey`. Other space members and the server cannot decrypt it. Throws if the `Space` was constructed without `userSymmetricKey`.
+
+```typescript
+await space.setEncryptedUserData('settings', stringToBytes('{"theme": "dark"}'));  // stored at user/U.../settings
+```
+
+### `getEncryptedUserData(path) → Promise<Uint8Array>`
+
+Read and decrypt a value written with `setEncryptedUserData`. `path` is relative to `user/{userId}/`.
 
 ---
 
@@ -352,7 +379,7 @@ Derive a key using HKDF-SHA256.
 
 ### `opaqueRegister(username, password) → Promise<OpaqueRegistrationResult>`
 
-Register OPAQUE credentials for the current user.
+Register OPAQUE credentials for the current user. Wraps the keypair, symmetric root and `userSymmetricKey`; if the `Space` has no `userSymmetricKey`, a random one is generated and stored, and the next `fromOpaqueLogin` returns it.
 
 ### `enableOpaque() → Promise<EnableOpaqueResult>`
 

@@ -40,7 +40,7 @@ Space(
 | `base_url` | `str` | Server URL (default: `http://localhost:8000`) |
 | `auto_authenticate` | `bool` | Authenticate automatically on first call (default: `True`) |
 | `local_store` | `LocalMessageStore \| None` | Optional local message cache |
-| `user_symmetric_key` | `bytes \| None` | Optional 32-byte user-private key for user-private encryption |
+| `user_symmetric_key` | `bytes \| None` | Optional 32-byte key that only this user holds. Enables `set_encrypted_user_data` / `get_encrypted_user_data`. Stored and recovered by OPAQUE login. |
 
 Use as a context manager to ensure the HTTP client is closed:
 ```python
@@ -56,7 +56,8 @@ with Space(...) as space:
 | `member_id` | `str` | This member's user/tool ID |
 | `message_key` | `bytes` | Derived message encryption key |
 | `state_key` | `bytes` | Derived state encryption key |
-| `data_key` | `bytes` | Derived data encryption key |
+| `data_key` | `bytes` | Derived data encryption key (shared by all members) |
+| `user_data_key` | `bytes \| None` | User-private data key derived from `user_symmetric_key`, or `None` |
 
 ---
 
@@ -188,21 +189,45 @@ Delete a blob.
 
 ## Data (KV store)
 
+The general-purpose store for application records. Each path holds one signed value, with no history. Writing again replaces the value. See [State & Data](../concepts/state-and-data.md) for when to use data instead of state.
+
+Non-admin members need a capability on `data/{path}` to read or write. See [Granting access to data](../concepts/state-and-data.md#granting-access-to-data).
+
 ### `get_plaintext_data(path) → bytes`
 
-Get a value from the key-value store.
+Get a value from the key-value store. Raises `NotFoundError` if nothing is stored at `path`.
 
 ### `get_encrypted_data(path, key=None) → bytes`
 
-Get and decrypt a value.
+Get and decrypt a value. Decrypts with `data_key` (shared by all space members) unless you pass `key`.
 
 ### `set_plaintext_data(path, data) → int`
 
 Set a value. Returns the signed timestamp.
 
+```python
+space.set_plaintext_data('presence/alice', b'online')
+```
+
 ### `set_encrypted_data(path, data, key=None) → int`
 
-Encrypt and set a value.
+Encrypt with `data_key` (or `key`) and set a value. Every space member can decrypt it; the server cannot.
+
+```python
+space.set_encrypted_data('docs/D123', b'{"title": "Q3 plan"}')
+```
+
+### `set_encrypted_user_data(path, data) → int`
+
+Store a value that only this user can read. Writes to `user/{member_id}/{path}`, encrypted with `user_data_key`, which is derived from `user_symmetric_key`. Other space members and the server cannot decrypt it. Raises `ValueError` if the `Space` was constructed without `user_symmetric_key`.
+
+```python
+space.set_encrypted_user_data('settings', b'{"theme": "dark"}')   # stored at user/U.../settings
+```
+
+### `get_encrypted_user_data(path) → bytes`
+
+Read and decrypt a value written with `set_encrypted_user_data`. `path` is relative to `user/{member_id}/`.
 
 ---
 

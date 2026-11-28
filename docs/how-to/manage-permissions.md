@@ -42,7 +42,7 @@ You can also grant capabilities directly to a user without going through a role.
 
 ## Granting capabilities to a role
 
-A capability specifies an `op` (operation) and a `path` (resource). The path supports wildcards.
+A capability specifies an `op` (operation) and a `path` (resource). The path starts with the kind of resource it covers (`topics/`, `state/`, `data/`, or `blobs/`) and supports wildcards.
 
 ### Available operations
 
@@ -81,11 +81,18 @@ A capability specifies an `op` (operation) and a `path` (resource). The path sup
         capability={'op': 'create', 'path': 'topics/{any}/messages/{any}'},
     )
 
-    # Read and write own profile only
+    # Read and write own private data only (where set_encrypted_user_data stores values)
     space.grant_capability_to_role(
         role_name='member',
-        cap_id='own-profile',
-        capability={'op': 'write', 'path': 'state/profiles/{self}'},
+        cap_id='own-data',
+        capability={'op': 'write', 'path': 'data/user/{self}/{...}'},
+    )
+
+    # Edit only the shared documents you wrote
+    space.grant_capability_to_role(
+        role_name='member',
+        cap_id='edit-own-docs',
+        capability={'op': 'modify', 'path': 'data/docs/{any}', 'must_be_owner': True},
     )
 
     # Moderator can delete any message
@@ -110,9 +117,15 @@ A capability specifies an `op` (operation) and a `path` (resource). The path sup
         --path "topics/{any}/messages/{any}"
 
     reeeductio-admin role grant member \
-        --cap-id own-profile \
+        --cap-id own-data \
         --op write \
-        --path "state/profiles/{self}"
+        --path "data/user/{self}/{...}"
+
+    reeeductio-admin role grant member \
+        --cap-id edit-own-docs \
+        --op modify \
+        --path "data/docs/{any}" \
+        --must-be-owner
 
     reeeductio-admin role grant moderator \
         --cap-id delete-messages \
@@ -188,8 +201,22 @@ space.grant_capability_to_role('guest', 'read-topics', {'op': 'read', 'path': 't
 space.create_role('member')
 space.grant_capability_to_role('member', 'read-topics', {'op': 'read', 'path': 'topics/{any}'})
 space.grant_capability_to_role('member', 'post-topics', {'op': 'create', 'path': 'topics/{any}/messages/{any}'})
-space.grant_capability_to_role('member', 'own-profile', {'op': 'write', 'path': 'state/profiles/{self}'})
+space.grant_capability_to_role('member', 'own-data', {'op': 'write', 'path': 'data/user/{self}/{...}'})
 ```
+
+### Shared records, plus write-once submissions
+
+Members can read shared documents, edit only the ones they wrote, and file receipts that nobody can change afterwards:
+
+```python
+space.grant_capability_to_role('member', 'read-docs', {'op': 'read', 'path': 'data/docs/{any}'})
+space.grant_capability_to_role('member', 'add-docs', {'op': 'create', 'path': 'data/docs/{any}'})
+space.grant_capability_to_role('member', 'edit-own-docs', {'op': 'modify', 'path': 'data/docs/{any}', 'must_be_owner': True})
+space.grant_capability_to_role('member', 'read-receipts', {'op': 'read', 'path': 'data/receipts/{any}'})
+space.grant_capability_to_role('member', 'file-receipts', {'op': 'create', 'path': 'data/receipts/{any}'})
+```
+
+Because `file-receipts` grants only `create`, a receipt can be written once and never overwritten. See [Write-once records](../concepts/state-and-data.md#write-once-records).
 
 ### Moderator (read + post + delete messages)
 

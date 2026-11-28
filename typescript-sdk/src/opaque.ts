@@ -13,6 +13,7 @@
  */
 
 import * as opaque from '@serenity-kit/opaque';
+import { randomBytes } from '@noble/ciphers/utils.js';
 import {
   deriveKey,
   encryptAesGcm,
@@ -93,18 +94,35 @@ export const OPAQUE_USER_MODIFY_CAP_ID = 'cap_modify_opaque_user';
 // Credential Wrapping/Unwrapping
 // ============================================================
 
+/** Length of a current-format credential blob plaintext: privateKey || symmetricRoot || userSymmetricKey */
+export const WRAPPED_CREDENTIALS_LENGTH = 96;
+
 /**
- * Wrap credentials (privateKey + symmetricRoot) using OPAQUE's export_key.
+ * Length of a legacy credential blob plaintext written by older TypeScript SDK
+ * versions: privateKey || symmetricRoot (no user symmetric key).
+ */
+export const LEGACY_WRAPPED_CREDENTIALS_LENGTH = 64;
+
+/**
+ * Wrap credentials using OPAQUE's export_key.
+ *
+ * The plaintext is `privateKey (32) || symmetricRoot (32) || userSymmetricKey (32)`
+ * = 96 bytes, encrypted with AES-256-GCM (IV || ciphertext || tag) under a key
+ * derived from the export key via HKDF-SHA256 with info
+ * `"reeeductio-credential-wrap"`. This is byte-compatible with the Python SDK's
+ * `wrap_credentials`.
  *
  * @param exportKey - 64-byte export key from OPAQUE registration/login
  * @param privateKey - 32-byte Ed25519 private key
  * @param symmetricRoot - 32-byte symmetric root key
+ * @param userSymmetricKey - 32-byte user-private key (not shared with the space)
  * @returns Encrypted credentials blob (nonce + ciphertext + tag)
  */
 export function wrapCredentials(
   exportKey: Uint8Array,
   privateKey: Uint8Array,
-  symmetricRoot: Uint8Array
+  symmetricRoot: Uint8Array,
+  userSymmetricKey: Uint8Array
 ): Uint8Array {
   if (privateKey.length !== 32) {
     throw new OpaqueError(`Private key must be 32 bytes, got ${privateKey.length}`);
@@ -112,12 +130,17 @@ export function wrapCredentials(
   if (symmetricRoot.length !== 32) {
     throw new OpaqueError(`Symmetric root must be 32 bytes, got ${symmetricRoot.length}`);
   }
+  if (!userSymmetricKey || userSymmetricKey.length !== 32) {
+    throw new OpaqueError(
+      `User symmetric key must be 32 bytes, got ${userSymmetricKey ? userSymmetricKey.length : userSymmetricKey}`
+    );
+  }
 
   // Derive wrapping key from export_key
   const wrapKey = deriveKey(exportKey, CREDENTIAL_WRAP_INFO);
 
-  // Concatenate privateKey and symmetricRoot (64 bytes total)
-  const plaintext = concatBytes(privateKey, symmetricRoot);
+  // privateKey (32) || symmetricRoot (32) || userSymmetricKey (32) = 96 bytes
+  const plaintext = concatBytes(privateKey, symmetricRoot, userSymmetricKey);
 
   // Encrypt with AES-256-GCM
   return encryptAesGcm(plaintext, wrapKey);
@@ -126,27 +149,39 @@ export function wrapCredentials(
 /**
  * Unwrap credentials using OPAQUE's export_key.
  *
+ * Accepts both the current 96-byte format and the legacy 64-byte format
+ * written by older TypeScript SDK versions. For legacy blobs,
+ * `userSymmetricKey` is `null`.
+ *
  * @param exportKey - 64-byte export key from OPAQUE login
  * @param encryptedCredentials - Encrypted credentials blob
- * @returns Object with privateKey and symmetricRoot
+ * @returns Object with privateKey, symmetricRoot, and userSymmetricKey (null for legacy blobs)
  */
 export function unwrapCredentials(
   exportKey: Uint8Array,
   encryptedCredentials: Uint8Array
-): { privateKey: Uint8Array; symmetricRoot: Uint8Array } {
+): { privateKey: Uint8Array; symmetricRoot: Uint8Array; userSymmetricKey: Uint8Array | null } {
   // Derive wrapping key from export_key
   const wrapKey = deriveKey(exportKey, CREDENTIAL_WRAP_INFO);
 
   // Decrypt
   const plaintext = decryptAesGcm(encryptedCredentials, wrapKey);
 
-  if (plaintext.length !== 64) {
-    throw new OpaqueError(`Decrypted credentials must be 64 bytes, got ${plaintext.length}`);
+  if (
+    plaintext.length !== WRAPPED_CREDENTIALS_LENGTH &&
+    plaintext.length !== LEGACY_WRAPPED_CREDENTIALS_LENGTH
+  ) {
+    throw new OpaqueError(
+      `Decrypted credentials must be ${WRAPPED_CREDENTIALS_LENGTH} bytes ` +
+        `(or ${LEGACY_WRAPPED_CREDENTIALS_LENGTH} for legacy records), got ${plaintext.length}`
+    );
   }
 
   return {
     privateKey: plaintext.slice(0, 32),
     symmetricRoot: plaintext.slice(32, 64),
+    userSymmetricKey:
+      plaintext.length === WRAPPED_CREDENTIALS_LENGTH ? plaintext.slice(64, 96) : null,
   };
 }
 
@@ -423,6 +458,12 @@ export async function performOpaqueRegistration(options: {
   keyPair?: KeyPair;
   /** The 32-byte symmetric root for this space */
   symmetricRoot: Uint8Array;
+  /**
+   * The 32-byte user-private key to store in the credential blob. If omitted,
+   * a fresh random key is generated (mirroring the Python SDK), so a user key
+   * is always recovered at the next OPAQUE login.
+   */
+  userSymmetricKey?: Uint8Array | null;
   /** Signing key for storing the OPAQUE record */
   signingPrivateKey: Uint8Array;
   /** Public key of the signer (for signed_by field) */
@@ -442,6 +483,10 @@ export async function performOpaqueRegistration(options: {
 
   // Generate keypair if not provided
   const keyPair = options.keyPair ?? await generateKeyPair();
+
+  // Use the provided user key, or generate a fresh one so that a user key is
+  // always stored in the credential blob (same as the Python SDK).
+  const userSymmetricKey = options.userSymmetricKey ?? randomBytes(32);
   const publicKey = toUserId(keyPair.publicKey);
 
   // Step 1: Create client registration state
@@ -483,7 +528,8 @@ export async function performOpaqueRegistration(options: {
   const encryptedCredentials = wrapCredentials(
     exportKey,
     keyPair.privateKey,
-    symmetricRoot
+    symmetricRoot,
+    userSymmetricKey
   );
 
   // Step 6: Create OPAQUE user record
@@ -527,13 +573,14 @@ export async function performOpaqueRegistration(options: {
  * This function:
  * 1. Performs the OPAQUE login protocol
  * 2. Unwraps credentials with the export key
- * 3. Returns the recovered keypair and symmetric root
+ * 3. Returns the recovered keypair, symmetric root and user symmetric key
  *
  * After calling this, use the recovered credentials to authenticate
  * via the standard Ed25519 challenge-response flow.
  *
  * @param options - Login options
- * @returns Recovered credentials (privateKey, symmetricRoot, publicKey)
+ * @returns Recovered credentials (privateKey, symmetricRoot, userSymmetricKey, publicKey).
+ *   `userSymmetricKey` is null for legacy records written by older TypeScript SDK versions.
  */
 export async function performOpaqueLogin(options: {
   fetchFn: typeof fetch;
@@ -584,11 +631,19 @@ export async function performOpaqueLogin(options: {
   const exportKey = decodeBase64(urlSafeToStandardBase64(loginResult.exportKey));
   const encryptedCredentials = decodeBase64(finishResponse.encrypted_credentials);
 
-  const { privateKey, symmetricRoot } = unwrapCredentials(exportKey, encryptedCredentials);
+  let unwrapped: ReturnType<typeof unwrapCredentials>;
+  try {
+    unwrapped = unwrapCredentials(exportKey, encryptedCredentials);
+  } catch (e) {
+    if (e instanceof OpaqueError) throw e;
+    throw new OpaqueError(`Failed to unwrap credentials: ${(e as Error).message}`);
+  }
+  const { privateKey, symmetricRoot, userSymmetricKey } = unwrapped;
 
   return {
     privateKey,
     symmetricRoot,
+    userSymmetricKey,
     publicKey: finishResponse.public_key,
   };
 }

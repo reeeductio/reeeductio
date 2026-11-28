@@ -197,6 +197,24 @@ describe('Space', () => {
       expect(space.userDataKey).toBeNull();
     });
 
+    it('changeOpaquePassword requires a userSymmetricKey and sends no request without one', async () => {
+      const keyPair = await generateKeyPair();
+      const spaceId = toSpaceId(keyPair.publicKey);
+
+      const space = new Space({
+        spaceId,
+        keyPair,
+        symmetricRoot: new Uint8Array(32).fill(42),
+        baseUrl: 'https://api.example.com',
+        fetch: mockFetch,
+      });
+
+      await expect(space.changeOpaquePassword('alice', 'new-password')).rejects.toThrow(
+        /userSymmetricKey is required/
+      );
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
     it('should reject invalid userSymmetricKey length', async () => {
       const keyPair = await generateKeyPair();
       const spaceId = toSpaceId(keyPair.publicKey);

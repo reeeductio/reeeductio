@@ -1,5 +1,6 @@
 /**
- * Unit tests for OPAQUE registration, password change, and enableOpaque.
+ * Unit tests for OPAQUE credential wrapping, registration, password change,
+ * and enableOpaque.
  *
  * Uses an in-process fake server built on @serenity-kit/opaque's server API,
  * mirroring the backend's ownership rule: re-registering a username is only
@@ -15,9 +16,16 @@ import {
   encodeBase64,
   decodeBase64,
   bytesToString,
+  concatBytes,
+  deriveKey,
+  encryptAesGcm,
 } from '../crypto.js';
 import { computeDataSignature } from '../kvdata.js';
-import { performOpaqueLogin, OPAQUE_USER_ROLE_ID, OPAQUE_USER_CAP_ID, OPAQUE_USER_MODIFY_CAP_ID } from '../opaque.js';
+import {
+  performOpaqueLogin,
+  wrapCredentials,
+  unwrapCredentials,
+  OPAQUE_USER_ROLE_ID, OPAQUE_USER_CAP_ID, OPAQUE_USER_MODIFY_CAP_ID } from '../opaque.js';
 import { OpaqueError } from '../exceptions.js';
 import type { KeyPair } from '../types.js';
 
@@ -130,20 +138,202 @@ function createFakeServer(spaceId: string) {
     return json(404, { error: `Unhandled path ${path}` });
   });
 
-  return { fetchFn, records, putBodies };
+  return { fetchFn, records, putBodies, serverSetup };
 }
 
 function makeSpace(
   spaceId: string,
   keyPair: KeyPair,
   symmetricRoot: Uint8Array,
-  fetchFn: typeof fetch
+  fetchFn: typeof fetch,
+  userSymmetricKey?: Uint8Array
 ): Space {
-  const space = new Space({ spaceId, keyPair, symmetricRoot, baseUrl: BASE_URL, fetch: fetchFn });
+  const space = new Space({
+    spaceId, keyPair, symmetricRoot, userSymmetricKey, baseUrl: BASE_URL, fetch: fetchFn,
+  });
   // Bearer token = caller's user ID, so the fake server can identify the caller
   vi.spyOn(space.auth, 'getToken').mockResolvedValue(space.getUserId());
   return space;
 }
+
+// ============================================================
+// Cross-SDK test vectors
+// ============================================================
+// Fixed inputs shared with python-sdk/tests/test_opaque_credentials.py. The
+// blobs below were produced once by each SDK's wrap function (AES-GCM uses a
+// random IV, so they are not reproducible, only decryptable). Both SDKs must
+// unwrap all three.
+const VECTOR_EXPORT_KEY = Uint8Array.from({ length: 64 }, (_, i) => i);
+const VECTOR_PRIVATE_KEY = new Uint8Array(32).fill(0x11);
+const VECTOR_SYMMETRIC_ROOT = new Uint8Array(32).fill(0x22);
+const VECTOR_USER_SYMMETRIC_KEY = new Uint8Array(32).fill(0x33);
+/** Wrapped by Python `wrap_credentials` (96-byte plaintext) */
+const PYTHON_WRAPPED =
+  'Y+6u9BjLxIB5jx0pnAiMjzJHPnlj/iv2x7njIhM2npEhi+DkzpAHFokwR9ZerGCNwrVx5htGBpPZRbNwTLHc/y27M2yUzgEgSGjUmcsTU98i/LPndKenpb7sIBZ/SFIXmhuRX7DsJAGNgAAjMljc0jNe6kVKeunpTI36bw==';
+/** Wrapped by TypeScript `wrapCredentials` (96-byte plaintext) */
+const TS_WRAPPED =
+  'bbjV0uc/8ufXv1/0v//Lsf++nwVzisfkb3GyPuCFxs7BlGH6n17JzlbdmG7ZHgmxx9uCXkwo+8ciGKVunYMpMyqTEoGXUKFFlJClyVSQYHYEeQrTgrdZYlSzuYZkLzpT/3L59vOZibb/dzGhHnYrJH96ZmNktS8wLj8pnw==';
+/** Legacy format from older TypeScript SDKs: privateKey || symmetricRoot (64 bytes) */
+const LEGACY_TS_WRAPPED =
+  'ZAwRtXoWA+s+Ts0XzvsZqHIST+OJir7Vd/23dqmMQ6fRSnDn+Yyk0oKVbYy74a9uNi/B7GJvNpTv5CENTOMBAKsA+S8m+N+xPtn798FH7zjsSau8FG7KvuGvrow=';
+
+describe('credential wrapping', () => {
+  it('round-trips privateKey, symmetricRoot and userSymmetricKey (96 bytes)', () => {
+    const blob = wrapCredentials(
+      VECTOR_EXPORT_KEY, VECTOR_PRIVATE_KEY, VECTOR_SYMMETRIC_ROOT, VECTOR_USER_SYMMETRIC_KEY
+    );
+    // IV (12) + 96-byte plaintext + tag (16)
+    expect(blob.length).toBe(12 + 96 + 16);
+    expect(unwrapCredentials(VECTOR_EXPORT_KEY, blob)).toEqual({
+      privateKey: VECTOR_PRIVATE_KEY,
+      symmetricRoot: VECTOR_SYMMETRIC_ROOT,
+      userSymmetricKey: VECTOR_USER_SYMMETRIC_KEY,
+    });
+  });
+
+  it('unwraps a blob wrapped by the Python SDK', () => {
+    expect(unwrapCredentials(VECTOR_EXPORT_KEY, decodeBase64(PYTHON_WRAPPED))).toEqual({
+      privateKey: VECTOR_PRIVATE_KEY,
+      symmetricRoot: VECTOR_SYMMETRIC_ROOT,
+      userSymmetricKey: VECTOR_USER_SYMMETRIC_KEY,
+    });
+  });
+
+  it('unwraps the TypeScript vector shared with the Python tests', () => {
+    expect(unwrapCredentials(VECTOR_EXPORT_KEY, decodeBase64(TS_WRAPPED))).toEqual({
+      privateKey: VECTOR_PRIVATE_KEY,
+      symmetricRoot: VECTOR_SYMMETRIC_ROOT,
+      userSymmetricKey: VECTOR_USER_SYMMETRIC_KEY,
+    });
+  });
+
+  it('unwraps a legacy 64-byte blob with a null userSymmetricKey', () => {
+    expect(unwrapCredentials(VECTOR_EXPORT_KEY, decodeBase64(LEGACY_TS_WRAPPED))).toEqual({
+      privateKey: VECTOR_PRIVATE_KEY,
+      symmetricRoot: VECTOR_SYMMETRIC_ROOT,
+      userSymmetricKey: null,
+    });
+  });
+
+  it('rejects plaintexts of any other length', () => {
+    const wrapKey = deriveKey(VECTOR_EXPORT_KEY, 'reeeductio-credential-wrap');
+    const blob = encryptAesGcm(new Uint8Array(32), wrapKey);
+    expect(() => unwrapCredentials(VECTOR_EXPORT_KEY, blob)).toThrow(OpaqueError);
+    const long = encryptAesGcm(concatBytes(new Uint8Array(96), new Uint8Array(1)), wrapKey);
+    expect(() => unwrapCredentials(VECTOR_EXPORT_KEY, long)).toThrow(/96 bytes/);
+  });
+
+  it('rejects a wrong export key', () => {
+    const wrongKey = new Uint8Array(64).fill(0xff);
+    expect(() => unwrapCredentials(wrongKey, decodeBase64(PYTHON_WRAPPED))).toThrow();
+  });
+
+  it('requires a 32-byte userSymmetricKey when wrapping', () => {
+    expect(() =>
+      wrapCredentials(VECTOR_EXPORT_KEY, VECTOR_PRIVATE_KEY, VECTOR_SYMMETRIC_ROOT, new Uint8Array(16))
+    ).toThrow(/User symmetric key must be 32 bytes/);
+  });
+});
+
+describe('OPAQUE registration and login', () => {
+  it("stores the Space's userSymmetricKey and recovers it at login", async () => {
+    const keyPair = await generateKeyPair();
+    const spaceId = toSpaceId(keyPair.publicKey);
+    const symmetricRoot = new Uint8Array(32).fill(4);
+    const userSymmetricKey = new Uint8Array(32).fill(5);
+    const server = createFakeServer(spaceId);
+    const space = makeSpace(spaceId, keyPair, symmetricRoot, server.fetchFn, userSymmetricKey);
+
+    await space.opaqueRegister('alice', 'pw');
+
+    const recovered = await performOpaqueLogin({
+      fetchFn: server.fetchFn, baseUrl: BASE_URL, spaceId, username: 'alice', password: 'pw',
+    });
+    expect(recovered.privateKey).toEqual(keyPair.privateKey);
+    expect(recovered.symmetricRoot).toEqual(symmetricRoot);
+    expect(recovered.userSymmetricKey).toEqual(userSymmetricKey);
+  });
+
+  it('generates and stores a random userSymmetricKey when the Space has none', async () => {
+    const keyPair = await generateKeyPair();
+    const spaceId = toSpaceId(keyPair.publicKey);
+    const server = createFakeServer(spaceId);
+    const space = makeSpace(spaceId, keyPair, new Uint8Array(32).fill(4), server.fetchFn);
+    expect(space.userSymmetricKey).toBeNull();
+
+    await space.opaqueRegister('alice', 'pw');
+    await space.opaqueRegister('bob', 'pw');
+
+    const login = (username: string) => performOpaqueLogin({
+      fetchFn: server.fetchFn, baseUrl: BASE_URL, spaceId, username, password: 'pw',
+    });
+    const alice = await login('alice');
+    const bob = await login('bob');
+    expect(alice.userSymmetricKey).toBeInstanceOf(Uint8Array);
+    expect(alice.userSymmetricKey).toHaveLength(32);
+    expect(alice.userSymmetricKey).not.toEqual(new Uint8Array(32));
+    // Each registration without a key gets a fresh one
+    expect(bob.userSymmetricKey).not.toEqual(alice.userSymmetricKey);
+  });
+
+  it('fromOpaqueLogin returns a Space with userSymmetricKey and user keys', async () => {
+    const keyPair = await generateKeyPair();
+    const spaceId = toSpaceId(keyPair.publicKey);
+    const symmetricRoot = new Uint8Array(32).fill(4);
+    const userSymmetricKey = new Uint8Array(32).fill(6);
+    const server = createFakeServer(spaceId);
+    const original = makeSpace(spaceId, keyPair, symmetricRoot, server.fetchFn, userSymmetricKey);
+    await original.opaqueRegister('alice', 'pw');
+
+    const space = await Space.fromOpaqueLogin({
+      baseUrl: BASE_URL, spaceId, username: 'alice', password: 'pw', fetch: server.fetchFn,
+    });
+
+    expect(space.userSymmetricKey).toEqual(userSymmetricKey);
+    expect(space.userDataKey).toEqual(original.userDataKey);
+    expect(space.userMessageKey).toEqual(original.userMessageKey);
+    expect(space.userDataKey).not.toBeNull();
+  });
+
+  it('fromOpaqueLogin handles a legacy 64-byte record with a null userSymmetricKey', async () => {
+    const keyPair = await generateKeyPair();
+    const spaceId = toSpaceId(keyPair.publicKey);
+    const symmetricRoot = new Uint8Array(32).fill(4);
+    const server = createFakeServer(spaceId);
+    const space = makeSpace(spaceId, keyPair, symmetricRoot, server.fetchFn);
+    await space.opaqueRegister('alice', 'pw');
+
+    // Rewrite the stored blob in the legacy format the old TS SDK produced,
+    // using the export key from an in-process OPAQUE login against the record.
+    const stored = server.records.get('alice')!;
+    const record = JSON.parse(bytesToString(decodeBase64(stored.data)));
+    const clientLogin = opaque.client.startLogin({ password: 'pw' });
+    const { loginResponse } = opaque.server.startLogin({
+      serverSetup: server.serverSetup,
+      userIdentifier: 'alice',
+      registrationRecord: toUrlSafe(record.password_file),
+      startLoginRequest: clientLogin.startLoginRequest,
+    });
+    const loginResult = opaque.client.finishLogin({
+      password: 'pw', loginResponse, clientLoginState: clientLogin.clientLoginState,
+    });
+    const exportKey = decodeBase64(toStandard(loginResult!.exportKey));
+    const legacyBlob = encryptAesGcm(
+      concatBytes(keyPair.privateKey, symmetricRoot),
+      deriveKey(exportKey, 'reeeductio-credential-wrap')
+    );
+    record.encrypted_credentials = encodeBase64(legacyBlob);
+    stored.data = encodeBase64(new TextEncoder().encode(JSON.stringify(record)));
+
+    const loggedIn = await Space.fromOpaqueLogin({
+      baseUrl: BASE_URL, spaceId, username: 'alice', password: 'pw', fetch: server.fetchFn,
+    });
+    expect(loggedIn.keyPair.privateKey).toEqual(keyPair.privateKey);
+    expect(loggedIn.symmetricRoot).toEqual(symmetricRoot);
+    expect(loggedIn.userSymmetricKey).toBeNull();
+    expect(loggedIn.userDataKey).toBeNull();
+  });
+});
 
 describe('OPAQUE password change', () => {
   it('signs the OPAQUE record with the registering user own key', async () => {
@@ -177,8 +367,9 @@ describe('OPAQUE password change', () => {
     const keyPair = await generateKeyPair();
     const spaceId = toSpaceId(keyPair.publicKey);
     const symmetricRoot = new Uint8Array(32).fill(7);
+    const userSymmetricKey = new Uint8Array(32).fill(8);
     const server = createFakeServer(spaceId);
-    const space = makeSpace(spaceId, keyPair, symmetricRoot, server.fetchFn);
+    const space = makeSpace(spaceId, keyPair, symmetricRoot, server.fetchFn, userSymmetricKey);
 
     const username = 'alice';
     await space.opaqueRegister(username, 'old-password');
@@ -194,6 +385,7 @@ describe('OPAQUE password change', () => {
     });
     expect(recovered.privateKey).toEqual(keyPair.privateKey);
     expect(recovered.symmetricRoot).toEqual(symmetricRoot);
+    expect(recovered.userSymmetricKey).toEqual(userSymmetricKey);
     expect(recovered.publicKey).toBe(toUserId(keyPair.publicKey));
 
     await expect(
@@ -208,7 +400,9 @@ describe('OPAQUE password change', () => {
     const spaceId = toSpaceId(ownerKeyPair.publicKey);
     const server = createFakeServer(spaceId);
     const owner = makeSpace(spaceId, ownerKeyPair, new Uint8Array(32).fill(1), server.fetchFn);
-    const attacker = makeSpace(spaceId, await generateKeyPair(), new Uint8Array(32).fill(2), server.fetchFn);
+    const attacker = makeSpace(
+      spaceId, await generateKeyPair(), new Uint8Array(32).fill(2), server.fetchFn, new Uint8Array(32).fill(3)
+    );
 
     await owner.opaqueRegister('alice', 'owner-password');
 
@@ -224,6 +418,43 @@ describe('OPAQUE password change', () => {
       fetchFn: server.fetchFn, baseUrl: BASE_URL, spaceId, username: 'alice', password: 'owner-password',
     });
     expect(recovered.privateKey).toEqual(ownerKeyPair.privateKey);
+  });
+
+  it('re-wraps the same userSymmetricKey recovered at login', async () => {
+    const keyPair = await generateKeyPair();
+    const spaceId = toSpaceId(keyPair.publicKey);
+    const server = createFakeServer(spaceId);
+    // Registered without a user key, so one is generated and stored
+    const original = makeSpace(spaceId, keyPair, new Uint8Array(32).fill(7), server.fetchFn);
+    await original.opaqueRegister('alice', 'old-password');
+
+    const space = await Space.fromOpaqueLogin({
+      baseUrl: BASE_URL, spaceId, username: 'alice', password: 'old-password', fetch: server.fetchFn,
+    });
+    vi.spyOn(space.auth, 'getToken').mockResolvedValue(space.getUserId());
+    const generatedKey = space.userSymmetricKey;
+    expect(generatedKey).not.toBeNull();
+
+    await space.changeOpaquePassword('alice', 'new-password');
+
+    const recovered = await performOpaqueLogin({
+      fetchFn: server.fetchFn, baseUrl: BASE_URL, spaceId, username: 'alice', password: 'new-password',
+    });
+    expect(recovered.userSymmetricKey).toEqual(generatedKey);
+  });
+
+  it('refuses to change the password when the Space has no userSymmetricKey', async () => {
+    const keyPair = await generateKeyPair();
+    const spaceId = toSpaceId(keyPair.publicKey);
+    const server = createFakeServer(spaceId);
+    const space = makeSpace(spaceId, keyPair, new Uint8Array(32).fill(7), server.fetchFn);
+    await space.opaqueRegister('alice', 'old-password');
+
+    await expect(space.changeOpaquePassword('alice', 'new-password')).rejects.toThrow(
+      /userSymmetricKey is required/
+    );
+    // The stored record was not overwritten
+    expect(server.putBodies).toHaveLength(1);
   });
 });
 

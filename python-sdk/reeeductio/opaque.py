@@ -41,6 +41,14 @@ from .exceptions import (
 # HKDF info string for credential wrapping (must match backend)
 CREDENTIAL_WRAP_INFO = "reeeductio-credential-wrap"
 
+# Plaintext length of a wrapped credential blob:
+# private_key (32) || symmetric_root (32) || user_symmetric_key (32)
+WRAPPED_CREDENTIALS_LENGTH = 96
+
+# Plaintext length of a legacy blob written by older TypeScript SDK versions:
+# private_key (32) || symmetric_root (32), with no user_symmetric_key
+LEGACY_WRAPPED_CREDENTIALS_LENGTH = 64
+
 
 @dataclass
 class OpaqueCredentials:
@@ -50,12 +58,14 @@ class OpaqueCredentials:
     Attributes:
         keypair: Ed25519 key pair for authentication and signing
         symmetric_root: 256-bit root key for HKDF derivation
-        user_symmetric_key: 256-bit user-private key (not shared with the space)
+        user_symmetric_key: 256-bit user-private key (not shared with the space).
+            None for legacy records written by older TypeScript SDK versions,
+            which wrapped only the private key and symmetric root.
         public_key: User's public key identifier (44-char base64)
     """
     keypair: Ed25519KeyPair
     symmetric_root: bytes
-    user_symmetric_key: bytes
+    user_symmetric_key: bytes | None
     public_key: str
 
 
@@ -82,16 +92,20 @@ def wrap_credentials(export_key: bytes, private_key: bytes, symmetric_root: byte
     return encrypt_aes_gcm(plaintext, wrap_key)
 
 
-def unwrap_credentials(export_key: bytes, encrypted_credentials: bytes) -> tuple[bytes, bytes, bytes]:
+def unwrap_credentials(export_key: bytes, encrypted_credentials: bytes) -> tuple[bytes, bytes, bytes | None]:
     """
     Unwrap credentials using a key derived from OPAQUE's export_key.
+
+    Accepts the current 96-byte format and the legacy 64-byte format written by
+    older TypeScript SDK versions (no user_symmetric_key).
 
     Args:
         export_key: OPAQUE export_key from login
         encrypted_credentials: AES-GCM encrypted credentials
 
     Returns:
-        Tuple of (private_key, symmetric_root, user_symmetric_key)
+        Tuple of (private_key, symmetric_root, user_symmetric_key), where
+        user_symmetric_key is None for a legacy 64-byte blob
 
     Raises:
         ValueError: If decryption fails
@@ -103,12 +117,15 @@ def unwrap_credentials(export_key: bytes, encrypted_credentials: bytes) -> tuple
     plaintext = decrypt_aes_gcm(encrypted_credentials, wrap_key)
 
     # Split: privateKey (32) || symmetricRoot (32) || userSymmetricKey (32)
-    if len(plaintext) != 96:
-        raise ValueError(f"Invalid credential length: expected 96 bytes, got {len(plaintext)}")
+    if len(plaintext) not in (WRAPPED_CREDENTIALS_LENGTH, LEGACY_WRAPPED_CREDENTIALS_LENGTH):
+        raise ValueError(
+            f"Invalid credential length: expected {WRAPPED_CREDENTIALS_LENGTH} bytes "
+            f"(or {LEGACY_WRAPPED_CREDENTIALS_LENGTH} for legacy records), got {len(plaintext)}"
+        )
 
     private_key = plaintext[:32]
     symmetric_root = plaintext[32:64]
-    user_symmetric_key = plaintext[64:]
+    user_symmetric_key = plaintext[64:] if len(plaintext) == WRAPPED_CREDENTIALS_LENGTH else None
 
     return private_key, symmetric_root, user_symmetric_key
 

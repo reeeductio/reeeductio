@@ -51,7 +51,7 @@ Not all storage primitives have identical security guarantees:
 
 **Blobs:** Content-addressed. The blob ID is derived from the encrypted content hash, so the server cannot substitute different content for the same ID without detection.
 
-**Data (KV store):** Weaker. Each entry is signed, but there is no chain. A compromised server can replay an older value for a key without detection by a client that hasn't previously cached the newer value. For security-sensitive metadata, use **State** instead of Data.
+**Data (KV store):** Weaker for values that change. Each entry is signed, but there is no chain. A compromised server can replay an older value for a key without detection by a client that hasn't previously cached the newer value. This doesn't matter for write-once records, which have only one version. For security-sensitive values that change over time, use **State** instead of Data. See [Rollback](../concepts/state-and-data.md#rollback-the-one-thing-state-does-better).
 
 ## Known limitations
 

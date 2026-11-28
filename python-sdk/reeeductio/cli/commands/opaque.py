@@ -204,6 +204,12 @@ def change_password(
         raise click.UsageError(f"Username '{username}' is not registered to the given --space-key")
     if credentials.symmetric_root != sym_root:
         raise click.UsageError("The stored symmetric root does not match --symmetric-root")
+    if credentials.user_symmetric_key is None:
+        # Legacy record (written by an older TypeScript SDK) with no user key.
+        raise click.UsageError(
+            f"The stored record for '{username}' has no user symmetric key (legacy format). "
+            "Use 'opaque register' to re-register it, which stores a new user key."
+        )
 
     with Space(
         space_id=space_id,

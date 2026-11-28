@@ -151,6 +151,39 @@ describe('E2E: OPAQUE', () => {
       expect(new TextDecoder().decode(retrieved)).toBe('Hello from recovered space!');
     });
 
+    it('should recover the userSymmetricKey so user-private data works after login', async () => {
+      const keyPair = await generateKeyPair();
+      const spaceId = toSpaceId(keyPair.publicKey);
+      const userSymmetricKey = new Uint8Array(32).fill(42);
+
+      const space = new Space({
+        spaceId,
+        keyPair,
+        symmetricRoot: new Uint8Array(32).fill(4),
+        userSymmetricKey,
+        baseUrl: E2E_BACKEND_URL,
+      });
+      await space.enableOpaque();
+
+      const username = randomUsername();
+      const password = 'user-key-password-123!';
+      await space.opaqueRegister(username, password);
+
+      const path = `notes/${Date.now()}`;
+      await space.setEncryptedUserData(path, new TextEncoder().encode('private note'));
+
+      const recoveredSpace = await Space.fromOpaqueLogin({
+        baseUrl: E2E_BACKEND_URL,
+        spaceId,
+        username,
+        password,
+      });
+      expect(recoveredSpace.userSymmetricKey).toEqual(userSymmetricKey);
+
+      const note = await recoveredSpace.getEncryptedUserData(path);
+      expect(new TextDecoder().decode(note)).toBe('private note');
+    });
+
     it('should fail login with wrong password', async () => {
       const keyPair = await generateKeyPair();
       const spaceId = toSpaceId(keyPair.publicKey);
@@ -233,9 +266,13 @@ describe('E2E: OPAQUE', () => {
         const userId = toUserId(keyPair.publicKey);
         await admin.createUser(userId, `member ${i}`);
         await admin.assignRoleToUser(userId, OPAQUE_USER_ROLE_ID);
+        // Each member has its own user-private key, needed to change passwords
+        const userSymmetricKey = new Uint8Array(32).fill(20 + i);
         members.push({
           keyPair,
-          space: new Space({ spaceId, keyPair, symmetricRoot, baseUrl: E2E_BACKEND_URL }),
+          space: new Space({
+            spaceId, keyPair, symmetricRoot, userSymmetricKey, baseUrl: E2E_BACKEND_URL,
+          }),
         });
       }
 
@@ -266,6 +303,7 @@ describe('E2E: OPAQUE', () => {
       expect(recovered.getUserId()).toBe(alice.space.getUserId());
       expect(recovered.keyPair.privateKey).toEqual(alice.keyPair.privateKey);
       expect(recovered.symmetricRoot).toEqual(symmetricRoot);
+      expect(recovered.userSymmetricKey).toEqual(alice.space.userSymmetricKey);
 
       // Login with the old password fails
       await expect(

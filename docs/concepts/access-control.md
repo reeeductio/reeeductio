@@ -145,12 +145,14 @@ The `{self}` wildcard lets you give each user write access to *only* their own d
 ```python
 space.grant_capability_to_role(
     role_name='member',
-    cap_id='own-profile',
-    capability={'op': 'write', 'path': 'state/profiles/{self}'},
+    cap_id='own-data',
+    capability={'op': 'write', 'path': 'data/user/{self}/{...}'},
 )
 ```
 
-A user with this capability can write to `state/profiles/{their_own_id}` but not to any other profile path.
+A user with this capability can read and write anything under `data/user/{their_own_id}/`, and nothing under any other user's prefix. That prefix is where `set_encrypted_user_data` / `setEncryptedUserData` store values, so this one capability is all a user needs for private settings and drafts. See [User-private data](state-and-data.md#user-private-data).
+
+The same wildcard works for state paths (`state/profiles/{self}`), but prefer data for per-user values. State is a shared, permanent log, which suits membership and permissions better than per-user records.
 
 ---
 
@@ -174,5 +176,5 @@ You generally don't need to interact with these paths directly — the SDK metho
 ## Related concepts
 
 - [Spaces](spaces.md) — access control is per-space
-- [State & Data](state-and-data.md) — auth state is stored in the space's State store
+- [State & Data](state-and-data.md) — auth data lives in State; app data usually belongs in Data
 - [Topics & Messages](topics-and-messages.md) — topic read/write is controlled by capabilities

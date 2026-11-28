@@ -13,7 +13,7 @@ A rEEEductio **space** is a shared, encrypted container that holds:
 - **Topics** — append-only message streams, hash-chained and signed
 - **State** — a hierarchical key-value store backed by the same hash chain, with full audit history
 - **Blobs** — content-addressed encrypted file storage
-- **Data** — a lightweight signed key-value store for less critical data
+- **Data** — a signed, encrypted key-value store for application records, per-user private data, and write-once records
 
 All encryption, signing, hashing, key derivation, authentication, and authorization is handled by the SDK. Developers focus on their application logic.
 

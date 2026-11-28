@@ -689,6 +689,87 @@ class TestGlobalOptions:
         assert result.exit_code == 0
 
 
+class _FakeSpace:
+    """Stand-in for Space that records capability grants."""
+
+    calls = []
+
+    def __init__(self, **kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def grant_capability_to_role(self, role_name, cap_id, capability):
+        _FakeSpace.calls.append(("role", role_name, cap_id, capability))
+
+    def grant_capability_to_user(self, user_id, cap_id, capability):
+        _FakeSpace.calls.append(("user", user_id, cap_id, capability))
+
+    def grant_capability_to_tool(self, tool_id, cap_id, capability):
+        _FakeSpace.calls.append(("tool", tool_id, cap_id, capability))
+
+
+# (command group, target id, module that imports Space)
+_GRANT_COMMANDS = [
+    ("role", "member", "reeeductio.cli.commands.role"),
+    ("user", "U" + "A" * 43, "reeeductio.cli.commands.user"),
+    ("tool", "T" + "A" * 43, "reeeductio.cli.commands.tool"),
+]
+
+
+class TestGrantMustBeOwner:
+    """Tests for the --must-be-owner flag on grant commands (Space mocked)."""
+
+    @pytest.fixture(autouse=True)
+    def fake_space(self, monkeypatch):
+        import importlib
+
+        _FakeSpace.calls = []
+        for _, _, module in _GRANT_COMMANDS:
+            monkeypatch.setattr(importlib.import_module(module), "Space", _FakeSpace)
+
+    def _grant(self, runner, group, target, extra):
+        return runner.invoke(
+            cli,
+            [group, "grant", target, "-k", "01" * 32, "-s", "cd" * 32,
+             "-c", "edit-own-docs", "--op", "modify", "--path", "data/docs/{any}", *extra],
+        )
+
+    @pytest.mark.parametrize("group,target,module", _GRANT_COMMANDS)
+    def test_flag_set(self, runner, group, target, module):
+        result = self._grant(runner, group, target, ["--must-be-owner"])
+
+        assert result.exit_code == 0, result.output
+        assert _FakeSpace.calls == [(
+            group, target, "edit-own-docs",
+            {"op": "modify", "path": "data/docs/{any}", "must_be_owner": True},
+        )]
+        assert "(owner only)" in result.output
+
+    @pytest.mark.parametrize("group,target,module", _GRANT_COMMANDS)
+    def test_flag_unset(self, runner, group, target, module):
+        result = self._grant(runner, group, target, [])
+
+        assert result.exit_code == 0, result.output
+        assert _FakeSpace.calls == [(
+            group, target, "edit-own-docs",
+            {"op": "modify", "path": "data/docs/{any}"},
+        )]
+        assert "must_be_owner" not in _FakeSpace.calls[0][3]
+        assert "(owner only)" not in result.output
+
+    @pytest.mark.parametrize("group,target,module", _GRANT_COMMANDS)
+    def test_help_mentions_flag(self, runner, group, target, module):
+        result = runner.invoke(cli, [group, "grant", "--help"])
+
+        assert result.exit_code == 0
+        assert "--must-be-owner" in result.output
+
+
 # =============================================================================
 # End-to-end tests (require running backend)
 # =============================================================================

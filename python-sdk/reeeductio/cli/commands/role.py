@@ -92,9 +92,19 @@ def create_role(ctx, role_name: str, space_key: str, symmetric_root: str, descri
     required=True,
     help="Resource path for the capability",
 )
+@click.option(
+    "--must-be-owner",
+    is_flag=True,
+    default=False,
+    help=(
+        "Restrict non-create operations to resources the holder owns "
+        "(state entry sender, data entry signer, or blob uploader). "
+        "Create is always allowed. Not supported for topics."
+    ),
+)
 @click.pass_context
 @handle_errors
-def grant_to_role(ctx, role_name: str, space_key: str, symmetric_root: str, cap_id: str, op: str, path: str):
+def grant_to_role(ctx, role_name: str, space_key: str, symmetric_root: str, cap_id: str, op: str, path: str, must_be_owner: bool):
     """Grant a capability to a role.
 
     ROLE_NAME: Name of the role to grant the capability to
@@ -108,6 +118,10 @@ def grant_to_role(ctx, role_name: str, space_key: str, symmetric_root: str, cap_
     space_id = keypair.to_space_id()
     echo_verbose(ctx, f"Space ID: {space_id}")
 
+    capability = {"op": op, "path": path}
+    if must_be_owner:
+        capability["must_be_owner"] = True
+
     with Space(
         space_id=space_id,
         member_id=keypair.to_user_id(),
@@ -115,9 +129,9 @@ def grant_to_role(ctx, role_name: str, space_key: str, symmetric_root: str, cap_
         symmetric_root=sym_root,
         base_url=base_url,
     ) as space:
-        space.grant_capability_to_role(role_name, cap_id, {"op": op, "path": path})
+        space.grant_capability_to_role(role_name, cap_id, capability)
 
-    click.echo(f"Capability granted to role {role_name}: {op} on {path}")
+    click.echo(f"Capability granted to role {role_name}: {op} on {path}{' (owner only)' if must_be_owner else ''}")
     click.echo(f"Space: {space_id}")
 
 

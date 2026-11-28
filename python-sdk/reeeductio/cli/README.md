@@ -130,7 +130,19 @@ reeeductio-admin user grant <USER_ID> \
   --symmetric-root <HEX> \
   --cap-id <CAP_ID> \
   --op read|create|modify|delete|write \
-  --path <RESOURCE_PATH>
+  --path <RESOURCE_PATH> \
+  [--must-be-owner]
+```
+
+`--must-be-owner` adds `"must_be_owner": true` to the capability. Non-create operations are then allowed only on resources the holder owns: the state entry's sender, the data entry's signer, or the blob's uploader. Create is always allowed. Topics don't track ownership, so the server denies non-create operations on topics under this flag. Without the flag, the capability applies to every matching resource. The flag works the same way on `tool grant` and `role grant`.
+
+```bash
+# Members can modify only the documents they wrote
+reeeductio-admin role grant member \
+  --cap-id edit-own-docs \
+  --op modify \
+  --path "data/docs/{any}" \
+  --must-be-owner
 ```
 
 #### `user assign-role`
@@ -188,7 +200,8 @@ reeeductio-admin tool grant <TOOL_ID> \
   --symmetric-root <HEX> \
   --cap-id <CAP_ID> \
   --op read|create|modify|delete|write \
-  --path <RESOURCE_PATH>
+  --path <RESOURCE_PATH> \
+  [--must-be-owner]
 ```
 
 ---
@@ -214,7 +227,8 @@ reeeductio-admin role grant <ROLE_NAME> \
   --symmetric-root <HEX> \
   --cap-id <CAP_ID> \
   --op read|create|modify|delete|write \
-  --path <RESOURCE_PATH>
+  --path <RESOURCE_PATH> \
+  [--must-be-owner]
 ```
 
 ---

@@ -2,7 +2,7 @@
 
 A **space** is the top-level container in rEEEductio. Think of it as a secure, encrypted workspace — like a group chat room, a shared project folder, or a per-user data silo, depending on how you use it.
 
-Everything in rEEEductio lives inside a space: messages, files, structured state, and key-value data. Access to a space is controlled by cryptographic keys, not passwords or API tokens.
+Everything in rEEEductio lives inside a space: messages, files, hash-chained state, and key-value data. Access to a space is controlled by cryptographic keys, not passwords or API tokens.
 
 ## What a space contains
 
@@ -19,9 +19,9 @@ graph TD
 | Component | What it is | Typical use |
 |-----------|-----------|-------------|
 | **Topics** | Ordered chains of encrypted messages | Chat, event streams, audit logs |
-| **State** | Named paths with version history | User profiles, config, access control |
+| **State** | Hash-chained paths with full history | Membership, permissions, auditable config |
 | **Blobs** | Content-addressed encrypted files | Attachments, images, backups |
-| **Data** | Lightweight signed key-value pairs | Ephemeral metadata, flags |
+| **Data** | Signed key-value store, latest value only | App records, per-user private data, write-once records |
 | **Members** | Users and tool accounts with roles | Multi-user collaboration |
 
 ## Space identity
@@ -30,7 +30,7 @@ Every space has two complementary keys:
 
 **Ed25519 key pair** — the *signing* identity. The public key is encoded into the space ID and user ID. The private key proves who you are to the server.
 
-**Symmetric root** — a 32-byte random secret shared among the space's members. The SDK uses it with HKDF to derive separate encryption keys for messages, state, and blobs, without any single key doing double-duty.
+**Symmetric root** — a 32-byte random secret shared among the space's members. The SDK uses it with HKDF to derive separate encryption keys for messages, state, and data, without any single key doing double-duty.
 
 ```mermaid
 graph TD

@@ -46,7 +46,7 @@ This is different from message and state encryption, where keys are derived from
     ```
 
 !!! warning "Save your DEK"
-    Without the DEK you cannot decrypt the blob. Store it somewhere safe alongside the blob ID — for example, encrypted inside a message or in the space's State.
+    Without the DEK you cannot decrypt the blob. Store it somewhere safe alongside the blob ID — for example, inside an encrypted message, or in an encrypted [data entry](../concepts/state-and-data.md#data-the-application-key-value-store) (`set_encrypted_user_data` if only the uploader should be able to read the file).
 
 ## Downloading and decrypting
 

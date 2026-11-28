@@ -473,6 +473,11 @@ export interface OpaqueCredentials {
   privateKey: Uint8Array;
   /** 32-byte symmetric root key */
   symmetricRoot: Uint8Array;
+  /**
+   * 32-byte user-private key (not shared with the space). Null for legacy
+   * records written by older TypeScript SDK versions, which did not store one.
+   */
+  userSymmetricKey: Uint8Array | null;
   /** User's Ed25519 public key (44-char URL-safe base64) */
   publicKey: string;
 }
