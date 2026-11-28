@@ -19,6 +19,8 @@ from reeeductio import SignatureError
 from reeeductio.client import AsyncSpace, Space
 from reeeductio.crypto import generate_keypair
 
+from .parity import both_classes, call
+
 BASE_URL = "http://fake-backend"
 
 
@@ -96,8 +98,8 @@ def make_space(server, keypair, *, space_id, cls=Space, user_symmetric_key=None)
 
 
 @pytest.fixture
-def space(server, owner):
-    return make_space(server, owner, space_id=owner.to_space_id())
+def space(server, owner, cls):
+    return make_space(server, owner, space_id=owner.to_space_id(), cls=cls)
 
 
 DATA_WRITE = {"op": "write", "path": "data/{...}"}
@@ -118,17 +120,19 @@ def add_members(server, owner, *keypairs, caps=None):
 # ------------------------------------------------------------------
 
 
-def test_round_trip_plaintext_and_encrypted(space):
-    space.set_plaintext_data("profiles/alice", b"hello")
-    space.set_encrypted_data("accounts/checking", b"secret")
+@both_classes
+async def test_round_trip_plaintext_and_encrypted(space, cls):
+    await call(space.set_plaintext_data("profiles/alice", b"hello"))
+    await call(space.set_encrypted_data("accounts/checking", b"secret"))
 
-    assert space.get_plaintext_data("profiles/alice") == b"hello"
-    assert space.get_encrypted_data("accounts/checking") == b"secret"
+    assert await call(space.get_plaintext_data("profiles/alice")) == b"hello"
+    assert await call(space.get_encrypted_data("accounts/checking")) == b"secret"
 
 
-def test_expected_signer_matches(space, owner):
-    space.set_plaintext_data("profiles/alice", b"hello")
-    assert space.get_plaintext_data("profiles/alice", expected_signer=owner.to_user_id()) == b"hello"
+@both_classes
+async def test_expected_signer_matches(space, owner, cls):
+    await call(space.set_plaintext_data("profiles/alice", b"hello"))
+    assert await call(space.get_plaintext_data("profiles/alice", expected_signer=owner.to_user_id())) == b"hello"
 
 
 # ------------------------------------------------------------------
@@ -136,39 +140,42 @@ def test_expected_signer_matches(space, owner):
 # ------------------------------------------------------------------
 
 
-def test_swapped_encrypted_entries_rejected(space, server):
+@both_classes
+async def test_swapped_encrypted_entries_rejected(space, server, cls):
     """The attack that motivated this: same key, so a swap would decrypt cleanly."""
-    space.set_encrypted_data("accounts/a", b"account A details")
-    space.set_encrypted_data("accounts/b", b"account B details")
+    await call(space.set_encrypted_data("accounts/a", b"account A details"))
+    await call(space.set_encrypted_data("accounts/b", b"account B details"))
     sid = space.space_id
     server.redirects[(sid, "accounts/a")] = (sid, "accounts/b")
     server.redirects[(sid, "accounts/b")] = (sid, "accounts/a")
 
     with pytest.raises(SignatureError):
-        space.get_encrypted_data("accounts/a")
+        await call(space.get_encrypted_data("accounts/a"))
     with pytest.raises(SignatureError):
-        space.get_encrypted_data("accounts/b")
+        await call(space.get_encrypted_data("accounts/b"))
 
 
-def test_swapped_plaintext_entries_rejected(space, server):
-    space.set_plaintext_data("profiles/alice", b"alice")
-    space.set_plaintext_data("profiles/bob", b"bob")
+@both_classes
+async def test_swapped_plaintext_entries_rejected(space, server, cls):
+    await call(space.set_plaintext_data("profiles/alice", b"alice"))
+    await call(space.set_plaintext_data("profiles/bob", b"bob"))
     sid = space.space_id
     server.redirects[(sid, "profiles/alice")] = (sid, "profiles/bob")
 
     with pytest.raises(SignatureError):
-        space.get_plaintext_data("profiles/alice")
+        await call(space.get_plaintext_data("profiles/alice"))
 
 
-def test_entry_from_another_space_rejected(server, owner):
-    space_a = make_space(server, owner, space_id=owner.to_space_id())
+@both_classes
+async def test_entry_from_another_space_rejected(server, owner, cls):
+    space_a = make_space(server, owner, space_id=owner.to_space_id(), cls=cls)
     other = generate_keypair()
-    space_b = make_space(server, owner, space_id=other.to_space_id())
-    space_b.set_plaintext_data("settings", b"from space B")
+    space_b = make_space(server, owner, space_id=other.to_space_id(), cls=cls)
+    await call(space_b.set_plaintext_data("settings", b"from space B"))
     server.redirects[(space_a.space_id, "settings")] = (space_b.space_id, "settings")
 
     with pytest.raises(SignatureError):
-        space_a.get_plaintext_data("settings")
+        await call(space_a.get_plaintext_data("settings"))
 
 
 @pytest.mark.parametrize(
@@ -182,109 +189,71 @@ def test_entry_from_another_space_rejected(server, owner):
         ("state_head", "M" + "A" * 43),
     ],
 )
-def test_tampered_entry_rejected(space, server, field, value):
-    space.set_plaintext_data("profiles/alice", b"hello")
+@both_classes
+async def test_tampered_entry_rejected(space, server, field, value, cls):
+    await call(space.set_plaintext_data("profiles/alice", b"hello"))
     server.tamper[(space.space_id, "profiles/alice")] = {field: value}
 
     with pytest.raises(SignatureError):
-        space.get_plaintext_data("profiles/alice")
+        await call(space.get_plaintext_data("profiles/alice"))
 
 
-def test_resigned_by_non_member_rejected(space, server):
+@both_classes
+async def test_resigned_by_non_member_rejected(space, server, cls):
     """A key the server made up has a valid signature, but isn't a member."""
     from reeeductio import UnauthorizedWriteError
 
-    space.set_plaintext_data("profiles/alice", b"hello")
-    made_up = make_space(server, generate_keypair(), space_id=space.space_id)
-    made_up.set_plaintext_data("profiles/alice", b"evil")
+    await call(space.set_plaintext_data("profiles/alice", b"hello"))
+    made_up = make_space(server, generate_keypair(), space_id=space.space_id, cls=cls)
+    await call(made_up.set_plaintext_data("profiles/alice", b"evil"))
 
     with pytest.raises(UnauthorizedWriteError):
-        space.get_plaintext_data("profiles/alice")
+        await call(space.get_plaintext_data("profiles/alice"))
 
 
-def test_resigned_by_another_member_caught_when_signer_pinned(space, server, owner):
+@both_classes
+async def test_resigned_by_another_member_caught_when_signer_pinned(space, server, owner, cls):
     """A member allowed to write the path passes authorization; expected_signer catches them."""
-    space.set_plaintext_data("profiles/alice", b"hello")
+    await call(space.set_plaintext_data("profiles/alice", b"hello"))
     mallory_kp = generate_keypair()
     add_members(server, owner, mallory_kp)
-    mallory = make_space(server, mallory_kp, space_id=space.space_id)
-    mallory.set_plaintext_data("profiles/alice", b"evil")
+    mallory = make_space(server, mallory_kp, space_id=space.space_id, cls=cls)
+    await call(mallory.set_plaintext_data("profiles/alice", b"evil"))
 
-    assert space.get_plaintext_data("profiles/alice") == b"evil"
+    assert await call(space.get_plaintext_data("profiles/alice")) == b"evil"
     with pytest.raises(SignatureError):
-        space.get_plaintext_data("profiles/alice", expected_signer=space.member_id)
+        await call(space.get_plaintext_data("profiles/alice", expected_signer=space.member_id))
 
 
-def test_user_private_data_must_be_signed_by_self(server, owner):
+@both_classes
+async def test_user_private_data_must_be_signed_by_self(server, owner, cls):
     user_key = b"\x02" * 32
     alice_kp, mallory_kp = generate_keypair(), generate_keypair()
     add_members(server, owner, alice_kp, mallory_kp)
-    alice = make_space(server, alice_kp, space_id=owner.to_space_id(), user_symmetric_key=user_key)
-    alice.set_encrypted_user_data("notes", b"alice's notes")
-    assert alice.get_encrypted_user_data("notes") == b"alice's notes"
+    alice = make_space(server, alice_kp, space_id=owner.to_space_id(), user_symmetric_key=user_key, cls=cls)
+    await call(alice.set_encrypted_user_data("notes", b"alice's notes"))
+    assert await call(alice.get_encrypted_user_data("notes")) == b"alice's notes"
 
     # Another member, allowed to write there, writes into alice's namespace
-    mallory = make_space(server, mallory_kp, space_id=owner.to_space_id())
-    mallory.set_plaintext_data(f"user/{alice.member_id}/notes", b"overwritten")
+    mallory = make_space(server, mallory_kp, space_id=owner.to_space_id(), cls=cls)
+    await call(mallory.set_plaintext_data(f"user/{alice.member_id}/notes", b"overwritten"))
 
     with pytest.raises(SignatureError):
-        alice.get_encrypted_user_data("notes")
+        await call(alice.get_encrypted_user_data("notes"))
 
 
-def test_user_private_entries_swapped_within_namespace_rejected(server, owner):
+@both_classes
+async def test_user_private_entries_swapped_within_namespace_rejected(server, owner, cls):
     alice_kp = generate_keypair()
     add_members(server, owner, alice_kp)
-    alice = make_space(server, alice_kp, space_id=owner.to_space_id(), user_symmetric_key=b"\x02" * 32)
-    alice.set_encrypted_user_data("notes", b"notes")
-    alice.set_encrypted_user_data("password-hint", b"hint")
+    alice = make_space(server, alice_kp, space_id=owner.to_space_id(), user_symmetric_key=b"\x02" * 32, cls=cls)
+    await call(alice.set_encrypted_user_data("notes", b"notes"))
+    await call(alice.set_encrypted_user_data("password-hint", b"hint"))
     sid, me = alice.space_id, alice.member_id
     server.redirects[(sid, f"user/{me}/notes")] = (sid, f"user/{me}/password-hint")
 
     with pytest.raises(SignatureError):
-        alice.get_encrypted_user_data("notes")
-
-
-# ------------------------------------------------------------------
-# Async client
-# ------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_async_swapped_encrypted_entries_rejected(server, owner):
-    space = make_space(server, owner, space_id=owner.to_space_id(), cls=AsyncSpace)
-    await space.set_encrypted_data("accounts/a", b"A")
-    await space.set_encrypted_data("accounts/b", b"B")
-    assert await space.get_encrypted_data("accounts/a") == b"A"
-
-    sid = space.space_id
-    server.redirects[(sid, "accounts/a")] = (sid, "accounts/b")
-    with pytest.raises(SignatureError):
-        await space.get_encrypted_data("accounts/a")
-
-
-@pytest.mark.asyncio
-async def test_async_plaintext_expected_signer(server, owner):
-    space = make_space(server, owner, space_id=owner.to_space_id(), cls=AsyncSpace)
-    await space.set_plaintext_data("profiles/alice", b"hello")
-    assert await space.get_plaintext_data("profiles/alice", expected_signer=owner.to_user_id()) == b"hello"
-    with pytest.raises(SignatureError):
-        await space.get_plaintext_data("profiles/alice", expected_signer=generate_keypair().to_user_id())
-
-
-@pytest.mark.asyncio
-async def test_async_user_private_data_must_be_signed_by_self(server, owner):
-    alice_kp, mallory_kp = generate_keypair(), generate_keypair()
-    add_members(server, owner, alice_kp, mallory_kp)
-    alice = make_space(
-        server, alice_kp, space_id=owner.to_space_id(), cls=AsyncSpace, user_symmetric_key=b"\x02" * 32
-    )
-    await alice.set_encrypted_user_data("notes", b"notes")
-    assert await alice.get_encrypted_user_data("notes") == b"notes"
-
-    mallory = make_space(server, mallory_kp, space_id=owner.to_space_id(), cls=AsyncSpace)
-    await mallory.set_plaintext_data(f"user/{alice.member_id}/notes", b"overwritten")
-    with pytest.raises(SignatureError):
-        await alice.get_encrypted_user_data("notes")
+        await call(alice.get_encrypted_user_data("notes"))
 
 
 # ------------------------------------------------------------------
@@ -292,7 +261,8 @@ async def test_async_user_private_data_must_be_signed_by_self(server, owner):
 # ------------------------------------------------------------------
 
 
-def test_write_retries_with_fresh_state_head(server, owner, monkeypatch):
+@both_classes
+async def test_write_retries_with_fresh_state_head(server, owner, monkeypatch, cls):
     """The server rejects a stale state head with 409; the SDK re-signs with the new head."""
     import dataclasses
 
@@ -315,10 +285,11 @@ def test_write_retries_with_fresh_state_head(server, owner, monkeypatch):
         server.entries[(parts[1], parts[3])] = body
         return httpx.Response(200, json={"path": parts[3], "signed_at": body["signed_at"]})
 
-    space = make_space(server, owner, space_id=sid)
-    space._test_client = httpx.Client(base_url=BASE_URL, transport=httpx.MockTransport(handler))
+    space = make_space(server, owner, space_id=sid, cls=cls)
+    client_cls = httpx.AsyncClient if cls is AsyncSpace else httpx.Client
+    space._test_client = client_cls(base_url=BASE_URL, transport=httpx.MockTransport(handler))
     monkeypatch.setattr("reeeductio.kvdata._head_backoff_seconds", lambda attempt: 0)
 
-    space.set_plaintext_data("notes/a", b"hello")
+    await call(space.set_plaintext_data("notes/a", b"hello"))
     assert puts == [m0.message_hash, m1.message_hash]
     assert server.entries[(sid, "notes/a")]["state_head"] == m1.message_hash
