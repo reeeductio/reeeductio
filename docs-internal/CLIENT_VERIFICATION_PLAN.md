@@ -159,3 +159,7 @@ Use the same approach as the data tests: an in-memory fake server that can be to
   - data anchored before the signer joined
 
 Run the e2e suites against the local stack after each step (`restart_e2e_containers.sh`).
+
+### Python sync/async parity
+
+The Python SDK's `Space` and `AsyncSpace` each have their own copy of most of the client logic, so every check is written twice. The Python security unit tests (`test_aad_binding.py`, `test_state_replay.py`, `test_message_verification.py`, `test_data_verification.py`) run each test against both classes, using `@both_classes` from [tests/parity.py](../python-sdk/tests/parity.py). Each async test was checked to fail when the matching async code is broken. [test_api_parity.py](../python-sdk/tests/test_api_parity.py) fails if a method or parameter is in one class and missing from the other. Both classes share one verified message fetch (`messages.get_messages` / `get_message` and their async versions). New security tests should use `@both_classes` too.
