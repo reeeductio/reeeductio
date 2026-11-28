@@ -134,6 +134,7 @@ export {
   validateMessageChain,
   validateMessageChainWithAnchor,
   verifyMessageHash,
+  verifyMessage,
 } from './messages.js';
 
 // State operations

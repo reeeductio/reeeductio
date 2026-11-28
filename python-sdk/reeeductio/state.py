@@ -10,7 +10,7 @@ from __future__ import annotations
 import httpx
 
 from .exceptions import NotFoundError, ValidationError
-from .messages import post_message, post_message_async
+from .messages import post_message, post_message_async, verify_message
 from .models import Message, MessageCreated, MessageList
 
 
@@ -34,19 +34,22 @@ def get_state(
 
     Raises:
         NotFoundError: If no state exists at this path
+        ChainError: If the message isn't the state at this path, or its hash is wrong
+        SignatureError: If the message's signature is invalid
         ValidationError: If request fails
     """
     try:
         response = client.get(f"/spaces/{space_id}/state/{path}")
         response.raise_for_status()
-        data = response.json()
-        return Message(**data)
+        message = Message(**response.json())
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 404:
             raise NotFoundError(f"No state found at path: {path}") from e
         raise ValidationError(f"Failed to get state: {e.response.text}") from e
     except Exception as e:
         raise ValidationError(f"Failed to get state: {e}") from e
+    verify_message(space_id, message, topic_id="state", msg_type=path)
+    return message
 
 
 async def get_state_async(
@@ -67,19 +70,22 @@ async def get_state_async(
 
     Raises:
         NotFoundError: If no state exists at this path
+        ChainError: If the message isn't the state at this path, or its hash is wrong
+        SignatureError: If the message's signature is invalid
         ValidationError: If request fails
     """
     try:
         response = await client.get(f"/spaces/{space_id}/state/{path}")
         response.raise_for_status()
-        data = response.json()
-        return Message(**data)
+        message = Message(**response.json())
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 404:
             raise NotFoundError(f"No state found at path: {path}") from e
         raise ValidationError(f"Failed to get state: {e.response.text}") from e
     except Exception as e:
         raise ValidationError(f"Failed to get state: {e}") from e
+    verify_message(space_id, message, topic_id="state", msg_type=path)
+    return message
 
 
 def set_state(
@@ -185,6 +191,8 @@ def get_state_history(
         List of state change messages
 
     Raises:
+        ChainError: If a message isn't in the state topic, or its hash is wrong
+        SignatureError: If a message's signature is invalid
         ValidationError: If request fails
     """
     try:
@@ -197,12 +205,14 @@ def get_state_history(
         response = client.get(f"/spaces/{space_id}/state", params=params)
         response.raise_for_status()
         data = response.json()
-        messages = data.get("messages", [])
-        return [Message(**msg) for msg in messages]
+        messages = [Message(**msg) for msg in data.get("messages", [])]
     except httpx.HTTPStatusError as e:
         raise ValidationError(f"Failed to get state history: {e.response.text}") from e
     except Exception as e:
         raise ValidationError(f"Failed to get state history: {e}") from e
+    for msg in messages:
+        verify_message(space_id, msg, topic_id="state")
+    return messages
 
 
 async def get_state_history_async(
@@ -226,6 +236,8 @@ async def get_state_history_async(
         List of state change messages
 
     Raises:
+        ChainError: If a message isn't in the state topic, or its hash is wrong
+        SignatureError: If a message's signature is invalid
         ValidationError: If request fails
     """
     try:
@@ -238,9 +250,11 @@ async def get_state_history_async(
         response = await client.get(f"/spaces/{space_id}/state", params=params)
         response.raise_for_status()
         data = response.json()
-        messages = data.get("messages", [])
-        return [Message(**msg) for msg in messages]
+        messages = [Message(**msg) for msg in data.get("messages", [])]
     except httpx.HTTPStatusError as e:
         raise ValidationError(f"Failed to get state history: {e.response.text}") from e
     except Exception as e:
         raise ValidationError(f"Failed to get state history: {e}") from e
+    for msg in messages:
+        verify_message(space_id, msg, topic_id="state")
+    return messages

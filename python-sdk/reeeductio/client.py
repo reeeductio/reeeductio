@@ -26,7 +26,7 @@ from . import blobs, kvdata, messages, state
 from .auth import AsyncAuthSession, AuthSession
 from .crypto import Ed25519KeyPair, decrypt_aes_gcm, encrypt_aes_gcm, derive_key, generate_keypair
 from .exceptions import AuthenticationError, ChainConflictError, ChainError, NotFoundError, StreamError, ValidationError
-from .messages import validate_message_chain_with_anchor, verify_message_hash
+from .messages import validate_message_chain_with_anchor, verify_message
 from .local_store import LocalMessageStore
 from .models import BlobCreated, EncryptedBlobCreated, DataEntry, Message, MessageCreated
 
@@ -450,13 +450,15 @@ class Space:
             to_timestamp: Optional end timestamp (milliseconds)
             limit: Maximum number of messages to return
             use_cache: Whether to use local cache (default True)
-            validate_chain: Whether to validate chain integrity (default True)
+            validate_chain: Whether to check that messages link into a chain (default True).
+                Each message's hash and signature are verified either way
 
         Returns:
             List of messages
 
         Raises:
-            ChainError: If chain validation fails
+            ChainError: If chain validation fails, or a message's hash or topic is wrong
+            SignatureError: If a message's signature is invalid
         """
         if not use_cache or self._local_store is None:
             server_messages = self._fetch_messages_from_server(
@@ -494,14 +496,7 @@ class Space:
         if not server_messages:
             return cached
 
-        # Validate hashes of all new messages
-        if validate_chain:
-            for msg in server_messages:
-                if not verify_message_hash(self.space_id, msg):
-                    raise ChainError(
-                        f"Message hash verification failed for {msg.message_hash}"
-                    )
-
+        # Each message's hash and signature were verified when fetched
         # Check for gap between cached and new messages
         # The oldest new message's prev_hash should either:
         # 1. Be None (start of topic)
@@ -549,12 +544,10 @@ class Space:
     def _validate_and_verify_messages(
         self, topic_id: str, messages_list: list[Message]
     ) -> None:
-        """Validate message hashes and chain for messages without cache."""
-        for msg in messages_list:
-            if not verify_message_hash(self.space_id, msg):
-                raise ChainError(
-                    f"Message hash verification failed for {msg.message_hash}"
-                )
+        """Validate the chain for messages fetched without the cache.
+
+        Each message's hash and signature were already verified when fetched.
+        """
 
         # Validate chain links back to start or is internally consistent
         messages_list.sort(key=lambda m: m.server_timestamp)
@@ -593,31 +586,29 @@ class Space:
             if current_hash is None or current_hash == cached_head_hash:
                 break
 
-            # Fetch the message by hash
-            try:
-                msg = self._fetch_message_by_hash(topic_id, current_hash)
-                if msg is None:
-                    break
-                gap_messages.insert(0, msg)  # Prepend to maintain order
-                current_hash = msg.prev_hash
-            except Exception:
+            # Fetch the message by hash. Verification errors propagate.
+            msg = self._fetch_message_by_hash(topic_id, current_hash)
+            if msg is None:
                 break
+            gap_messages.insert(0, msg)  # Prepend to maintain order
+            current_hash = msg.prev_hash
 
         return gap_messages
 
     def _fetch_message_by_hash(self, topic_id: str, message_hash: str) -> Message | None:
-        """Fetch a single message by hash from server."""
+        """Fetch and verify a single message by hash. Returns None if the server has no such message."""
         try:
             response = self.client.get(
                 f"/spaces/{self.space_id}/topics/{topic_id}/messages/{message_hash}"
             )
             response.raise_for_status()
-            data = response.json()
-            return Message(**data)
+            msg = Message(**response.json())
         except httpx.HTTPStatusError:
             return None
-        except Exception:
-            return None
+        except Exception as e:
+            raise ValidationError(f"Failed to get message: {e}") from e
+        verify_message(self.space_id, msg, topic_id=topic_id, message_hash=message_hash)
+        return msg
 
     def _fetch_messages_from_server(
         self,
@@ -626,7 +617,7 @@ class Space:
         to_timestamp: int | None = None,
         limit: int = 100,
     ) -> list[Message]:
-        """Fetch messages directly from server without caching."""
+        """Fetch messages directly from server without caching, verifying each one."""
         try:
             params = {"limit": limit}
             if from_timestamp is not None:
@@ -637,14 +628,16 @@ class Space:
             response = self.client.get(f"/spaces/{self.space_id}/topics/{topic_id}/messages", params=params)
             response.raise_for_status()
             data = response.json()
-            message_list = data.get("messages", [])
-            return [Message(**msg) for msg in message_list]
+            messages_list = [Message(**msg) for msg in data.get("messages", [])]
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 404:
                 return []
             raise ValidationError(f"Failed to get messages: {e.response.text}") from e
         except Exception as e:
             raise ValidationError(f"Failed to get messages: {e}") from e
+        for msg in messages_list:
+            verify_message(self.space_id, msg, topic_id=topic_id)
+        return messages_list
 
     def get_message(self, topic_id: str, message_hash: str, use_cache: bool = True) -> Message:
         """
@@ -660,6 +653,8 @@ class Space:
 
         Raises:
             NotFoundError: If message not found
+            ChainError: If the server's message isn't the one asked for, or its hash is wrong
+            SignatureError: If the message's signature is invalid
         """
         # Check local cache first
         if use_cache and self._local_store is not None:
@@ -671,20 +666,21 @@ class Space:
         try:
             response = self.client.get(f"/spaces/{self.space_id}/topics/{topic_id}/messages/{message_hash}")
             response.raise_for_status()
-            data = response.json()
-            message = Message(**data)
-
-            # Cache the message
-            if use_cache and self._local_store is not None:
-                self._local_store.put_message(self.space_id, message)
-
-            return message
+            message = Message(**response.json())
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 404:
                 raise NotFoundError(f"Message not found: {message_hash}") from e
             raise ValidationError(f"Failed to get message: {e.response.text}") from e
         except Exception as e:
             raise ValidationError(f"Failed to get message: {e}") from e
+
+        verify_message(self.space_id, message, topic_id=topic_id, message_hash=message_hash)
+
+        # Cache the message, now that it's verified
+        if use_cache and self._local_store is not None:
+            self._local_store.put_message(self.space_id, message)
+
+        return message
 
     def post_message(
         self,
@@ -2288,12 +2284,17 @@ class AsyncSpace:
         Like stream(), but returns parsed Message model instances.
         Only yields actual messages (not pings or other control messages).
 
+        Each message's hash and signature are verified before it is yielded.
+        A message that fails verification ends the stream with an error.
+
         Yields:
             Message objects
 
         Raises:
             StreamError: If connection fails or is lost
             AuthenticationError: If authentication fails
+            ChainError: If a message's hash is wrong
+            SignatureError: If a message's signature is invalid
 
         Example:
             async for msg in space.stream_messages():
@@ -2302,7 +2303,9 @@ class AsyncSpace:
         async for data in self.stream(include_pings=False):
             # Only yield if it looks like a message (has message_hash)
             if "message_hash" in data:
-                yield Message(**data)
+                msg = Message(**data)
+                verify_message(self.space_id, msg)
+                yield msg
 
     # ============================================================
     # Async Message Operations
@@ -2334,13 +2337,15 @@ class AsyncSpace:
             to_timestamp: Optional end timestamp (milliseconds)
             limit: Maximum number of messages to return
             use_cache: Whether to use local cache (default True)
-            validate_chain: Whether to validate chain integrity (default True)
+            validate_chain: Whether to check that messages link into a chain (default True).
+                Each message's hash and signature are verified either way
 
         Returns:
             List of messages
 
         Raises:
-            ChainError: If chain validation fails
+            ChainError: If chain validation fails, or a message's hash or topic is wrong
+            SignatureError: If a message's signature is invalid
         """
         if not use_cache or self._local_store is None:
             server_messages = await self._fetch_messages_from_server(
@@ -2378,14 +2383,7 @@ class AsyncSpace:
         if not server_messages:
             return cached
 
-        # Validate hashes of all new messages
-        if validate_chain:
-            for msg in server_messages:
-                if not verify_message_hash(self.space_id, msg):
-                    raise ChainError(
-                        f"Message hash verification failed for {msg.message_hash}"
-                    )
-
+        # Each message's hash and signature were verified when fetched
         # Check for gap between cached and new messages
         if validate_chain and cached:
             server_messages.sort(key=lambda m: m.server_timestamp)
@@ -2428,12 +2426,10 @@ class AsyncSpace:
     def _validate_and_verify_messages(
         self, topic_id: str, messages_list: list[Message]
     ) -> None:
-        """Validate message hashes and chain for messages without cache."""
-        for msg in messages_list:
-            if not verify_message_hash(self.space_id, msg):
-                raise ChainError(
-                    f"Message hash verification failed for {msg.message_hash}"
-                )
+        """Validate the chain for messages fetched without the cache.
+
+        Each message's hash and signature were already verified when fetched.
+        """
 
         messages_list.sort(key=lambda m: m.server_timestamp)
         if messages_list:
@@ -2461,31 +2457,30 @@ class AsyncSpace:
             if current_hash is None or current_hash == cached_head_hash:
                 break
 
-            try:
-                msg = await self._fetch_message_by_hash(topic_id, current_hash)
-                if msg is None:
-                    break
-                gap_messages.insert(0, msg)
-                current_hash = msg.prev_hash
-            except Exception:
+            # Verification errors propagate
+            msg = await self._fetch_message_by_hash(topic_id, current_hash)
+            if msg is None:
                 break
+            gap_messages.insert(0, msg)
+            current_hash = msg.prev_hash
 
         return gap_messages
 
     async def _fetch_message_by_hash(self, topic_id: str, message_hash: str) -> Message | None:
-        """Fetch a single message by hash from server."""
+        """Fetch and verify a single message by hash. Returns None if the server has no such message."""
         try:
             client = await self.get_client()
             response = await client.get(
                 f"/spaces/{self.space_id}/topics/{topic_id}/messages/{message_hash}"
             )
             response.raise_for_status()
-            data = response.json()
-            return Message(**data)
+            msg = Message(**response.json())
         except httpx.HTTPStatusError:
             return None
-        except Exception:
-            return None
+        except Exception as e:
+            raise ValidationError(f"Failed to get message: {e}") from e
+        verify_message(self.space_id, msg, topic_id=topic_id, message_hash=message_hash)
+        return msg
 
     async def _fetch_messages_from_server(
         self,

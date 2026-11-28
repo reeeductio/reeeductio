@@ -5,7 +5,7 @@
  * This module provides helpers for reading and writing state.
  */
 
-import { postMessage } from './messages.js';
+import { postMessage, verifyMessage } from './messages.js';
 import { debugLog, errorLog } from './debug.js';
 import type {
   Message,
@@ -26,7 +26,10 @@ import { createApiError, NotFoundError } from './exceptions.js';
  * @param token - JWT bearer token
  * @param spaceId - Typed space identifier
  * @param path - State path (e.g., "auth/users/U_abc123", "profiles/alice")
- * @returns Message containing the current state at this path
+ * @returns Message containing the current state at this path, checked with verifyMessage
+ * @throws NotFoundError if no state exists at this path
+ * @throws ChainError if the message isn't the state at this path, or its hash is wrong
+ * @throws SignatureError if the message's signature is invalid
  */
 export async function getState(
   fetchFn: typeof fetch,
@@ -56,6 +59,7 @@ export async function getState(
   }
 
   const message = (await response.json()) as Message;
+  await verifyMessage(spaceId, message, { topicId: 'state', type: path });
   debugLog('state', 'GET state ok', { status: response.status, spaceId, path, messageHash: message.message_hash });
   return message;
 }
@@ -111,7 +115,9 @@ export async function setState(
  * @param token - JWT bearer token
  * @param spaceId - Typed space identifier
  * @param query - Optional query parameters (from, to, limit)
- * @returns List of state change messages
+ * @returns List of state change messages, each checked with verifyMessage
+ * @throws ChainError if a message isn't in the state topic, or its hash is wrong
+ * @throws SignatureError if a message's signature is invalid
  */
 export async function getStateHistory(
   fetchFn: typeof fetch,
@@ -149,6 +155,9 @@ export async function getStateHistory(
   }
 
   const result = (await response.json()) as MessagesResponse;
+  for (const msg of result.messages) {
+    await verifyMessage(spaceId, msg, { topicId: 'state' });
+  }
   debugLog('state', 'GET state history ok', {
     status: response.status,
     count: result.messages.length,

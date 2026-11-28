@@ -12,8 +12,8 @@ import {
   toSpaceId,
   stringToBytes,
   encodeBase64,
-  encodeUrlSafeBase64,
 } from '../crypto.js';
+import { makeSignedMessage } from './messageFixtures.js';
 
 describe('computeMessageHash', () => {
   it('should compute hash over space_id|topic_id|prev_hash|data|sender', async () => {
@@ -201,20 +201,10 @@ describe('getMessages', () => {
     const senderId = toUserId(keyPair.publicKey);
 
     const mockMessages = {
-      messages: [
-        {
-          message_hash: 'M' + 'a'.repeat(43),
-          topic_id: 'chat',
-          type: 'text',
-          prev_hash: null,
-          data: encodeUrlSafeBase64(stringToBytes('Hello')),
-          sender: senderId,
-          signature: 'sig1',
-          server_timestamp: Date.now(),
-        },
-      ],
+      messages: [await makeSignedMessage(spaceId, 'chat', 'text', null, 'Hello', keyPair)],
       has_more: false,
     };
+    expect(mockMessages.messages[0].sender).toBe(senderId);
 
     mockFetch.mockResolvedValueOnce({
       ok: true,
@@ -284,18 +274,9 @@ describe('getMessage', () => {
     const keyPair = await generateKeyPair();
     const spaceId = toSpaceId(keyPair.publicKey);
     const senderId = toUserId(keyPair.publicKey);
-    const messageHash = 'M' + 'a'.repeat(43);
-
-    const mockMessage = {
-      message_hash: messageHash,
-      topic_id: 'chat',
-      type: 'text',
-      prev_hash: null,
-      data: encodeUrlSafeBase64(stringToBytes('Hello')),
-      sender: senderId,
-      signature: 'sig1',
-      server_timestamp: Date.now(),
-    };
+    const mockMessage = await makeSignedMessage(spaceId, 'chat', 'text', null, 'Hello', keyPair);
+    const messageHash = mockMessage.message_hash;
+    expect(mockMessage.sender).toBe(senderId);
 
     mockFetch.mockResolvedValueOnce({
       ok: true,

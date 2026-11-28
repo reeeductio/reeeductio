@@ -96,6 +96,8 @@ const space = await Space.fromOpaqueLogin({
 
 ## Messages
 
+Every message the SDK reads from the server is verified: from `getMessages`, `getMessage`, `handleIncomingMessage`, state reads and state history. The SDK checks that it is the message asked for (topic, hash, and path for state), that its hash matches its content, and that its sender signed it. A failure throws `ChainError` (wrong message or hash) or `SignatureError` (bad signature). These checks don't yet prove the sender is a member of the space.
+
 ### `postMessage(topicId, msgType, data, prevHash?) → Promise<MessageCreated>`
 
 Post raw (unencrypted) bytes to a topic.
@@ -333,7 +335,7 @@ ws.onmessage = (event) => {
 
 ### `handleIncomingMessage(message) → Promise<void>`
 
-Process and cache an incoming WebSocket message in the local store.
+Verify an incoming WebSocket message, then cache it in the local store if there is one. Call this for every streamed message: it is where streamed messages are verified, whether or not you use a local store. Throws `ChainError` or `SignatureError` if the message fails verification.
 
 ---
 
@@ -397,7 +399,7 @@ Enable OPAQUE for this space (admin only).
 | `AuthorizationError` | Server returned 403 |
 | `NotFoundError` | Resource does not exist (404) |
 | `ValidationError` | Invalid request or data (400) |
-| `SignatureError` | Subclass of `ValidationError`: a data entry's signature doesn't match the requested space and path, or it wasn't signed by `expectedSigner` |
+| `SignatureError` | Subclass of `ValidationError`: a message's or data entry's signature is invalid. For data, this includes a signature that doesn't cover the requested space and path, or one not made by `expectedSigner` |
 | `ChainError` | Message chain integrity check failed |
 | `ChainConflictError` | Subclass of `ChainError`: another writer posted first (409). Thrown for compare-and-swap writes, or after the append retries run out |
 | `BlobError` | Blob upload or download failed |

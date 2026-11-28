@@ -20,11 +20,11 @@ import {
   postMessage,
   getMessages,
   getMessage,
-  verifyMessageHash,
+  verifyMessage,
   validateMessageChainWithAnchor,
 } from './messages.js';
 import type { MessageStore } from './local_store.js';
-import { ChainError, ChainConflictError } from './exceptions.js';
+import { ChainError, ChainConflictError, SignatureError } from './exceptions.js';
 import { getState, setState, getStateHistory } from './state.js';
 import { getData, setData } from './kvdata.js';
 import { uploadBlob, downloadBlob, deleteBlob, encryptAndUploadBlob, downloadAndDecryptBlob } from './blobs.js';
@@ -366,7 +366,10 @@ export class Space {
     options?: {
       /** Whether to use local cache (default true) */
       useCache?: boolean;
-      /** Whether to validate chain integrity (default true) */
+      /**
+       * Whether to check that messages link into a chain (default true).
+       * Each message's hash and signature are verified either way.
+       */
       validateChain?: boolean;
     }
   ): Promise<MessagesResponse> {
@@ -420,14 +423,7 @@ export class Space {
       return { messages: cached, has_more: cached.length >= limit };
     }
 
-    // Validate hashes of all new messages
-    if (validateChain) {
-      for (const msg of serverMessages) {
-        if (!verifyMessageHash(this.spaceId, msg)) {
-          throw new ChainError(`Message hash verification failed for ${msg.message_hash}`);
-        }
-      }
-    }
+    // Each message's hash and signature were verified when fetched
 
     // Check for gap between cached and new messages
     if (validateChain && cached.length > 0) {
@@ -531,14 +527,10 @@ export class Space {
   }
 
   /**
-   * Validate message hashes and chain for messages without cache.
+   * Validate the chain for messages fetched without the cache.
+   * Each message's hash and signature were already verified when fetched.
    */
   private _validateAndVerifyMessages(messages: Message[]): void {
-    for (const msg of messages) {
-      if (!verifyMessageHash(this.spaceId, msg)) {
-        throw new ChainError(`Message hash verification failed for ${msg.message_hash}`);
-      }
-    }
 
     // Validate chain links back to start or is internally consistent
     messages.sort((a, b) => a.server_timestamp - b.server_timestamp);
@@ -571,7 +563,9 @@ export class Space {
         const msg = await this.getMessage(topicId, currentHash, { useCache: false });
         gapMessages.unshift(msg); // Prepend to maintain order
         currentHash = msg.prev_hash;
-      } catch {
+      } catch (e) {
+        // A message that fails verification is an error, not a missing message
+        if (e instanceof ChainError || e instanceof SignatureError) throw e;
         break;
       }
     }
@@ -876,14 +870,16 @@ export class Space {
    * storing the new message.
    *
    * @param message - Parsed Message object from the WebSocket stream
+   * Call this for every message received from the stream: it is where
+   * streamed messages are verified, whether or not a local store is set.
+   *
    * @throws ChainError if the message hash doesn't verify or the chain
    *   cannot be connected after gap filling
+   * @throws SignatureError if the message's signature is invalid
    */
   async handleIncomingMessage(message: Message): Promise<void> {
-    // Verify the message hash
-    if (!verifyMessageHash(this.spaceId, message)) {
-      throw new ChainError(`Message hash verification failed for ${message.message_hash}`);
-    }
+    // Verify the message's hash and signature
+    await verifyMessage(this.spaceId, message);
 
     if (!this.localStore) {
       return;

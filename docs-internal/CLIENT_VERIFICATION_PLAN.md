@@ -53,7 +53,10 @@ The data store now checks signatures on read, in both SDKs:
 
 ## Plan
 
-### Step 1: small holes (both SDKs)
+### Step 1: small holes (both SDKs) — done 2026-11-27
+
+Tests: [test_message_verification.py](../python-sdk/tests/test_message_verification.py) and [messageVerification.test.ts](../typescript-sdk/src/__tests__/messageVerification.test.ts). In TS, streamed messages are verified in `handleIncomingMessage`. Apps must call it for every streamed message.
+
 
 - Verify hashes everywhere a message comes in: `get_state`, `get_state_history`, `get_message`, gap fill, `stream_messages`, plus the existing `get_messages`.
 - Check the returned `topic_id` against the topic requested. In `get_state`, also check `type == path` and `topic_id == "state"`.

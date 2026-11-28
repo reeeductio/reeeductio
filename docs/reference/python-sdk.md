@@ -75,6 +75,8 @@ token = space.authenticate()
 
 ## Messages
 
+Every message the SDK reads from the server is verified: from `get_messages`, `get_message`, `stream_messages`, state reads and state history. The SDK checks that it is the message asked for (topic, hash, and path for state), that its hash matches its content, and that its sender signed it. A failure raises `ChainError` (wrong message or hash) or `SignatureError` (bad signature). These checks don't yet prove the sender is a member of the space.
+
 ### `post_message(topic_id, msg_type, data, prev_hash=APPEND) → MessageCreated`
 
 Post raw (unencrypted) bytes to a topic.
@@ -306,7 +308,7 @@ Encode as a tool ID (`T...`).
 | `AuthorizationError` | Server returned 403 |
 | `NotFoundError` | Resource does not exist (404) |
 | `ValidationError` | Invalid request or data |
-| `SignatureError` | Subclass of `ValidationError`: a data entry's signature doesn't match the requested space and path, or it wasn't signed by `expected_signer` |
+| `SignatureError` | Subclass of `ValidationError`: a message's or data entry's signature is invalid. For data, this includes a signature that doesn't cover the requested space and path, or one not made by `expected_signer` |
 | `ChainError` | Message chain integrity check failed, or a post failed |
 | `ChainConflictError` | Subclass of `ChainError`: another writer posted first (409). Raised for compare-and-swap writes, or after the append retries run out |
 | `BlobError` | Blob upload or download failed |

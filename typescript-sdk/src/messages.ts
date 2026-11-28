@@ -8,8 +8,11 @@ import {
   computeHash,
   toMessageId,
   decodeUrlSafeBase64,
+  decodeBase64,
   encodeBase64,
   signData,
+  verifySignature,
+  extractPublicKey,
   stringToBytes,
 } from './crypto.js';
 import { debugLog, warnLog, errorLog } from './debug.js';
@@ -20,7 +23,7 @@ import type {
   MessagesResponse,
   ApiError,
 } from './types.js';
-import { createApiError } from './exceptions.js';
+import { createApiError, ChainError, SignatureError } from './exceptions.js';
 
 /**
  * Compute message hash for chain validation.
@@ -161,7 +164,10 @@ export async function postMessage(
  * @param spaceId - Typed space identifier
  * @param topicId - Topic identifier
  * @param query - Optional query parameters
- * @returns Messages response with messages array and has_more flag
+ * @returns Messages response with messages array and has_more flag. Each
+ *   message is checked with verifyMessage.
+ * @throws ChainError if a message's hash or topic is wrong
+ * @throws SignatureError if a message's signature is invalid
  *
  * Ordering:
  * - If query.from and query.to are both provided and from > to, results are
@@ -209,6 +215,9 @@ export async function getMessages(
   }
 
   const result = (await response.json()) as MessagesResponse;
+  for (const msg of result.messages) {
+    await verifyMessage(spaceId, msg, { topicId });
+  }
   debugLog('messages', 'GET messages ok', {
     status: response.status,
     count: result.messages.length,
@@ -228,7 +237,9 @@ export async function getMessages(
  * @param spaceId - Typed space identifier
  * @param topicId - Topic identifier
  * @param messageHash - Typed message identifier
- * @returns The message
+ * @returns The message, checked with verifyMessage
+ * @throws ChainError if it isn't the message asked for, or its hash is wrong
+ * @throws SignatureError if its signature is invalid
  */
 export async function getMessage(
   fetchFn: typeof fetch,
@@ -255,6 +266,7 @@ export async function getMessage(
   }
 
   const message = (await response.json()) as Message;
+  await verifyMessage(spaceId, message, { topicId, messageHash });
   debugLog('messages', 'GET message ok', { status: response.status, messageHash });
   return message;
 }
@@ -264,11 +276,12 @@ export async function getMessage(
  *
  * @param spaceId - Typed space identifier
  * @param msg - Message to verify
- * @returns True if hash is valid, False otherwise
+ * @returns True if hash is valid, False otherwise (including when data is
+ *   missing). Empty data (a state delete) is hashed like any other value.
  */
 export function verifyMessageHash(spaceId: string, msg: Message): boolean {
-  if (!msg.data) {
-    return true; // Can't verify without data
+  if (msg.data === undefined || msg.data === null) {
+    return false;
   }
 
   const expectedHash = computeMessageHash(
@@ -281,6 +294,55 @@ export function verifyMessageHash(spaceId: string, msg: Message): boolean {
   );
 
   return msg.message_hash === expectedHash;
+}
+
+/**
+ * Verify a message received from the server.
+ *
+ * Checks that the message is the one that was asked for (topic, type and hash,
+ * when given), that its hash matches its content, and that it was signed by
+ * its sender. A missing data field is a failure. Empty data (a state delete)
+ * is hashed like any other value.
+ *
+ * This proves only that the sender's key signed the message, not that the
+ * sender is a member allowed to send it.
+ *
+ * @param spaceId - Typed space identifier the message was requested from
+ * @param msg - Message returned by the server
+ * @param expected - What was asked for: topic, type (the path, for state), hash
+ * @throws ChainError if the message doesn't match the request or its hash is wrong
+ * @throws SignatureError if the signature is missing, malformed or invalid
+ */
+export async function verifyMessage(
+  spaceId: string,
+  msg: Message,
+  expected: { topicId?: string; type?: string; messageHash?: string } = {}
+): Promise<void> {
+  if (expected.topicId !== undefined && msg.topic_id !== expected.topicId) {
+    throw new ChainError(`Message ${msg.message_hash} is in topic '${msg.topic_id}', expected '${expected.topicId}'`);
+  }
+  if (expected.type !== undefined && msg.type !== expected.type) {
+    throw new ChainError(`Message ${msg.message_hash} has type '${msg.type}', expected '${expected.type}'`);
+  }
+  if (expected.messageHash !== undefined && msg.message_hash !== expected.messageHash) {
+    throw new ChainError(`Server returned message ${msg.message_hash} when asked for ${expected.messageHash}`);
+  }
+  if (!verifyMessageHash(spaceId, msg)) {
+    throw new ChainError(`Message hash verification failed for ${msg.message_hash}`);
+  }
+  let publicKey: Uint8Array;
+  let signature: Uint8Array;
+  let signedBytes: Uint8Array;
+  try {
+    publicKey = extractPublicKey(msg.sender);
+    signature = decodeBase64(msg.signature);
+    signedBytes = decodeUrlSafeBase64(msg.message_hash);
+  } catch (e) {
+    throw new SignatureError(`Message ${msg.message_hash} has a malformed sender or signature: ${e}`);
+  }
+  if (!(await verifySignature(signedBytes, signature, publicKey))) {
+    throw new SignatureError(`Message ${msg.message_hash} failed signature verification`);
+  }
 }
 
 /**
@@ -304,28 +366,8 @@ export function validateMessageChain(spaceId: string, messages: Message[]): bool
       return false;
     }
 
-    // Skip validation if data is missing
-    if (!msg.data) {
-      prevHash = msg.message_hash;
-      continue;
-    }
-
-    // Verify message hash - data is already base64-encoded
-    const expectedHash = computeMessageHash(
-      spaceId,
-      msg.topic_id,
-      msg.type,
-      msg.prev_hash,
-      msg.data,
-      msg.sender
-    );
-
-    if (msg.message_hash !== expectedHash) {
-      warnLog('messages', 'Message hash mismatch', {
-        expectedHash,
-        actualHash: msg.message_hash,
-        messageHash: msg.message_hash,
-      });
+    if (!verifyMessageHash(spaceId, msg)) {
+      warnLog('messages', 'Message hash mismatch', { messageHash: msg.message_hash });
       return false;
     }
 
@@ -366,23 +408,7 @@ export function validateMessageChainWithAnchor(
       return false;
     }
 
-    // Skip validation if data is missing
-    if (!msg.data) {
-      prevHash = msg.message_hash;
-      continue;
-    }
-
-    // Verify message hash
-    const expectedHash = computeMessageHash(
-      spaceId,
-      msg.topic_id,
-      msg.type,
-      msg.prev_hash,
-      msg.data,
-      msg.sender
-    );
-
-    if (msg.message_hash !== expectedHash) {
+    if (!verifyMessageHash(spaceId, msg)) {
       return false;
     }
 

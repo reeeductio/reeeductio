@@ -11,14 +11,17 @@ import base64
 import httpx
 
 from .crypto import (
+    Ed25519KeyPair,
     compute_hash,
+    decode_base64,
     decode_urlsafe_base64,
     decrypt_aes_gcm,
     encode_base64,
     sign_data,
     to_message_id,
+    verify_signature,
 )
-from .exceptions import ChainConflictError, ChainError, ValidationError
+from .exceptions import ChainConflictError, ChainError, SignatureError, ValidationError
 from .models import Message, MessageCreated
 
 
@@ -227,9 +230,11 @@ async def get_messages_async(
         limit: Maximum number of messages to return
 
     Returns:
-        List of messages
+        List of messages, each verified with verify_message
 
     Raises:
+        ChainError: If a message's hash or topic doesn't match
+        SignatureError: If a message's signature is invalid
         ValidationError: If request fails
     """
     try:
@@ -245,14 +250,16 @@ async def get_messages_async(
         )
         response.raise_for_status()
         data = response.json()
-        message_list = data.get("messages", [])
-        return [Message(**msg) for msg in message_list]
+        messages = [Message(**msg) for msg in data.get("messages", [])]
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 404:
             return []
         raise ValidationError(f"Failed to get messages: {e.response.text}") from e
     except Exception as e:
         raise ValidationError(f"Failed to get messages: {e}") from e
+    for msg in messages:
+        verify_message(space_id, msg, topic_id=topic_id)
+    return messages
 
 
 def verify_message_hash(space_id: str, msg: Message) -> bool:
@@ -264,10 +271,10 @@ def verify_message_hash(space_id: str, msg: Message) -> bool:
         msg: Message to verify
 
     Returns:
-        True if hash is valid, False otherwise
+        True if hash is valid, False otherwise (including when data is missing)
     """
     if msg.data is None:
-        return True  # Can't verify without data
+        return False
 
     expected_hash = compute_message_hash(
         space_id=space_id,
@@ -279,6 +286,54 @@ def verify_message_hash(space_id: str, msg: Message) -> bool:
     )
 
     return msg.message_hash == expected_hash
+
+
+def verify_message(
+    space_id: str,
+    msg: Message,
+    *,
+    topic_id: str | None = None,
+    msg_type: str | None = None,
+    message_hash: str | None = None,
+) -> None:
+    """
+    Verify a message received from the server.
+
+    Checks that the message is the one that was asked for (topic, type and
+    hash, when given), that its hash matches its content, and that it was
+    signed by its sender. A missing data field is a failure. Empty data
+    (a state delete) is hashed like any other value.
+
+    This proves only that the sender's key signed the message, not that the
+    sender is a member allowed to send it.
+
+    Args:
+        space_id: Typed space identifier the message was requested from
+        msg: Message returned by the server
+        topic_id: If given, the topic the message was requested from
+        msg_type: If given, the required message type (the path, for state)
+        message_hash: If given, the hash the message was requested by
+
+    Raises:
+        ChainError: If the message doesn't match the request or its hash is wrong
+        SignatureError: If the signature is missing, malformed or invalid
+    """
+    if topic_id is not None and msg.topic_id != topic_id:
+        raise ChainError(f"Message {msg.message_hash} is in topic {msg.topic_id!r}, expected {topic_id!r}")
+    if msg_type is not None and msg.type != msg_type:
+        raise ChainError(f"Message {msg.message_hash} has type {msg.type!r}, expected {msg_type!r}")
+    if message_hash is not None and msg.message_hash != message_hash:
+        raise ChainError(f"Server returned message {msg.message_hash} when asked for {message_hash}")
+    if not verify_message_hash(space_id, msg):
+        raise ChainError(f"Message hash verification failed for {msg.message_hash}")
+    try:
+        public_key = Ed25519KeyPair.from_typed_public_key(msg.sender)
+        signature = decode_base64(msg.signature)
+        signed_bytes = decode_urlsafe_base64(msg.message_hash)
+    except Exception as e:
+        raise SignatureError(f"Message {msg.message_hash} has a malformed sender or signature: {e}") from e
+    if not verify_signature(signed_bytes, signature, public_key):
+        raise SignatureError(f"Message {msg.message_hash} failed signature verification")
 
 
 def validate_message_chain(space_id: str, messages: list[Message]) -> bool:
@@ -299,22 +354,7 @@ def validate_message_chain(space_id: str, messages: list[Message]) -> bool:
         if msg.prev_hash != prev_hash:
             return False
 
-        # Skip validation if data is missing
-        if msg.data is None:
-            prev_hash = msg.message_hash
-            continue
-
-        # Verify message hash — msg.data is already base64-encoded
-        expected_hash = compute_message_hash(
-            space_id=space_id,
-            topic_id=msg.topic_id,
-            msg_type=msg.type,
-            prev_hash=msg.prev_hash,
-            data_b64=msg.data,
-            sender=msg.sender,
-        )
-
-        if msg.message_hash != expected_hash:
+        if not verify_message_hash(space_id, msg):
             return False
 
         prev_hash = msg.message_hash
@@ -353,22 +393,7 @@ def validate_message_chain_with_anchor(
         if msg.prev_hash != prev_hash:
             return False
 
-        # Skip validation if data is missing
-        if msg.data is None:
-            prev_hash = msg.message_hash
-            continue
-
-        # Verify message hash
-        expected_hash = compute_message_hash(
-            space_id=space_id,
-            topic_id=msg.topic_id,
-            msg_type=msg.type,
-            prev_hash=msg.prev_hash,
-            data_b64=msg.data,
-            sender=msg.sender,
-        )
-
-        if msg.message_hash != expected_hash:
+        if not verify_message_hash(space_id, msg):
             return False
 
         prev_hash = msg.message_hash

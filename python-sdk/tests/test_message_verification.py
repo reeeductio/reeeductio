@@ -1,0 +1,361 @@
+"""
+Unit tests for client-side verification of messages and state.
+
+Every message the client receives must be the one it asked for (topic, type,
+hash), must have a hash that matches its content, and must be signed by its
+sender. These tests serve hand-built messages from an in-memory fake server
+that can return wrong, altered or forged messages.
+
+Not covered here: a message signed by a keypair the server made up has a
+valid hash and signature, so these checks accept it. Catching that needs
+client-side authorization (see docs-internal/CLIENT_VERIFICATION_PLAN.md).
+"""
+
+import base64
+import dataclasses
+
+import httpx
+import pytest
+
+from reeeductio import ChainError, SignatureError
+from reeeductio.client import AsyncSpace, Space
+from reeeductio.crypto import decode_urlsafe_base64, encode_base64, generate_keypair, sign_data
+from reeeductio.local_store import LocalMessageStore
+from reeeductio.messages import compute_message_hash
+from reeeductio.models import Message
+
+BASE_URL = "http://fake-backend"
+
+
+def make_msg(space_id, topic_id, msg_type, prev_hash, data: bytes, keypair, *, ts=1000, signer=None) -> Message:
+    """Build a message the way an honest client would, optionally signed by the wrong key."""
+    sender = keypair.to_user_id()
+    data_b64 = encode_base64(data)
+    message_hash = compute_message_hash(space_id, topic_id, msg_type, prev_hash, data_b64, sender)
+    signature = sign_data(decode_urlsafe_base64(message_hash), (signer or keypair).private_key)
+    return Message(
+        message_hash=message_hash,
+        topic_id=topic_id,
+        type=msg_type,
+        sender=sender,
+        signature=encode_base64(signature),
+        data=data_b64,
+        prev_hash=prev_hash,
+        server_timestamp=ts,
+    )
+
+
+def chain(space_id, topic_id, keypair, count, *, msg_type="chat.text", start_ts=1000) -> list[Message]:
+    msgs, prev = [], None
+    for i in range(count):
+        m = make_msg(space_id, topic_id, msg_type, prev, f"m{i}".encode(), keypair, ts=start_ts + i)
+        msgs.append(m)
+        prev = m.message_hash
+    return msgs
+
+
+class FakeServer:
+    """Serves whatever messages the test puts in `routes`, keyed by URL path after /spaces/{id}/."""
+
+    def __init__(self):
+        self.routes: dict[str, object] = {}
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        parts = request.url.path.strip("/").split("/", 2)
+        assert parts[0] == "spaces", request.url.path
+        route = parts[2]
+        if route not in self.routes:
+            return httpx.Response(404, json={"error": "not found"})
+        body = self.routes[route]
+        if isinstance(body, list):
+            body = {"messages": [dataclasses.asdict(m) if isinstance(m, Message) else m for m in body]}
+        elif isinstance(body, Message):
+            body = dataclasses.asdict(body)
+        return httpx.Response(200, json=body)
+
+
+@pytest.fixture
+def server():
+    return FakeServer()
+
+
+@pytest.fixture
+def owner():
+    return generate_keypair()
+
+
+@pytest.fixture(autouse=True)
+def _patch_clients(monkeypatch):
+    monkeypatch.setattr(Space, "client", property(lambda self: self._test_client))
+
+    async def get_client(self):
+        return self._test_client
+
+    monkeypatch.setattr(AsyncSpace, "get_client", get_client)
+
+
+def make_space(server, keypair, *, cls=Space, local_store=None):
+    space = cls(
+        space_id=keypair.to_space_id(),
+        member_id=keypair.to_user_id(),
+        private_key=keypair.private_key,
+        symmetric_root=b"\x01" * 32,
+        base_url=BASE_URL,
+        local_store=local_store,
+    )
+    client_cls = httpx.AsyncClient if cls is AsyncSpace else httpx.Client
+    space._test_client = client_cls(base_url=BASE_URL, transport=httpx.MockTransport(server.handler))
+    return space
+
+
+@pytest.fixture
+def space(server, owner):
+    return make_space(server, owner)
+
+
+def forged(msg: Message, **changes) -> Message:
+    return dataclasses.replace(msg, **changes)
+
+
+# ------------------------------------------------------------------
+# Honest server
+# ------------------------------------------------------------------
+
+
+def test_honest_messages_and_state_verify(space, server, owner):
+    sid = space.space_id
+    msgs = chain(sid, "chat", owner, 3)
+    server.routes["topics/chat/messages"] = msgs
+    server.routes[f"topics/chat/messages/{msgs[1].message_hash}"] = msgs[1]
+    state_msg = make_msg(sid, "state", "profiles/alice", None, b"hello", owner)
+    server.routes["state/profiles/alice"] = state_msg
+    server.routes["state"] = [state_msg]
+
+    assert [m.message_hash for m in space.get_messages("chat", use_cache=False)] == [m.message_hash for m in msgs]
+    assert space.get_message("chat", msgs[1].message_hash, use_cache=False).message_hash == msgs[1].message_hash
+    assert space.get_plaintext_state("profiles/alice") == "hello"
+    assert len(space.get_state_history()) == 1
+
+
+def test_state_delete_with_empty_data_verifies(space, server, owner):
+    """Empty data means delete; it's hashed like any other value, not skipped."""
+    delete = make_msg(space.space_id, "state", "auth/users/U_x", None, b"", owner)
+    assert delete.data == ""
+    server.routes["state/auth/users/U_x"] = delete
+    server.routes["state"] = [delete]
+
+    assert space.get_plaintext_state("auth/users/U_x") == ""
+    assert space.get_state_history()[0].data == ""
+
+
+# ------------------------------------------------------------------
+# Wrong signature
+# ------------------------------------------------------------------
+
+
+@pytest.fixture
+def bad_sig_msgs(space, owner):
+    """Messages claiming to be from owner but signed by someone else, so the hash is still valid."""
+    mallory = generate_keypair()
+    sid = space.space_id
+    return {
+        "chat": make_msg(sid, "chat", "chat.text", None, b"hi", owner, signer=mallory),
+        "state": make_msg(sid, "state", "profiles/alice", None, b"hi", owner, signer=mallory),
+    }
+
+
+def test_get_messages_rejects_bad_signature(space, server, bad_sig_msgs):
+    server.routes["topics/chat/messages"] = [bad_sig_msgs["chat"]]
+    with pytest.raises(SignatureError):
+        space.get_messages("chat", use_cache=False)
+    # Per-message checks run even when chain validation is off
+    with pytest.raises(SignatureError):
+        space.get_messages("chat", use_cache=False, validate_chain=False)
+
+
+def test_get_message_rejects_bad_signature(space, server, bad_sig_msgs):
+    m = bad_sig_msgs["chat"]
+    server.routes[f"topics/chat/messages/{m.message_hash}"] = m
+    with pytest.raises(SignatureError):
+        space.get_message("chat", m.message_hash, use_cache=False)
+
+
+def test_get_state_rejects_bad_signature(space, server, bad_sig_msgs):
+    server.routes["state/profiles/alice"] = bad_sig_msgs["state"]
+    with pytest.raises(SignatureError):
+        space.get_plaintext_state("profiles/alice")
+
+
+def test_state_history_rejects_bad_signature(space, server, bad_sig_msgs):
+    server.routes["state"] = [bad_sig_msgs["state"]]
+    with pytest.raises(SignatureError):
+        space.get_state_history()
+
+
+@pytest.mark.parametrize("signature", ["", "not base64!!", base64.b64encode(b"\x00" * 64).decode()])
+def test_malformed_signature_rejected(space, server, owner, signature):
+    m = forged(make_msg(space.space_id, "chat", "chat.text", None, b"hi", owner), signature=signature)
+    server.routes["topics/chat/messages"] = [m]
+    with pytest.raises(SignatureError):
+        space.get_messages("chat", use_cache=False)
+
+
+# ------------------------------------------------------------------
+# Wrong or altered message
+# ------------------------------------------------------------------
+
+
+def test_missing_data_rejected(space, server, owner):
+    """A server can't skip the hash check by nulling out data."""
+    m = forged(make_msg(space.space_id, "chat", "chat.text", None, b"hi", owner), data=None)
+    server.routes["topics/chat/messages"] = [m]
+    with pytest.raises(ChainError):
+        space.get_messages("chat", use_cache=False, validate_chain=False)
+
+
+@pytest.mark.parametrize("field,value", [("data", encode_base64(b"forged")), ("type", "chat.other"), ("prev_hash", None)])
+def test_altered_message_rejected(space, server, owner, field, value):
+    msgs = chain(space.space_id, "chat", owner, 2)
+    server.routes["topics/chat/messages"] = [msgs[0], forged(msgs[1], **{field: value})]
+    with pytest.raises(ChainError):
+        space.get_messages("chat", use_cache=False, validate_chain=False)
+
+
+def test_get_messages_rejects_other_topic(space, server, owner):
+    """Another topic's chain is internally valid, but it isn't the topic we asked for."""
+    server.routes["topics/chat/messages"] = chain(space.space_id, "secret", owner, 2)
+    with pytest.raises(ChainError):
+        space.get_messages("chat", use_cache=False)
+
+
+def test_get_message_rejects_different_message(space, server, owner):
+    msgs = chain(space.space_id, "chat", owner, 2)
+    server.routes[f"topics/chat/messages/{msgs[0].message_hash}"] = msgs[1]
+    with pytest.raises(ChainError):
+        space.get_message("chat", msgs[0].message_hash, use_cache=False)
+
+
+def test_get_state_rejects_other_path(space, server, owner):
+    """The swap attack, for state: alice's value served for bob's path."""
+    server.routes["state/profiles/bob"] = make_msg(space.space_id, "state", "profiles/alice", None, b"a", owner)
+    with pytest.raises(ChainError):
+        space.get_plaintext_state("profiles/bob")
+
+
+def test_get_state_rejects_message_from_other_topic(space, server, owner):
+    server.routes["state/profiles/alice"] = make_msg(space.space_id, "chat", "profiles/alice", None, b"a", owner)
+    with pytest.raises(ChainError):
+        space.get_plaintext_state("profiles/alice")
+
+
+def test_state_history_rejects_non_state_messages(space, server, owner):
+    server.routes["state"] = chain(space.space_id, "chat", owner, 1)
+    with pytest.raises(ChainError):
+        space.get_state_history()
+
+
+def test_message_from_another_space_rejected(space, server, owner):
+    other_space = generate_keypair().to_space_id()
+    server.routes["topics/chat/messages"] = chain(other_space, "chat", owner, 1)
+    with pytest.raises(ChainError):
+        space.get_messages("chat", use_cache=False)
+
+
+# ------------------------------------------------------------------
+# Cache and gap fill
+# ------------------------------------------------------------------
+
+
+def test_get_message_does_not_cache_unverified(server, owner, tmp_path):
+    store = LocalMessageStore(tmp_path / "a.db")
+    space = make_space(server, owner, local_store=store)
+    m = forged(make_msg(space.space_id, "chat", "chat.text", None, b"hi", owner), data=encode_base64(b"forged"))
+    server.routes[f"topics/chat/messages/{m.message_hash}"] = m
+
+    with pytest.raises(ChainError):
+        space.get_message("chat", m.message_hash)
+    assert store.get_message(space.space_id, "chat", m.message_hash) is None
+
+
+def test_gap_fill_does_not_swallow_bad_message(server, owner, tmp_path):
+    store = LocalMessageStore(tmp_path / "a.db")
+    space = make_space(server, owner, local_store=store)
+    m0, m1, m2 = chain(space.space_id, "chat", owner, 3)
+    store.put_message(space.space_id, m0)
+
+    # Newer page skips m1, so the client fills the gap by hash; the server forges m1
+    server.routes["topics/chat/messages"] = [m2]
+    server.routes[f"topics/chat/messages/{m1.message_hash}"] = forged(m1, data=encode_base64(b"forged"))
+
+    with pytest.raises(ChainError):
+        space.get_messages("chat")
+
+
+def test_gap_fill_with_honest_server(server, owner, tmp_path):
+    store = LocalMessageStore(tmp_path / "a.db")
+    space = make_space(server, owner, local_store=store)
+    m0, m1, m2 = chain(space.space_id, "chat", owner, 3)
+    store.put_message(space.space_id, m0)
+    server.routes["topics/chat/messages"] = [m2]
+    server.routes[f"topics/chat/messages/{m1.message_hash}"] = m1
+
+    assert [m.message_hash for m in space.get_messages("chat")] == [m.message_hash for m in (m0, m1, m2)]
+
+
+# ------------------------------------------------------------------
+# Async client
+# ------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_async_get_messages_rejects_bad_signature(server, owner, bad_sig_msgs):
+    space = make_space(server, owner, cls=AsyncSpace)
+    server.routes["topics/chat/messages"] = [bad_sig_msgs["chat"]]
+    with pytest.raises(SignatureError):
+        await space.get_messages("chat", use_cache=False)
+
+
+@pytest.mark.asyncio
+async def test_async_get_state_rejects_other_path(server, owner):
+    space = make_space(server, owner, cls=AsyncSpace)
+    server.routes["state/profiles/bob"] = make_msg(space.space_id, "state", "profiles/alice", None, b"a", owner)
+    with pytest.raises(ChainError):
+        await space.get_plaintext_state("profiles/bob")
+
+
+@pytest.mark.asyncio
+async def test_async_state_history_rejects_bad_signature(server, owner, bad_sig_msgs):
+    space = make_space(server, owner, cls=AsyncSpace)
+    server.routes["state"] = [bad_sig_msgs["state"]]
+    with pytest.raises(SignatureError):
+        await space.get_state_history()
+
+
+@pytest.mark.asyncio
+async def test_async_gap_fill_does_not_swallow_bad_message(server, owner, tmp_path):
+    store = LocalMessageStore(tmp_path / "a.db")
+    space = make_space(server, owner, cls=AsyncSpace, local_store=store)
+    m0, m1, m2 = chain(space.space_id, "chat", owner, 3)
+    store.put_message(space.space_id, m0)
+    server.routes["topics/chat/messages"] = [m2]
+    server.routes[f"topics/chat/messages/{m1.message_hash}"] = forged(m1, data=encode_base64(b"forged"))
+
+    with pytest.raises(ChainError):
+        await space.get_messages("chat")
+
+
+@pytest.mark.asyncio
+async def test_async_stream_messages_rejects_bad_message(server, owner, bad_sig_msgs, monkeypatch):
+    space = make_space(server, owner, cls=AsyncSpace)
+    good = make_msg(space.space_id, "chat", "chat.text", None, b"ok", owner)
+
+    async def fake_stream(self, include_pings=False):
+        yield dataclasses.asdict(good)
+        yield dataclasses.asdict(bad_sig_msgs["chat"])
+
+    monkeypatch.setattr(AsyncSpace, "stream", fake_stream)
+    received = []
+    with pytest.raises(SignatureError):
+        async for msg in space.stream_messages():
+            received.append(msg.message_hash)
+    assert received == [good.message_hash]
