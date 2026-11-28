@@ -13,6 +13,7 @@ import { ChainError, NotFoundError, UnauthorizedWriteError } from '../exceptions
 import { setData } from '../kvdata.js';
 import type { KeyPair, Message } from '../types.js';
 import { makeSignedMessage, selectMessages, StateChain } from './messageFixtures.js';
+import { InMemoryMessageStore } from '../local_store.js';
 
 const BASE_URL = 'https://fake-backend';
 const CHAT_WRITE = { op: 'write', path: 'topics/chat/{...}' };
@@ -221,6 +222,27 @@ describe('state replay', () => {
         })
       );
       await expect(space.syncState()).rejects.toThrow(ChainError);
+    });
+
+    it('detects a fork even when the local store has gaps', async () => {
+      const { owner, spaceId, server } = await setup();
+      for (const p of ['a', 'b', 'c']) await server.state.setJson(`profiles/${p}`, 1, owner);
+      const prunedStore = async () => {
+        const store = new InMemoryMessageStore();
+        await store.putMessages(spaceId, server.state.messages.slice(1)); // oldest pruned
+        return store;
+      };
+      const withStore = (localStore: InMemoryMessageStore) =>
+        new Space({ spaceId, keyPair: owner, symmetricRoot: new Uint8Array(32).fill(1), baseUrl: BASE_URL, fetch: server.fetch, localStore });
+
+      // An honest server: fine despite the gap
+      await withStore(await prunedStore()).syncState();
+
+      // The server replaces the third message
+      const store = await prunedStore();
+      server.state.messages = server.state.messages.slice(0, 2);
+      await server.state.setJson('profiles/other', 1, owner);
+      await expect(withStore(store).syncState()).rejects.toThrow(/seen earlier/);
     });
 
     it('requires timestamps to increase', async () => {

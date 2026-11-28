@@ -243,6 +243,8 @@ export class Space {
 
   private async _syncState(): Promise<StateReplay> {
     const PAGE = 1000;
+    // The newest state message this client has stored, before anything new is added
+    const cachedHead = this.localStore ? await this.localStore.getLatestMessage(this.spaceId, 'state') : null;
     let replay = this.stateReplay;
     if (replay === null) {
       replay = new StateReplay(this.spaceId);
@@ -272,7 +274,24 @@ export class Space {
       if (batch.length > 0 && this.localStore) {
         await this.localStore.putMessages(this.spaceId, batch);
       }
-      if (batch.length < PAGE) return replay;
+      if (batch.length < PAGE) {
+        this.checkCachedStateHead(replay, cachedHead);
+        return replay;
+      }
+    }
+  }
+
+  /**
+   * The newest state message this client had stored must be in the verified
+   * chain. Catches a server that dropped or rewrote the end of the chain, even
+   * when the local store has gaps and the replay had to start from the server.
+   */
+  private checkCachedStateHead(replay: StateReplay, cached: Message | null): void {
+    if (cached && !replay.contains(cached.message_hash)) {
+      throw new ChainError(
+        `State message ${cached.message_hash}, seen earlier, isn't in the server's state chain: ` +
+          'the chain has forked or been rolled back'
+      );
     }
   }
 

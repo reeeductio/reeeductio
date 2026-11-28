@@ -268,6 +268,10 @@ class Space:
             SignatureError: If a state message's signature is invalid
             UnauthorizedWriteError: If a state change wasn't allowed
         """
+        # The newest state message this client has stored, before anything new is added
+        cached_head = (
+            self._local_store.get_latest_message(self.space_id, "state") if self._local_store is not None else None
+        )
         replay = self._state_replay
         if replay is None:
             replay = StateReplay(self.space_id)
@@ -286,7 +290,21 @@ class Space:
             if batch and self._local_store is not None:
                 self._local_store.put_messages(self.space_id, batch)
             if len(batch) < self._STATE_PAGE:
+                self._check_cached_state_head(replay, cached_head)
                 return replay
+
+    def _check_cached_state_head(self, replay: StateReplay, cached: Message | None) -> None:
+        """
+        The newest state message this client had stored must be in the verified chain.
+
+        Catches a server that dropped or rewrote the end of the chain, even when
+        the local store has gaps and the replay had to start from the server.
+        """
+        if cached is not None and not replay.contains(cached.message_hash):
+            raise ChainError(
+                f"State message {cached.message_hash}, seen earlier, isn't in the server's state chain: "
+                "the chain has forked or been rolled back"
+            )
 
     def _verified_state(self, path: str) -> Message:
         msg = self.sync_state().get(path)
@@ -2743,6 +2761,10 @@ class AsyncSpace:
 
     async def sync_state(self) -> StateReplay:
         """Async version of Space.sync_state: bring the verified state up to date."""
+        # The newest state message this client has stored, before anything new is added
+        cached_head = (
+            self._local_store.get_latest_message(self.space_id, "state") if self._local_store is not None else None
+        )
         replay = self._state_replay
         if replay is None:
             replay = StateReplay(self.space_id)
@@ -2761,7 +2783,21 @@ class AsyncSpace:
             if batch and self._local_store is not None:
                 self._local_store.put_messages(self.space_id, batch)
             if len(batch) < self._STATE_PAGE:
+                self._check_cached_state_head(replay, cached_head)
                 return replay
+
+    def _check_cached_state_head(self, replay: StateReplay, cached: Message | None) -> None:
+        """
+        The newest state message this client had stored must be in the verified chain.
+
+        Catches a server that dropped or rewrote the end of the chain, even when
+        the local store has gaps and the replay had to start from the server.
+        """
+        if cached is not None and not replay.contains(cached.message_hash):
+            raise ChainError(
+                f"State message {cached.message_hash}, seen earlier, isn't in the server's state chain: "
+                "the chain has forked or been rolled back"
+            )
 
     async def _verified_state(self, path: str) -> Message:
         msg = (await self.sync_state()).get(path)

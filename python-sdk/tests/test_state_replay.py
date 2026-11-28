@@ -387,3 +387,52 @@ def test_known_limit_backdated_data_from_removed_member_accepted(data_server, ow
     alice_space = make_data_space(data_server, alice, space_id=sid)
     kvdata.set_data(alice_space.client, sid, "notes/a", b"x", uid(alice), alice.private_key, state_head=old_head)
     assert make_data_space(data_server, owner, space_id=sid).get_plaintext_data("notes/a") == b"x"
+
+
+def _pruned_store(tmp_path, owner, messages):
+    """A local store holding only some state messages, as if the oldest were deleted."""
+    store = LocalMessageStore(tmp_path / "pruned.db")
+    store.put_messages(owner.to_space_id(), messages)
+    return store
+
+
+def test_fork_detected_with_gaps_in_the_local_store(server, owner, tmp_path):
+    """The cache can't seed the replay, but its newest message must still be in the server's chain."""
+    sid = owner.to_space_id()
+    seen = StateChain(sid)
+    for p in ("a", "b", "c"):
+        seen.set_json(f"profiles/{p}", 1, owner)
+    store = _pruned_store(tmp_path, owner, seen.messages[1:])  # oldest pruned
+
+    rewritten = StateChain(sid)
+    rewritten.messages = seen.messages[:2]
+    rewritten.add("profiles/other", b"1", owner)  # replaces the third message
+    server.routes["topics/state/messages"] = rewritten
+    with pytest.raises(ChainError, match="seen earlier"):
+        make_space(server, owner, local_store=store).sync_state()
+
+
+def test_gaps_in_the_local_store_are_fine_with_an_honest_server(server, owner, tmp_path):
+    state = StateChain(owner.to_space_id())
+    for p in ("a", "b", "c"):
+        state.set_json(f"profiles/{p}", 1, owner)
+    store = _pruned_store(tmp_path, owner, state.messages[1:])
+    server.routes["topics/state/messages"] = state
+    assert make_space(server, owner, local_store=store).sync_state().head == state.messages[-1].message_hash
+
+
+@pytest.mark.asyncio
+async def test_async_fork_detected_with_gaps_in_the_local_store(server, owner, tmp_path):
+    from reeeductio.client import AsyncSpace
+
+    sid = owner.to_space_id()
+    seen = StateChain(sid)
+    for p in ("a", "b", "c"):
+        seen.set_json(f"profiles/{p}", 1, owner)
+    store = _pruned_store(tmp_path, owner, seen.messages[1:])
+    rewritten = StateChain(sid)
+    rewritten.messages = seen.messages[:2]
+    rewritten.add("profiles/other", b"1", owner)
+    server.routes["topics/state/messages"] = rewritten
+    with pytest.raises(ChainError, match="seen earlier"):
+        await make_space(server, owner, cls=AsyncSpace, local_store=store).sync_state()
