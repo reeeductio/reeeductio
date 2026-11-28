@@ -26,7 +26,10 @@ class FakeDataServer:
     """Fake of GET/PUT /spaces/{id}/data/{path}, storing entries as the backend does."""
 
     def __init__(self):
+        from .test_message_verification import StateChain  # noqa: F401  (type of self.state)
+
         self.entries: dict[tuple[str, str], dict] = {}  # (space_id, path) -> KVData body
+        self.state = None  # StateChain served at topics/state/messages, if any
         # (space_id, path) requested -> (space_id, path) actually served
         self.redirects: dict[tuple[str, str], tuple[str, str]] = {}
         # (space_id, path) -> {field: value} overrides applied to the served entry
@@ -35,8 +38,12 @@ class FakeDataServer:
     def handler(self, request: httpx.Request) -> httpx.Response:
         parts = request.url.path.strip("/").split("/", 3)
         if parts[2] == "topics" and request.method == "GET":
-            # State head lookup before a write: this fake has no state, so the head is null
-            return httpx.Response(200, json={"messages": [], "has_more": False})
+            import dataclasses
+
+            from .test_message_verification import select_messages
+
+            msgs = select_messages(self.state.messages if self.state else [], request.url.params)
+            return httpx.Response(200, json={"messages": [dataclasses.asdict(m) for m in msgs], "has_more": False})
         assert parts[0] == "spaces" and parts[2] == "data", request.url.path
         key = (parts[1], parts[3])
 
@@ -91,6 +98,19 @@ def make_space(server, keypair, *, space_id, cls=Space, user_symmetric_key=None)
 @pytest.fixture
 def space(server, owner):
     return make_space(server, owner, space_id=owner.to_space_id())
+
+
+DATA_WRITE = {"op": "write", "path": "data/{...}"}
+
+
+def add_members(server, owner, *keypairs, caps=None):
+    """Owner (the admin) adds each keypair to the space, with data write rights by default."""
+    from .test_message_verification import StateChain
+
+    if server.state is None:
+        server.state = StateChain(owner.to_space_id())
+    for kp in keypairs:
+        server.state.register(owner, kp, {"data": DATA_WRITE} if caps is None else caps)
 
 
 # ------------------------------------------------------------------
@@ -170,13 +190,26 @@ def test_tampered_entry_rejected(space, server, field, value):
         space.get_plaintext_data("profiles/alice")
 
 
-def test_resigned_by_another_key_rejected(space, server):
-    """A different member re-signing the value is caught when the signer is pinned."""
+def test_resigned_by_non_member_rejected(space, server):
+    """A key the server made up has a valid signature, but isn't a member."""
+    from reeeductio import UnauthorizedWriteError
+
     space.set_plaintext_data("profiles/alice", b"hello")
-    mallory = make_space(server, generate_keypair(), space_id=space.space_id)
+    made_up = make_space(server, generate_keypair(), space_id=space.space_id)
+    made_up.set_plaintext_data("profiles/alice", b"evil")
+
+    with pytest.raises(UnauthorizedWriteError):
+        space.get_plaintext_data("profiles/alice")
+
+
+def test_resigned_by_another_member_caught_when_signer_pinned(space, server, owner):
+    """A member allowed to write the path passes authorization; expected_signer catches them."""
+    space.set_plaintext_data("profiles/alice", b"hello")
+    mallory_kp = generate_keypair()
+    add_members(server, owner, mallory_kp)
+    mallory = make_space(server, mallory_kp, space_id=space.space_id)
     mallory.set_plaintext_data("profiles/alice", b"evil")
 
-    # Signature is valid for this path, so only expected_signer catches it
     assert space.get_plaintext_data("profiles/alice") == b"evil"
     with pytest.raises(SignatureError):
         space.get_plaintext_data("profiles/alice", expected_signer=space.member_id)
@@ -184,13 +217,14 @@ def test_resigned_by_another_key_rejected(space, server):
 
 def test_user_private_data_must_be_signed_by_self(server, owner):
     user_key = b"\x02" * 32
-    alice_kp = generate_keypair()
+    alice_kp, mallory_kp = generate_keypair(), generate_keypair()
+    add_members(server, owner, alice_kp, mallory_kp)
     alice = make_space(server, alice_kp, space_id=owner.to_space_id(), user_symmetric_key=user_key)
     alice.set_encrypted_user_data("notes", b"alice's notes")
     assert alice.get_encrypted_user_data("notes") == b"alice's notes"
 
-    # Someone else writes into alice's namespace with a valid signature for that path
-    mallory = make_space(server, generate_keypair(), space_id=owner.to_space_id())
+    # Another member, allowed to write there, writes into alice's namespace
+    mallory = make_space(server, mallory_kp, space_id=owner.to_space_id())
     mallory.set_plaintext_data(f"user/{alice.member_id}/notes", b"overwritten")
 
     with pytest.raises(SignatureError):
@@ -198,7 +232,9 @@ def test_user_private_data_must_be_signed_by_self(server, owner):
 
 
 def test_user_private_entries_swapped_within_namespace_rejected(server, owner):
-    alice = make_space(server, generate_keypair(), space_id=owner.to_space_id(), user_symmetric_key=b"\x02" * 32)
+    alice_kp = generate_keypair()
+    add_members(server, owner, alice_kp)
+    alice = make_space(server, alice_kp, space_id=owner.to_space_id(), user_symmetric_key=b"\x02" * 32)
     alice.set_encrypted_user_data("notes", b"notes")
     alice.set_encrypted_user_data("password-hint", b"hint")
     sid, me = alice.space_id, alice.member_id
@@ -237,13 +273,15 @@ async def test_async_plaintext_expected_signer(server, owner):
 
 @pytest.mark.asyncio
 async def test_async_user_private_data_must_be_signed_by_self(server, owner):
+    alice_kp, mallory_kp = generate_keypair(), generate_keypair()
+    add_members(server, owner, alice_kp, mallory_kp)
     alice = make_space(
-        server, generate_keypair(), space_id=owner.to_space_id(), cls=AsyncSpace, user_symmetric_key=b"\x02" * 32
+        server, alice_kp, space_id=owner.to_space_id(), cls=AsyncSpace, user_symmetric_key=b"\x02" * 32
     )
     await alice.set_encrypted_user_data("notes", b"notes")
     assert await alice.get_encrypted_user_data("notes") == b"notes"
 
-    mallory = make_space(server, generate_keypair(), space_id=owner.to_space_id(), cls=AsyncSpace)
+    mallory = make_space(server, mallory_kp, space_id=owner.to_space_id(), cls=AsyncSpace)
     await mallory.set_plaintext_data(f"user/{alice.member_id}/notes", b"overwritten")
     with pytest.raises(SignatureError):
         await alice.get_encrypted_user_data("notes")

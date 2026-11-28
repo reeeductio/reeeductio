@@ -173,3 +173,57 @@ def test_timestamps_strictly_increase_along_a_chain(unique_space, admin):
         for i in range(20)
     ]
     assert all(b > a for a, b in zip(stamps, stamps[1:]))
+
+
+def test_capability_can_be_revoked_by_deleting_it(unique_space, admin):
+    admin_kp, admin_token = admin
+    user = make_keypair()
+    add_user(unique_space, admin_kp, admin_token, user, {"chat": CHAT_WRITE})
+    assert unique_space.check_permission(user["id"], "create", "topics/chat/messages/")
+
+    delete_space_state(unique_space, f"auth/users/{user['id']}/rights/chat", admin_token, admin_kp)
+
+    assert unique_space.authz.verify_chain_of_trust(unique_space.space_id, user["id"])
+    assert not unique_space.check_permission(user["id"], "create", "topics/chat/messages/")
+
+
+def test_role_can_be_revoked_by_deleting_the_grant(unique_space, admin):
+    admin_kp, admin_token = admin
+    user = make_keypair()
+    uid = user["id"]
+    add_user(unique_space, admin_kp, admin_token, user)
+    set_space_state(unique_space, "auth/roles/chatter/rights/chat", CHAT_WRITE, admin_token, admin_kp)
+    set_space_state(unique_space, f"auth/users/{uid}/roles/chatter", {"user_id": uid, "role_id": "chatter"},
+                    admin_token, admin_kp)
+    assert unique_space.check_permission(uid, "create", "topics/chat/messages/")
+
+    delete_space_state(unique_space, f"auth/users/{uid}/roles/chatter", admin_token, admin_kp)
+
+    assert not unique_space.check_permission(uid, "create", "topics/chat/messages/")
+
+
+def test_invitation_tool_can_grant_a_role_with_rights(unique_space, admin):
+    """A tool with create on .../roles/user can grant that role, whatever rights it carries"""
+    admin_kp, admin_token = admin
+    tool = make_keypair(tool=True)
+    tid = tool["id"]
+    set_space_state(unique_space, "auth/roles/user/rights/chat", CHAT_WRITE, admin_token, admin_kp)
+    set_space_state(unique_space, f"auth/tools/{tid}", {"tool_id": tid}, admin_token, admin_kp)
+    set_space_state(unique_space, f"auth/tools/{tid}/rights/add_users",
+                    {"op": "create", "path": "state/auth/users/{any}"}, admin_token, admin_kp)
+    set_space_state(unique_space, f"auth/tools/{tid}/rights/grant_user",
+                    {"op": "create", "path": "state/auth/users/{any}/roles/user"}, admin_token, admin_kp)
+
+    user = make_keypair()
+    uid = user["id"]
+    tool_token = authenticate_with_challenge(unique_space, tid, tool["private"])
+    set_space_state(unique_space, f"auth/users/{uid}", {"user_id": uid}, tool_token, tool)
+    set_space_state(unique_space, f"auth/users/{uid}/roles/user", {"user_id": uid, "role_id": "user"},
+                    tool_token, tool)
+    assert unique_space.check_permission(uid, "create", "topics/chat/messages/")
+
+    # ...but no other role
+    set_space_state(unique_space, "auth/roles/mod/rights/chat", CHAT_WRITE, admin_token, admin_kp)
+    with pytest.raises(ValueError):
+        set_space_state(unique_space, f"auth/users/{uid}/roles/mod", {"user_id": uid, "role_id": "mod"},
+                        tool_token, tool)

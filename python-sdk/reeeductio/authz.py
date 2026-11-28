@@ -1,0 +1,419 @@
+"""
+Client-side authorization rules, matching what the backend enforces.
+
+These functions answer "was this write allowed?" against a snapshot of a
+space's state (a StateView). The state replay (replay.py) uses them to check
+every state change against the state just before it, and to check message
+senders and data writers against the state at the time they wrote.
+
+They are ported from backend/authorization.py and backend/space.py, and must
+stay in step with them: an honest server applies the same rules on write, so
+anything these reject means the server misbehaved. Where the backend
+documents a rule it doesn't actually enforce, these follow what it enforces.
+
+Known gaps compared to the server:
+- Tool use limits are counted by the server across all topics; not checked.
+- For data, the client can't see earlier versions of an entry, so it can't
+  tell create from modify, or check must_be_owner on modify.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+from collections.abc import Iterable
+from typing import Any, Protocol
+
+from .crypto import Ed25519KeyPair, get_identifier_type
+from .models import Message
+
+_SEGMENT = re.compile(r"^[a-zA-Z0-9._-]+$")
+_WILDCARDS = {"{self}", "{any}", "{other}", "{...}"}
+_RESOURCE_TYPES = {"state", "data", "topics", "blobs"}
+
+
+class StateView(Protocol):
+    """State as of one point in the chain. Deleted paths are absent."""
+
+    def get(self, path: str) -> Message | None: ...
+
+    def list(self, prefix: str) -> list[Message]: ...
+
+
+# ------------------------------------------------------------------
+# Path validation (backend/path_validation.py)
+# ------------------------------------------------------------------
+
+
+def _valid_segment(segment: str, allow_wildcards: bool) -> bool:
+    if not segment:
+        return False
+    if segment in _WILDCARDS:
+        return allow_wildcards
+    if "{" in segment or "}" in segment:
+        return False
+    return _SEGMENT.match(segment) is not None
+
+
+def valid_user_path(path: str) -> bool:
+    normalized = path.strip("/")
+    if not normalized:
+        return False
+    return all(_valid_segment(seg, allow_wildcards=False) for seg in normalized.split("/"))
+
+
+def valid_capability_path(path: str) -> bool:
+    normalized = path.strip("/")
+    if not normalized:
+        return False
+    if normalized in ("{any}", "{...}"):
+        return True
+    parts = normalized.split("/", 1)
+    if parts[0] not in _RESOURCE_TYPES:
+        return False
+    subpath = parts[1] if len(parts) > 1 else ""
+    return all(seg == "" or _valid_segment(seg, allow_wildcards=True) for seg in subpath.split("/")) if subpath else True
+
+
+# ------------------------------------------------------------------
+# Identities
+# ------------------------------------------------------------------
+
+
+def _same_key(a: str, b: str) -> bool:
+    try:
+        return Ed25519KeyPair.from_typed_public_key(a) == Ed25519KeyPair.from_typed_public_key(b)
+    except Exception:
+        return False
+
+
+def is_admin(space_id: str, member_id: str) -> bool:
+    """The space admin's key is the space key."""
+    return _same_key(space_id, member_id)
+
+
+def _is_tool(member_id: str) -> bool:
+    try:
+        return get_identifier_type(member_id) == "TOOL"
+    except Exception:
+        return False
+
+
+def _registration_path(member_id: str) -> str:
+    return f"auth/tools/{member_id}" if _is_tool(member_id) else f"auth/users/{member_id}"
+
+
+def is_trusted(view: StateView, space_id: str, member_id: str) -> bool:
+    """
+    The admin, or a member with a current (not deleted) registration.
+
+    Every registration in the view was checked when it was written, so its
+    signer was trusted then. Removal doesn't cascade.
+    """
+    if is_admin(space_id, member_id):
+        return True
+    try:
+        Ed25519KeyPair.from_typed_public_key(member_id)
+    except Exception:
+        return False
+    return view.get(_registration_path(member_id)) is not None
+
+
+# ------------------------------------------------------------------
+# Capabilities
+# ------------------------------------------------------------------
+
+
+def _decode_json(msg: Message) -> Any:
+    return json.loads(base64.b64decode(msg.data))
+
+
+def _decode_all(messages: Iterable[Message]) -> list[dict]:
+    caps = []
+    for msg in messages:
+        try:
+            caps.append(_decode_json(msg))
+        except Exception:
+            continue  # The server skips entries it can't decode
+    return caps
+
+
+def _user_caps(view: StateView, space_id: str, user_id: str) -> list[dict]:
+    if not is_trusted(view, space_id, user_id):
+        return []
+    return _decode_all(view.list(f"auth/users/{user_id}/rights"))
+
+
+def _role_caps(view: StateView, space_id: str, user_id: str, at_time: int) -> list[dict]:
+    if not is_trusted(view, space_id, user_id):
+        return []
+    caps: list[dict] = []
+    for grant_msg in view.list(f"auth/users/{user_id}/roles/"):
+        try:
+            grant = _decode_json(grant_msg)
+            role_id = grant.get("role_id")
+            if not role_id:
+                continue
+            expires_at = grant.get("expires_at")
+            if expires_at and expires_at < at_time:
+                continue  # Expired as of the event
+            caps.extend(_decode_all(view.list(f"auth/roles/{role_id}/rights/")))
+        except Exception:
+            continue
+    return caps
+
+
+def _tool_caps(view: StateView, space_id: str, tool_id: str) -> list[dict]:
+    if not is_trusted(view, space_id, tool_id):
+        return []
+    return _decode_all(view.list(f"auth/tools/{tool_id}/rights/"))
+
+
+def path_matches(pattern: str, path: str, member_id: str | None = None) -> bool:
+    pattern = pattern.strip("/")
+    path = path.strip("/")
+    if pattern == "":
+        return True
+    pattern_parts = pattern.split("/")
+    path_parts = path.split("/")
+    has_rest = len(pattern_parts) > 0 and pattern_parts[-1] == "{...}"
+    if has_rest:
+        pattern_parts = pattern_parts[:-1]
+    if len(pattern_parts) > len(path_parts):
+        return False
+    for i, part in enumerate(pattern_parts):
+        if part == "{any}":
+            continue
+        if part == "{self}":
+            if member_id is None or path_parts[i] != member_id:
+                return False
+        elif part == "{other}":
+            if member_id is not None and path_parts[i] == member_id:
+                return False
+        elif part != path_parts[i]:
+            return False
+    if has_rest:
+        return True
+    return len(pattern_parts) == len(path_parts)
+
+
+def capability_grants(cap: dict, operation: str, resource_path: str, member_id: str | None) -> bool:
+    if not path_matches(cap["path"], resource_path, member_id):
+        return False
+    op = cap["op"]
+    if op == "write":
+        return operation in ("read", "create", "modify", "delete", "write")
+    return op == operation and op in ("create", "modify", "delete", "read")
+
+
+def _cap_with_ownership(
+    view: StateView, cap: dict, operation: str, resource_path: str, member_id: str, owner_unknown_ok: bool
+) -> bool:
+    if not capability_grants(cap, operation, resource_path, member_id):
+        return False
+    if not cap.get("must_be_owner", False) or operation == "create":
+        return True
+    normalized = resource_path.strip("/")
+    resource_type, _, subpath = normalized.partition("/")
+    if resource_type == "state":
+        entry = view.get(subpath)
+        return entry is not None and entry.sender == member_id
+    if resource_type in ("data", "blobs"):
+        # The client can't see who owned the earlier version
+        return owner_unknown_ok
+    return False
+
+
+def check_permission(
+    view: StateView,
+    space_id: str,
+    member_id: str,
+    operation: str,
+    resource_path: str,
+    at_time: int,
+    owner_unknown_ok: bool = False,
+) -> bool:
+    """Whether member_id may perform operation on resource_path, as of view and at_time."""
+    if _is_tool(member_id):
+        caps = _tool_caps(view, space_id, member_id)
+    else:
+        if is_admin(space_id, member_id):
+            return True
+        caps = _user_caps(view, space_id, member_id) + _role_caps(view, space_id, member_id, at_time)
+    return any(
+        _cap_with_ownership(view, cap, operation, resource_path, member_id, owner_unknown_ok) for cap in caps
+    )
+
+
+# ------------------------------------------------------------------
+# Grants (no privilege escalation)
+# ------------------------------------------------------------------
+
+
+def _wildcard_subsumes(granter_seg: str, requested_seg: str) -> bool:
+    if granter_seg == "{...}":
+        return True
+    if granter_seg == "{any}":
+        return requested_seg != "{...}"
+    return granter_seg == requested_seg
+
+
+def _path_covers(grant_path: str, req_path: str) -> bool:
+    if grant_path == req_path:
+        return True
+    grant_parts = grant_path.strip("/").split("/")
+    req_parts = req_path.strip("/").split("/")
+    if grant_parts and grant_parts[-1] == "{...}":
+        grant_parts = grant_parts[:-1]
+        if len(grant_parts) > len(req_parts):
+            return False
+        return all(_wildcard_subsumes(g, req_parts[i]) for i, g in enumerate(grant_parts))
+    if len(grant_parts) != len(req_parts):
+        return False
+    return all(_wildcard_subsumes(g, req_parts[i]) for i, g in enumerate(grant_parts))
+
+
+def _has_superset(granter_caps: list[dict], requested_caps: list[dict]) -> bool:
+    for req in requested_caps:
+        req_owner = req.get("must_be_owner", False)
+        found = False
+        for grant in granter_caps:
+            if not _path_covers(grant["path"], req["path"]):
+                continue
+            if not (grant["op"] == "write" or grant["op"] == req["op"]):
+                continue
+            if grant.get("must_be_owner", False) and not req_owner:
+                continue
+            found = True
+            break
+        if not found:
+            return False
+    return True
+
+
+def _is_capability_path(path: str) -> bool:
+    parts = path.strip("/").split("/")
+    return len(parts) >= 5 and parts[0] == "auth" and parts[1] in ("users", "roles", "tools") and parts[3] == "rights"
+
+
+def _is_role_grant_path(path: str) -> bool:
+    parts = path.strip("/").split("/")
+    return len(parts) >= 5 and parts[0] == "auth" and parts[1] == "users" and parts[3] == "roles"
+
+
+def _capability_grant_ok(view: StateView, space_id: str, path: str, cap: dict, granted_by: str) -> bool:
+    if not valid_capability_path(cap.get("path", "")):
+        return False
+    if len(path.strip("/").split("/")) < 3:
+        return False
+    if is_admin(space_id, granted_by):
+        return True
+    if _is_tool(granted_by):
+        return True  # Tools need only write permission on the path, checked separately
+    granter_caps = _user_caps(view, space_id, granted_by)
+    if not any(capability_grants(c, "create", "state/auth/users/{any}/rights/", granted_by) for c in granter_caps):
+        return False
+    return _has_superset(granter_caps, [cap])
+
+
+def _role_grant_ok(view: StateView, space_id: str, path: str, granted_by: str, at_time: int) -> bool:
+    parts = path.strip("/").split("/")
+    if len(parts) < 5:
+        return False
+    role_id = parts[4]
+    if is_admin(space_id, granted_by):
+        return True
+    if _is_tool(granted_by):
+        return True  # Limited by permission on the role path, checked separately
+    role_caps = _decode_all(view.list(f"auth/roles/{role_id}/rights/"))
+    if not role_caps:
+        return True
+    granter_caps = _user_caps(view, space_id, granted_by) + _role_caps(view, space_id, granted_by, at_time)
+    if not any(capability_grants(c, "create", "state/auth/users/{any}/roles/", granted_by) for c in granter_caps):
+        return False
+    return _has_superset(granter_caps, role_caps)
+
+
+# ------------------------------------------------------------------
+# Whole writes
+# ------------------------------------------------------------------
+
+
+def state_write_rejection(view: StateView, space_id: str, msg: Message) -> str | None:
+    """
+    Why a state message wasn't allowed against the state just before it, or None if it was.
+
+    Mirrors Space.post_message and Space._check_state_operation for the state topic.
+    """
+    try:
+        return _state_write_rejection(view, space_id, msg)
+    except Exception as e:
+        # The server fails the write on any error too
+        return f"invalid state write: {e}"
+
+
+def _state_write_rejection(view: StateView, space_id: str, msg: Message) -> str | None:
+    path, sender, data = msg.type, msg.sender, msg.data
+    at_time = msg.server_timestamp
+    if not valid_user_path(path):
+        return f"invalid state path {path!r}"
+
+    parts = path.strip("/").split("/")
+    # Member creation and every other write alike: the signer must be trusted
+    if not is_trusted(view, space_id, sender):
+        return f"{sender} isn't a trusted member"
+
+    # A delete (empty data) revokes a grant, so it needs only delete permission
+    if data and _is_capability_path(path):
+        try:
+            cap = json.loads(base64.b64decode(data))
+        except Exception:
+            return f"capability at {path} isn't JSON"
+        if not _capability_grant_ok(view, space_id, path, cap, sender):
+            return f"invalid capability grant at {path}"
+
+    if data and _is_role_grant_path(path):
+        try:
+            grant = json.loads(base64.b64decode(data))
+        except Exception:
+            return f"role grant at {path} isn't JSON"
+        if grant.get("user_id") != parts[2] or grant.get("role_id") != parts[4]:
+            return f"role grant at {path} doesn't match its path"
+        if not _role_grant_ok(view, space_id, path, sender, at_time):
+            return f"invalid role grant at {path}"
+
+    if data:
+        operation = "modify" if view.get(path) is not None else "create"
+    else:
+        operation = "delete"
+    if not check_permission(view, space_id, sender, operation, f"state/{path}", at_time):
+        return f"{sender} has no {operation} permission on state/{path}"
+    return None
+
+
+def message_allowed(view: StateView, space_id: str, msg: Message) -> bool:
+    """Whether msg's sender could post to its topic, as of view."""
+    try:
+        return check_permission(
+            view, space_id, msg.sender, "create", f"topics/{msg.topic_id}/messages/", msg.server_timestamp
+        )
+    except Exception:
+        return False
+
+
+def data_write_allowed(view: StateView, space_id: str, path: str, signed_by: str, signed_at: int) -> bool:
+    """
+    Whether signed_by could write a data entry at path, as of view (the entry's state_head).
+
+    The client can't see earlier versions, so a write is accepted if it would
+    be allowed as either a create or a modify, with must_be_owner on modify
+    taken on trust.
+    """
+    try:
+        resource = f"data/{path}"
+        return check_permission(view, space_id, signed_by, "create", resource, signed_at) or check_permission(
+            view, space_id, signed_by, "modify", resource, signed_at, owner_unknown_ok=True
+        )
+    except Exception:
+        return False

@@ -840,6 +840,14 @@ class AuthorizationEngine:
         except Exception:
             return False
 
+        # Tools are limited by path instead: a tool with create on
+        # state/auth/users/{any}/roles/user can grant exactly that role. Their
+        # permission on the path is checked by the caller, as for capability
+        # grants. (Tools have no user rights, so a superset check would block
+        # every role that grants anything.)
+        if self._is_tool(granted_by):
+            return True
+
         # Load all capabilities in this role
         role_cap_prefix = f"auth/roles/{role_id}/rights/"
         role_cap_states = self.state_store.list_state(space_id, role_cap_prefix)

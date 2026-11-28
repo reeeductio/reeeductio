@@ -37,6 +37,18 @@ class SignatureError(ValidationError):
     pass
 
 
+class UnauthorizedWriteError(ReeeductioError):
+    """Raised when the server presents a write its signer wasn't allowed to make.
+
+    For example, a state change the state before it didn't allow, a message
+    from someone without permission to post to its topic, or a data entry
+    whose writer couldn't write that path as of its state head. An honest
+    server rejects these, so this means the server misbehaved.
+    """
+
+    pass
+
+
 class ChainError(ReeeductioError):
     """Raised for message hash chain problems: a conflicting write or a chain that fails validation."""
 

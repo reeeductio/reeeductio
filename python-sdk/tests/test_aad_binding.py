@@ -12,6 +12,7 @@ import base64
 import pytest
 from cryptography.exceptions import InvalidTag
 
+from reeeductio import UnauthorizedWriteError
 from reeeductio.crypto import data_aad, decrypt_aes_gcm, encrypt_aes_gcm, generate_keypair, message_aad
 
 from .test_chain_writes import FakeChainServer
@@ -19,7 +20,8 @@ from .test_chain_writes import make_space as make_chain_space
 from .test_data_verification import FakeDataServer
 from .test_data_verification import _patch_clients  # noqa: F401  (autouse fixture)
 from .test_data_verification import make_space as make_data_space
-from .test_message_verification import FakeServer, make_msg
+from .test_data_verification import add_members
+from .test_message_verification import FakeServer, StateChain, make_msg
 from .test_message_verification import make_space as make_msg_space
 
 
@@ -68,13 +70,19 @@ def test_swap_resigned_by_server_key_fails_to_decrypt(owner):
     server_key = make_data_space(server, generate_keypair(), space_id=space.space_id)
     server_key.set_plaintext_data("accounts/a", b_ciphertext)
 
-    with pytest.raises(InvalidTag):
+    # Caught twice over: the made-up key isn't a member (client-side authorization)...
+    with pytest.raises(UnauthorizedWriteError):
         space.get_encrypted_data("accounts/a")
+    # ...and the ciphertext doesn't decrypt as accounts/a from that key anyway
+    with pytest.raises(InvalidTag):
+        decrypt_aes_gcm(b_ciphertext, space.data_key, data_aad(space.space_id, "accounts/a", server_key.member_id))
 
 
 def test_user_private_data_round_trips_with_aad(owner):
     server = FakeDataServer()
-    alice = make_data_space(server, generate_keypair(), space_id=owner.to_space_id(), user_symmetric_key=b"\x02" * 32)
+    alice_kp = generate_keypair()
+    add_members(server, owner, alice_kp)
+    alice = make_data_space(server, alice_kp, space_id=owner.to_space_id(), user_symmetric_key=b"\x02" * 32)
     alice.set_encrypted_user_data("notes", b"notes")
     assert alice.get_encrypted_user_data("notes") == b"notes"
 
@@ -133,37 +141,32 @@ def _ciphertext(space, key, topic, msg_type, plaintext):
 def test_encrypted_state_honest_read(owner):
     server = FakeServer()
     space = make_msg_space(server, owner)
-    ct = _ciphertext(space, space.state_key, "state", "profiles/alice", b"alice")
-    server.routes["state/profiles/alice"] = make_msg(space.space_id, "state", "profiles/alice", None, ct, owner)
+    state = StateChain(space.space_id)
+    state.add("profiles/alice", _ciphertext(space, space.state_key, "state", "profiles/alice", b"alice"), owner)
+    server.routes["topics/state/messages"] = state
     assert space.get_encrypted_state("profiles/alice") == "alice"
 
 
-def test_state_moved_to_another_path_fails_to_decrypt(owner):
-    """Alice's ciphertext, re-signed by a server key as a valid state message at bob's path."""
+@pytest.mark.parametrize("target", ["profiles/bob", "profiles/alice"])
+def test_state_ciphertext_resent_by_server_key_is_caught(owner, target):
+    """Alice's ciphertext re-sent by a key the server made up, at another path or the same one.
+
+    The replay rejects it (the key isn't a member), and the ciphertext wouldn't
+    decrypt there anyway (the path and sender are bound into it).
+    """
     server = FakeServer()
     space = make_msg_space(server, owner)
     ct = _ciphertext(space, space.state_key, "state", "profiles/alice", b"alice")
-    server.routes["state/profiles/alice"] = make_msg(space.space_id, "state", "profiles/alice", None, ct, owner)
-    assert space.get_encrypted_state("profiles/alice") == "alice"
-    server.routes["state/profiles/bob"] = make_msg(
-        space.space_id, "state", "profiles/bob", None, ct, generate_keypair()
-    )
-    with pytest.raises(InvalidTag):
-        space.get_encrypted_state("profiles/bob")
+    made_up = generate_keypair()
+    state = StateChain(space.space_id)
+    state.add("profiles/alice", ct, owner)
+    state.add(target, ct, made_up)
+    server.routes["topics/state/messages"] = state
 
-
-def test_state_resigned_at_same_path_fails_to_decrypt(owner):
-    """Same path, but re-sent from a server key: the sender is in the AAD."""
-    server = FakeServer()
-    space = make_msg_space(server, owner)
-    ct = _ciphertext(space, space.state_key, "state", "profiles/alice", b"alice")
-    server.routes["state/profiles/alice"] = make_msg(space.space_id, "state", "profiles/alice", None, ct, owner)
-    assert space.get_encrypted_state("profiles/alice") == "alice"
-    server.routes["state/profiles/alice"] = make_msg(
-        space.space_id, "state", "profiles/alice", None, ct, generate_keypair()
-    )
+    with pytest.raises(UnauthorizedWriteError):
+        space.get_encrypted_state(target)
     with pytest.raises(InvalidTag):
-        space.get_encrypted_state("profiles/alice")
+        decrypt_aes_gcm(ct, space.state_key, message_aad(space.space_id, "state", target, made_up.to_user_id()))
 
 
 @pytest.mark.parametrize(

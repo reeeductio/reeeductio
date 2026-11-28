@@ -36,6 +36,7 @@ from .exceptions import (
     ReeeductioError,
     SignatureError,
     StreamError,
+    UnauthorizedWriteError,
     ValidationError,
 )
 from .opaque import (
@@ -116,6 +117,7 @@ __all__ = [
     "AuthorizationError",
     "ValidationError",
     "SignatureError",
+    "UnauthorizedWriteError",
     "ChainConflictError",
     "ChainError",
     "ConflictError",

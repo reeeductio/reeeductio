@@ -27,9 +27,11 @@ from reeeductio.models import Message
 BASE_URL = "http://fake-backend"
 
 
-def make_msg(space_id, topic_id, msg_type, prev_hash, data: bytes, keypair, *, ts=1000, signer=None) -> Message:
+def make_msg(
+    space_id, topic_id, msg_type, prev_hash, data: bytes, keypair, *, ts=1000, signer=None, as_tool=False
+) -> Message:
     """Build a message the way an honest client would, optionally signed by the wrong key."""
-    sender = keypair.to_user_id()
+    sender = keypair.to_tool_id() if as_tool else keypair.to_user_id()
     data_b64 = encode_base64(data)
     message_hash = compute_message_hash(space_id, topic_id, msg_type, prev_hash, data_b64, sender)
     signature = sign_data(decode_urlsafe_base64(message_hash), (signer or keypair).private_key)
@@ -54,6 +56,48 @@ def chain(space_id, topic_id, keypair, count, *, msg_type="chat.text", start_ts=
     return msgs
 
 
+def select_messages(msgs: list, params) -> list:
+    """Filter and order messages for a list query the way the backend does (from/to/limit)."""
+    def ts(m):
+        return m.server_timestamp if isinstance(m, Message) else m["server_timestamp"]
+
+    frm = int(params["from"]) if "from" in params else None
+    to = int(params["to"]) if "to" in params else None
+    limit = int(params.get("limit", 100))
+    if frm is not None and to is not None and frm > to:
+        sel = sorted((m for m in msgs if to <= ts(m) <= frm), key=ts, reverse=True)
+    else:
+        sel = sorted((m for m in msgs if (frm is None or ts(m) >= frm) and (to is None or ts(m) <= to)), key=ts)
+    return sel[:limit]
+
+
+class StateChain:
+    """Builds a valid state chain, signed message by message."""
+
+    def __init__(self, space_id: str):
+        self.space_id = space_id
+        self.messages: list[Message] = []
+
+    def add(self, path: str, data: bytes, signer, *, signed_by=None, as_tool=False) -> Message:
+        prev = self.messages[-1].message_hash if self.messages else None
+        ts = self.messages[-1].server_timestamp + 1 if self.messages else 100
+        msg = make_msg(self.space_id, "state", path, prev, data, signer, ts=ts, signer=signed_by, as_tool=as_tool)
+        self.messages.append(msg)
+        return msg
+
+    def set_json(self, path: str, value, signer, *, as_tool=False) -> Message:
+        import json as _json
+
+        return self.add(path, _json.dumps(value).encode(), signer, as_tool=as_tool)
+
+    def register(self, admin, member, caps: dict | None = None):
+        """Admin adds member, with optional {cap_id: capability} rights."""
+        mid = member.to_user_id()
+        self.set_json(f"auth/users/{mid}", {"user_id": mid}, admin)
+        for cap_id, cap in (caps or {}).items():
+            self.set_json(f"auth/users/{mid}/rights/{cap_id}", cap, admin)
+
+
 class FakeServer:
     """Serves whatever messages the test puts in `routes`, keyed by URL path after /spaces/{id}/."""
 
@@ -67,7 +111,10 @@ class FakeServer:
         if route not in self.routes:
             return httpx.Response(404, json={"error": "not found"})
         body = self.routes[route]
+        if isinstance(body, StateChain):
+            body = body.messages
         if isinstance(body, list):
+            body = select_messages(body, request.url.params)
             body = {"messages": [dataclasses.asdict(m) if isinstance(m, Message) else m for m in body]}
         elif isinstance(body, Message):
             body = dataclasses.asdict(body)
@@ -127,25 +174,31 @@ def test_honest_messages_and_state_verify(space, server, owner):
     msgs = chain(sid, "chat", owner, 3)
     server.routes["topics/chat/messages"] = msgs
     server.routes[f"topics/chat/messages/{msgs[1].message_hash}"] = msgs[1]
-    state_msg = make_msg(sid, "state", "profiles/alice", None, b"hello", owner)
-    server.routes["state/profiles/alice"] = state_msg
-    server.routes["state"] = [state_msg]
+    state = StateChain(sid)
+    state.set_json("profiles/alice", "hello", owner)
+    server.routes["topics/state/messages"] = state
+    server.routes["state"] = state.messages
 
     assert [m.message_hash for m in space.get_messages("chat", use_cache=False)] == [m.message_hash for m in msgs]
     assert space.get_message("chat", msgs[1].message_hash, use_cache=False).message_hash == msgs[1].message_hash
-    assert space.get_plaintext_state("profiles/alice") == "hello"
+    assert space.get_plaintext_state("profiles/alice") == '"hello"'
     assert len(space.get_state_history()) == 1
 
 
 def test_state_delete_with_empty_data_verifies(space, server, owner):
     """Empty data means delete; it's hashed like any other value, not skipped."""
-    delete = make_msg(space.space_id, "state", "auth/users/U_x", None, b"", owner)
-    assert delete.data == ""
-    server.routes["state/auth/users/U_x"] = delete
-    server.routes["state"] = [delete]
+    from reeeductio import NotFoundError
 
-    assert space.get_plaintext_state("auth/users/U_x") == ""
-    assert space.get_state_history()[0].data == ""
+    state = StateChain(space.space_id)
+    state.set_json("profiles/x", {"v": 1}, owner)
+    delete = state.add("profiles/x", b"", owner)
+    assert delete.data == ""
+    server.routes["topics/state/messages"] = state
+    server.routes["state"] = state.messages
+
+    with pytest.raises(NotFoundError):
+        space.get_plaintext_state("profiles/x")
+    assert space.get_state_history()[-1].data == ""
 
 
 # ------------------------------------------------------------------
@@ -181,7 +234,7 @@ def test_get_message_rejects_bad_signature(space, server, bad_sig_msgs):
 
 
 def test_get_state_rejects_bad_signature(space, server, bad_sig_msgs):
-    server.routes["state/profiles/alice"] = bad_sig_msgs["state"]
+    server.routes["topics/state/messages"] = [bad_sig_msgs["state"]]
     with pytest.raises(SignatureError):
         space.get_plaintext_state("profiles/alice")
 
@@ -233,19 +286,6 @@ def test_get_message_rejects_different_message(space, server, owner):
     server.routes[f"topics/chat/messages/{msgs[0].message_hash}"] = msgs[1]
     with pytest.raises(ChainError):
         space.get_message("chat", msgs[0].message_hash, use_cache=False)
-
-
-def test_get_state_rejects_other_path(space, server, owner):
-    """The swap attack, for state: alice's value served for bob's path."""
-    server.routes["state/profiles/bob"] = make_msg(space.space_id, "state", "profiles/alice", None, b"a", owner)
-    with pytest.raises(ChainError):
-        space.get_plaintext_state("profiles/bob")
-
-
-def test_get_state_rejects_message_from_other_topic(space, server, owner):
-    server.routes["state/profiles/alice"] = make_msg(space.space_id, "chat", "profiles/alice", None, b"a", owner)
-    with pytest.raises(ChainError):
-        space.get_plaintext_state("profiles/alice")
 
 
 def test_state_history_rejects_non_state_messages(space, server, owner):
@@ -316,11 +356,15 @@ async def test_async_get_messages_rejects_bad_signature(server, owner, bad_sig_m
 
 
 @pytest.mark.asyncio
-async def test_async_get_state_rejects_other_path(server, owner):
+async def test_async_get_state_rejects_non_member_write(server, owner):
+    from reeeductio import UnauthorizedWriteError
+
     space = make_space(server, owner, cls=AsyncSpace)
-    server.routes["state/profiles/bob"] = make_msg(space.space_id, "state", "profiles/alice", None, b"a", owner)
-    with pytest.raises(ChainError):
-        await space.get_plaintext_state("profiles/bob")
+    state = StateChain(space.space_id)
+    state.set_json("profiles/alice", "a", generate_keypair())  # never added to the space
+    server.routes["topics/state/messages"] = state
+    with pytest.raises(UnauthorizedWriteError):
+        await space.get_plaintext_state("profiles/alice")
 
 
 @pytest.mark.asyncio

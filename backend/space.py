@@ -404,8 +404,10 @@ class Space:
             if not self.authz.verify_chain_of_trust(self.space_id, signed_by):
                 raise ValueError(f"Signer {signed_by} has invalid chain of trust")
 
-        # For capability paths, validate capability structure
-        if self.is_capability_path(path):
+        # For capability paths, validate capability structure. A delete (empty
+        # data) revokes a grant rather than making one, so it needs only
+        # delete permission on the path, checked by the caller.
+        if data and self.is_capability_path(path):
             print("State operation is capability path")
             # Decode and validate capability
             import base64
@@ -424,8 +426,8 @@ class Space:
         else:
             print("State operation is not capability grant")
 
-        # For role grant paths, validate role grant structure
-        if self.authz.is_role_grant_path(path):
+        # For role grant paths, validate role grant structure (deletes revoke; see above)
+        if data and self.authz.is_role_grant_path(path):
             # Decode and validate role grant
             import base64
             import json

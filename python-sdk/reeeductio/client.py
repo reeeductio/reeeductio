@@ -36,6 +36,7 @@ from .crypto import (
 from .exceptions import AuthenticationError, ChainConflictError, ChainError, NotFoundError, StreamError, ValidationError
 from .messages import validate_message_chain_with_anchor, verify_message
 from .local_store import LocalMessageStore
+from .replay import StateReplay, authorize_data_entry, authorize_message
 from .models import BlobCreated, EncryptedBlobCreated, DataEntry, Message, MessageCreated
 
 
@@ -192,6 +193,8 @@ class Space:
         )
 
         self._client: httpx.Client | None = None
+        # Verified state, replayed from the start of the state chain (see sync_state)
+        self._state_replay: StateReplay | None = None
 
     def __enter__(self):
         """Context manager entry."""
@@ -244,20 +247,68 @@ class Space:
     # State Management
     # ============================================================
     
+    # Messages fetched per request while replaying the state chain
+    _STATE_PAGE = 1000
+
+    def sync_state(self) -> StateReplay:
+        """
+        Bring the verified state up to date with the server.
+
+        The first call replays the state chain from its start (or from the
+        local store, if there is one), checking every state change against
+        the state just before it. Later calls fetch and check only new
+        messages. A server whose chain no longer extends what this client has
+        already seen is caught here (fork or rollback).
+
+        Returns:
+            The verified state replay
+
+        Raises:
+            ChainError: If the chain forks, rolls back or fails hash checks
+            SignatureError: If a state message's signature is invalid
+            UnauthorizedWriteError: If a state change wasn't allowed
+        """
+        replay = self._state_replay
+        if replay is None:
+            replay = StateReplay(self.space_id)
+            if self._local_store is not None:
+                for msg in self._local_store.get_messages(self.space_id, "state", 0, None, limit=2**31 - 1):
+                    if msg.prev_hash != replay.head:
+                        break  # A gap in the cache; fetch the rest from the server
+                    replay.apply(msg)
+            self._state_replay = replay
+        while True:
+            start = replay.head_timestamp + 1 if replay.head_timestamp is not None else 0
+            batch = self._fetch_messages_from_server("state", start, None, self._STATE_PAGE)
+            batch.sort(key=lambda m: m.server_timestamp)
+            for msg in batch:
+                replay.apply(msg)
+            if batch and self._local_store is not None:
+                self._local_store.put_messages(self.space_id, batch)
+            if len(batch) < self._STATE_PAGE:
+                return replay
+
+    def _verified_state(self, path: str) -> Message:
+        msg = self.sync_state().get(path)
+        if msg is None:
+            raise NotFoundError(f"No state found at path: {path}")
+        return msg
+
     def get_plaintext_state(self, path: str) -> str:
         """
-        Get current state value at path.
+        Get current state value at path, from verified state (see sync_state).
 
         Args:
             path: State path (e.g., "auth/users/U_abc123", "profiles/alice")
 
         Returns:
-            Message containing the current state at this path
+            The value as a string
 
         Raises:
-            NotFoundError: If no state exists at this path
+            NotFoundError: If there's no value at this path (never set, or deleted)
+            ChainError, SignatureError, UnauthorizedWriteError: If the state chain fails verification
         """
-        message = state.get_state(self.client, self.space_id, path)
+        message = self._verified_state(path)
         return base64.b64decode(message.data).decode("utf-8")
     
     def get_encrypted_state(self, path: str, key: bytes | None = None) -> str:
@@ -275,17 +326,14 @@ class Space:
             Decrypted plaintext string
 
         Raises:
-            NotFoundError: If no state exists at this path
+            NotFoundError: If there's no value at this path (never set, or deleted)
+            ChainError, SignatureError, UnauthorizedWriteError: If the state chain fails verification
             ValueError: If decryption fails (invalid format)
         """
-        message = state.get_state(self.client, self.space_id, path)
-
-        encrypted_b64 = message.data
-        if len(encrypted_b64) == 0:
-            return ""
+        message = self._verified_state(path)
 
         # Base64 decode
-        encrypted_bytes = base64.b64decode(encrypted_b64)
+        encrypted_bytes = base64.b64decode(message.data)
 
         # Decrypt using provided key or fall back to state key
         plaintext_bytes = decrypt_aes_gcm(
@@ -383,9 +431,7 @@ class Space:
 
     def _chain_head(self, topic_id: str) -> str | None:
         """Fetch a topic's current head hash from the server, bypassing the local cache."""
-        msgs = self.get_messages(
-            topic_id, from_timestamp=_CHAIN_HEAD_FROM, to_timestamp=0, limit=1, use_cache=False
-        )
+        msgs = self._fetch_messages_from_server(topic_id, _CHAIN_HEAD_FROM, 0, 1)
         return msgs[0].message_hash if msgs else None
 
     def _write_to_chain(self, topic_id: str, prev_hash: PrevHash, write: Callable[[str | None], _T]) -> _T:
@@ -428,19 +474,63 @@ class Space:
         Returns:
             List of state change messages
         """
-        return state.get_state_history(
+        msgs = state.get_state_history(
             self.client,
             self.space_id,
             from_timestamp,
             to_timestamp,
             limit,
         )
+        if msgs:
+            replay = self.sync_state()
+            for msg in msgs:
+                authorize_message(replay, msg)
+        return msgs
 
     # ============================================================
     # Message Management
     # ============================================================
 
     def get_messages(
+        self,
+        topic_id: str,
+        from_timestamp: int | None = None,
+        to_timestamp: int | None = None,
+        limit: int = 100,
+        use_cache: bool = True,
+        validate_chain: bool = True,
+    ) -> list[Message]:
+        """
+        Get messages from a topic, verified and authorized.
+
+        Each message's hash and signature are checked, and its sender must
+        have been allowed to post to the topic as of its timestamp, according
+        to the verified state (see sync_state). State messages must be part of
+        the verified state chain.
+
+        Args:
+            topic_id: Topic identifier
+            from_timestamp: Optional start timestamp (milliseconds)
+            to_timestamp: Optional end timestamp (milliseconds)
+            limit: Maximum number of messages to return
+            use_cache: Whether to use local cache (default True)
+            validate_chain: Whether to check that messages link into a chain (default True)
+
+        Raises:
+            ChainError: If chain validation fails, or a message's hash or topic is wrong
+            SignatureError: If a message's signature is invalid
+            UnauthorizedWriteError: If a message's sender wasn't allowed to post it
+        """
+        msgs = self._get_messages_unauthorized(
+            topic_id, from_timestamp, to_timestamp, limit, use_cache, validate_chain
+        )
+        if msgs:
+            replay = self.sync_state()
+            for msg in msgs:
+                authorize_message(replay, msg)
+        return msgs
+
+    def _get_messages_unauthorized(
         self,
         topic_id: str,
         from_timestamp: int | None = None,
@@ -676,6 +766,7 @@ class Space:
         if use_cache and self._local_store is not None:
             cached = self._local_store.get_message(self.space_id, topic_id, message_hash)
             if cached is not None:
+                authorize_message(self.sync_state(), cached)
                 return cached
 
         # Fetch from server
@@ -691,6 +782,7 @@ class Space:
             raise ValidationError(f"Failed to get message: {e}") from e
 
         verify_message(self.space_id, message, topic_id=topic_id, message_hash=message_hash)
+        authorize_message(self.sync_state(), message)
 
         # Cache the message, now that it's verified
         if use_cache and self._local_store is not None:
@@ -888,8 +980,10 @@ class Space:
         Raises:
             NotFoundError: If no data exists at this path
             SignatureError: If the signature does not verify, or the signer is not expected_signer
+            UnauthorizedWriteError: If the writer couldn't write this path as of the entry's state head
         """
         entry = kvdata.get_data(self.client, self.space_id, path, expected_signer)
+        authorize_data_entry(self.sync_state(), path, entry.signed_by, entry.signed_at, entry.state_head)
 
         # Data is stored as base64-encoded
         return base64.b64decode(entry.data)
@@ -920,6 +1014,7 @@ class Space:
             cryptography.exceptions.InvalidTag: If decryption fails (wrong key or corrupted data)
         """
         entry = kvdata.get_data(self.client, self.space_id, path, expected_signer)
+        authorize_data_entry(self.sync_state(), path, entry.signed_by, entry.signed_at, entry.state_head)
 
         # Base64 decode
         encrypted_bytes = base64.b64decode(entry.data)
@@ -2171,6 +2266,8 @@ class AsyncSpace:
         )
 
         self._client: httpx.AsyncClient | None = None
+        # Verified state, replayed from the start of the state chain (see sync_state)
+        self._state_replay: StateReplay | None = None
 
     async def __aenter__(self):
         """Async context manager entry."""
@@ -2328,6 +2425,7 @@ class AsyncSpace:
             if "message_hash" in data:
                 msg = Message(**data)
                 verify_message(self.space_id, msg)
+                authorize_message(await self.sync_state(), msg)
                 yield msg
 
     # ============================================================
@@ -2335,6 +2433,25 @@ class AsyncSpace:
     # ============================================================
 
     async def get_messages(
+        self,
+        topic_id: str,
+        from_timestamp: int | None = None,
+        to_timestamp: int | None = None,
+        limit: int = 100,
+        use_cache: bool = True,
+        validate_chain: bool = True,
+    ) -> list[Message]:
+        """Async version of Space.get_messages: messages verified and authorized against verified state."""
+        msgs = await self._get_messages_unauthorized(
+            topic_id, from_timestamp, to_timestamp, limit, use_cache, validate_chain
+        )
+        if msgs:
+            replay = await self.sync_state()
+            for msg in msgs:
+                authorize_message(replay, msg)
+        return msgs
+
+    async def _get_messages_unauthorized(
         self,
         topic_id: str,
         from_timestamp: int | None = None,
@@ -2621,18 +2738,45 @@ class AsyncSpace:
     # Async State Operations
     # ============================================================
 
+    # Messages fetched per request while replaying the state chain
+    _STATE_PAGE = 1000
+
+    async def sync_state(self) -> StateReplay:
+        """Async version of Space.sync_state: bring the verified state up to date."""
+        replay = self._state_replay
+        if replay is None:
+            replay = StateReplay(self.space_id)
+            if self._local_store is not None:
+                for msg in self._local_store.get_messages(self.space_id, "state", 0, None, limit=2**31 - 1):
+                    if msg.prev_hash != replay.head:
+                        break  # A gap in the cache; fetch the rest from the server
+                    replay.apply(msg)
+            self._state_replay = replay
+        while True:
+            start = replay.head_timestamp + 1 if replay.head_timestamp is not None else 0
+            batch = await self._fetch_messages_from_server("state", start, None, self._STATE_PAGE)
+            batch.sort(key=lambda m: m.server_timestamp)
+            for msg in batch:
+                replay.apply(msg)
+            if batch and self._local_store is not None:
+                self._local_store.put_messages(self.space_id, batch)
+            if len(batch) < self._STATE_PAGE:
+                return replay
+
+    async def _verified_state(self, path: str) -> Message:
+        msg = (await self.sync_state()).get(path)
+        if msg is None:
+            raise NotFoundError(f"No state found at path: {path}")
+        return msg
+
     async def get_plaintext_state(self, path: str) -> str:
         """
-        Get current state value at path.
+        Get current state value at path, from verified state (see sync_state).
 
-        Args:
-            path: State path
-
-        Returns:
-            Plaintext state data
+        Raises:
+            NotFoundError: If there's no value at this path (never set, or deleted)
         """
-        client = await self.get_client()
-        message = await state.get_state_async(client, self.space_id, path)
+        message = await self._verified_state(path)
         return base64.b64decode(message.data).decode("utf-8")
 
     async def get_encrypted_state(self, path: str, key: bytes | None = None) -> str:
@@ -2646,14 +2790,8 @@ class AsyncSpace:
         Returns:
             Decrypted plaintext string
         """
-        client = await self.get_client()
-        message = await state.get_state_async(client, self.space_id, path)
-
-        encrypted_b64 = message.data
-        if len(encrypted_b64) == 0:
-            return ""
-
-        encrypted_bytes = base64.b64decode(encrypted_b64)
+        message = await self._verified_state(path)
+        encrypted_bytes = base64.b64decode(message.data)
         plaintext_bytes = decrypt_aes_gcm(
             encrypted_bytes,
             key if key is not None else self.state_key,
@@ -2720,9 +2858,7 @@ class AsyncSpace:
 
     async def _chain_head(self, topic_id: str) -> str | None:
         """Fetch a topic's current head hash from the server, bypassing the local cache."""
-        msgs = await self.get_messages(
-            topic_id, from_timestamp=_CHAIN_HEAD_FROM, to_timestamp=0, limit=1, use_cache=False
-        )
+        msgs = await self._fetch_messages_from_server(topic_id, _CHAIN_HEAD_FROM, 0, 1)
         return msgs[0].message_hash if msgs else None
 
     async def _write_to_chain(
@@ -2760,9 +2896,14 @@ class AsyncSpace:
             List of state change messages
         """
         client = await self.get_client()
-        return await state.get_state_history_async(
+        msgs = await state.get_state_history_async(
             client, self.space_id, from_timestamp, to_timestamp, limit
         )
+        if msgs:
+            replay = await self.sync_state()
+            for msg in msgs:
+                authorize_message(replay, msg)
+        return msgs
 
     # ============================================================
     # Async Blob Operations
@@ -2829,6 +2970,7 @@ class AsyncSpace:
         """
         client = await self.get_client()
         entry = await kvdata.get_data_async(client, self.space_id, path, expected_signer)
+        authorize_data_entry(await self.sync_state(), path, entry.signed_by, entry.signed_at, entry.state_head)
         return base64.b64decode(entry.data)
 
     async def get_encrypted_data(
@@ -2851,6 +2993,7 @@ class AsyncSpace:
         """
         client = await self.get_client()
         entry = await kvdata.get_data_async(client, self.space_id, path, expected_signer)
+        authorize_data_entry(await self.sync_state(), path, entry.signed_by, entry.signed_at, entry.state_head)
         encrypted_bytes = base64.b64decode(entry.data)
         return decrypt_aes_gcm(
             encrypted_bytes,
