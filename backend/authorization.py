@@ -52,9 +52,9 @@ class AuthorizationEngine:
         self.crypto = crypto
         self.blob_store = blob_store
         self.data_store = data_store
-        # Cache for validated public key chains: (space_id, member_id) -> bool
-        # This avoids re-walking the chain on every operation
-        self._chain_validation_cache: Dict[tuple, bool] = {}
+        # (space_id, registration message_hash) -> was its signer trusted when
+        # it was written. Depends only on history, so entries never go stale.
+        self._registration_cache: Dict[tuple, bool] = {}
 
     def _is_tool(self, identifier: str) -> bool:
         """Check if an identifier is a tool (has 'T' type prefix)"""
@@ -125,7 +125,8 @@ class AuthorizationEngine:
         space_id: str,
         member_id: str,
         operation: str,
-        resource_path: str
+        resource_path: str,
+        at_time: Optional[int] = None
     ) -> bool:
         """
         Check if user or tool has permission for an operation on a resource path.
@@ -144,6 +145,10 @@ class AuthorizationEngine:
             member_id: User or tool typed identifier
             operation: 'read', 'create', 'modify', 'delete', or 'write'
             resource_path: Prefixed resource path (e.g., "state/auth/users/U_xxx")
+            at_time: Time of the event being authorized (ms), for role expiry.
+                For a write, this is the timestamp the server gives the new
+                message, or a data entry's signed_at, so clients replaying
+                the chain reach the same answer. Defaults to now.
 
         Returns:
             True if user/tool has permission
@@ -181,7 +186,7 @@ class AuthorizationEngine:
         print(f"Found {len(capabilities)} capabilities for user {member_id}")
 
         # Load capabilities inherited from roles
-        role_capabilities = self._load_role_capabilities(space_id, member_id)
+        role_capabilities = self._load_role_capabilities(space_id, member_id, at_time)
         print(f"Found {len(role_capabilities)} role capabilities for user {member_id}")
 
         # Combine all capabilities
@@ -378,12 +383,6 @@ class AuthorizationEngine:
                 print(f"Invalid state entry signature for {state.get('path', 'unknown')}")
                 continue
 
-            # SECURITY: Verify the signer has a valid chain of trust
-            signed_by = state.get("signed_by")
-            if signed_by and not self.verify_chain_of_trust(space_id, signed_by):
-                print(f"Capability at {state.get('type')} signed by untrusted key {signed_by}")
-                continue
-
             # Decode base64 data and parse JSON
             try:
                 decoded = base64.b64decode(state["data"])
@@ -399,7 +398,8 @@ class AuthorizationEngine:
     def _load_role_capabilities(
         self,
         space_id: str,
-        user_id: str
+        user_id: str,
+        at_time: Optional[int] = None
     ) -> List[Dict[str, Any]]:
         """
         Load all capabilities inherited from user's roles.
@@ -413,6 +413,8 @@ class AuthorizationEngine:
         Args:
             space_id: Space identifier
             user_id: User's typed identifier
+            at_time: Time of the event being authorized (ms); role grants that
+                expired before then are skipped. Defaults to now.
 
         Returns:
             List of capability dictionaries from all roles
@@ -437,12 +439,6 @@ class AuthorizationEngine:
                 print(f"Invalid state entry signature for role grant {role_grant_state.get('path', 'unknown')}")
                 continue
 
-            # SECURITY: Verify the role grant signer has a valid chain of trust
-            signed_by = role_grant_state.get("signed_by")
-            if signed_by and not self.verify_chain_of_trust(space_id, signed_by):
-                print(f"Role grant at {role_grant_state.get('path')} signed by untrusted key {signed_by}")
-                continue
-
             try:
                 # Decode role grant
                 decoded = base64.b64decode(role_grant_state["data"])
@@ -452,9 +448,10 @@ class AuthorizationEngine:
                 if not role_id:
                     continue
 
-                # Check if role grant has expired
+                # Check if role grant had expired at the time of the event
                 expires_at = role_grant.get("expires_at")
-                if expires_at and expires_at < (int(time.time() * 1000)):
+                now = at_time if at_time is not None else int(time.time() * 1000)
+                if expires_at and expires_at < now:
                     continue  # Skip expired role
 
                 # Load capabilities for this role
@@ -465,12 +462,6 @@ class AuthorizationEngine:
                     # Verify role capability state entry signature
                     if not self._verify_state_entry_signature(space_id, cap_state):
                         print(f"Invalid state entry signature for role capability {cap_state.get('path', 'unknown')}")
-                        continue
-
-                    # SECURITY: Verify the capability signer has a valid chain of trust
-                    cap_signed_by = cap_state.get("signed_by")
-                    if cap_signed_by and not self.verify_chain_of_trust(space_id, cap_signed_by):
-                        print(f"Role capability at {cap_state.get('path')} signed by untrusted key {cap_signed_by}")
                         continue
 
                     try:
@@ -521,12 +512,6 @@ class AuthorizationEngine:
             # Verify state entry signature first
             if not self._verify_state_entry_signature(space_id, state):
                 print(f"Invalid state entry signature for tool capability {state.get('path', 'unknown')}")
-                continue
-
-            # SECURITY: Verify the signer has a valid chain of trust
-            signed_by = state.get("signed_by")
-            if signed_by and not self.verify_chain_of_trust(space_id, signed_by):
-                print(f"Tool capability at {state.get('path')} signed by untrusted key {signed_by}")
                 continue
 
             try:
@@ -720,7 +705,8 @@ class AuthorizationEngine:
         space_id: str,
         path: str,
         capability_data: dict,
-        granted_by: str
+        granted_by: str,
+        at_time: Optional[int] = None
     ) -> bool:
         """
         Verify that a capability grant is valid
@@ -815,7 +801,8 @@ class AuthorizationEngine:
         space_id: str,
         path: str,
         role_grant_data: dict,
-        granted_by: str
+        granted_by: str,
+        at_time: Optional[int] = None
     ) -> bool:
         """
         Verify that a role grant is valid
@@ -878,7 +865,7 @@ class AuthorizationEngine:
 
         # Load granter's capabilities (including their roles!)
         granter_direct_caps = self._load_user_capabilities(space_id, granted_by)
-        granter_role_caps = self._load_role_capabilities(space_id, granted_by)
+        granter_role_caps = self._load_role_capabilities(space_id, granted_by, at_time)
         granter_all_caps = granter_direct_caps + granter_role_caps
 
         # Check if granter has permission to grant roles
@@ -1067,112 +1054,91 @@ class AuthorizationEngine:
         self,
         space_id: str,
         member_id: str,
-        skip_cache: bool = False
+        at_time: Optional[int] = None
     ) -> bool:
         """
-        Verify that a member (user or tool) has a valid chain of trust back to the space admin.
+        Check that a member (user or tool) is trusted in the space.
 
-        This prevents database tampering attacks where an adversary inserts a new public key
-        directly into the database. Every member must have been added by someone who was
-        themselves added by the admin (or by the admin directly).
+        A member is trusted if it is the space admin (its key is the space key),
+        or if its registration at auth/users/{id} or auth/tools/{id} exists and
+        hasn't been deleted. A registration whose most recent message is a
+        delete (empty data) isn't trusted from that message on.
 
-        The chain of trust works as follows:
-        1. Space admin's public key is the root of trust (same as space_id)
-        2. Each user/tool entry at auth/users/{id} or auth/tools/{id} must be signed by
-           someone who has a valid chain back to the space admin
-        3. We recursively verify the chain by checking who signed each entry
+        Incoming writes are always checked against current state (at_time is
+        None). As a guard against tampering with the database, the
+        registration's signer must also have been trusted when the registration
+        was written, checked back through history to the space admin. A
+        registration inserted straight into storage fails this, because its
+        signer was never trusted. This isn't perfect (someone who can rewrite
+        the database can rewrite history too), but it catches simple insertions.
+
+        Removal doesn't cascade: the signer only has to have been trusted when
+        they signed, so the members a removed member added stay trusted. For
+        example, deleting a used invitation tool doesn't lock out the users who
+        joined with it. Clients replaying the state chain apply the same rules.
 
         Args:
             space_id: Space identifier
-            member_id: User or tool typed identifier to verify
-            skip_cache: If True, bypass cache and re-validate (for testing)
+            member_id: User or tool typed identifier to check
+            at_time: Check as of this server timestamp (ms). Used only for the
+                history walk; None means current state.
 
         Returns:
-            True if member has valid chain to space admin, False otherwise
+            True if member is trusted, False otherwise
         """
-        # Check cache first (unless explicitly skipped)
-        if not skip_cache:
-            cache_key = (space_id, member_id)
-            if cache_key in self._chain_validation_cache:
-                return self._chain_validation_cache[cache_key]
-
         # Space admin is the root of trust
         try:
-            space_pubkey = extract_public_key(space_id)
-            member_pubkey = extract_public_key(member_id)
-            if space_pubkey == member_pubkey:
-                # Member IS the space admin - valid by definition
-                result = True
-                if not skip_cache:
-                    self._chain_validation_cache[(space_id, member_id)] = result
-                return result
+            if extract_public_key(space_id) == extract_public_key(member_id):
+                return True
         except Exception:
             # Invalid identifier format
             return False
 
-        # Get the member's registration entry
         if self._is_tool(member_id):
             member_path = f"auth/tools/{member_id}"
         else:
             member_path = f"auth/users/{member_id}"
 
-        member_entry = self.state_store.get_state(space_id, member_path)
-        if not member_entry:
-            # Member not registered in space
-            return False
-
-        # Verify the member entry's signature
-        if not self._verify_state_entry_signature(space_id, member_entry):
-            print(f"Chain validation failed: Invalid signature on {member_path}")
-            return False
-
-        # Get who signed this member's entry
-        signed_by = member_entry.get("sender")
-        if not signed_by:
-            print(f"Chain validation failed: No sender field in {member_path}")
-            return False
-
-        # Detect circular chains (self-signed entries)
-        if signed_by == member_id:
-            print(f"Chain validation failed: Self-signed entry detected for {member_id}")
-            return False
-
-        # Recursively verify the signer's chain
-        # This prevents infinite loops because:
-        # 1. Space admin case returns immediately (base case)
-        # 2. Each member can only be signed once (no cycles in state)
-        # 3. Self-signed entries are rejected above
-        # 4. Maximum depth is bounded by the number of members in the space
-        signer_valid = self.verify_chain_of_trust(space_id, signed_by, skip_cache)
-
-        if not signer_valid:
-            print(f"Chain validation failed: Signer {signed_by} is not valid for {member_id}")
-
-        # Cache the result
-        if not skip_cache:
-            self._chain_validation_cache[(space_id, member_id)] = signer_valid
-
-        return signer_valid
-
-    def invalidate_chain_cache(self, space_id: str, member_id: Optional[str] = None) -> None:
-        """
-        Invalidate chain validation cache.
-
-        Call this when a member is added, removed, or their entry is modified.
-
-        Args:
-            space_id: Space identifier
-            member_id: If provided, only invalidate this member. Otherwise invalidate entire space.
-        """
-        if member_id:
-            # Invalidate specific member
-            cache_key = (space_id, member_id)
-            self._chain_validation_cache.pop(cache_key, None)
+        # The registration in force (None if missing or deleted)
+        if at_time is None:
+            entry = self.state_store.get_state(space_id, member_path)
         else:
-            # Invalidate entire space
-            keys_to_remove = [k for k in self._chain_validation_cache.keys() if k[0] == space_id]
-            for key in keys_to_remove:
-                del self._chain_validation_cache[key]
+            entry = self.state_store.get_state_at(space_id, member_path, at_time)
+        if not entry:
+            return False
+
+        return self._registration_trusted(space_id, member_id, entry)
+
+    def _registration_trusted(self, space_id: str, member_id: str, entry: Dict[str, Any]) -> bool:
+        """
+        Check that a registration message was written by a signer trusted at the time.
+
+        The answer depends only on history before the message, which never
+        changes, so it's cached by message hash and never invalidated.
+        """
+        cache_key = (space_id, entry["message_hash"])
+        cached = self._registration_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        result = False
+        if not self._verify_state_entry_signature(space_id, entry):
+            print(f"Chain validation failed: Invalid signature on registration for {member_id}")
+        else:
+            signer = entry.get("sender")
+            # Was the signer trusted just before this message? Timestamps
+            # strictly increase along the state chain, so "before" is exact.
+            # A member who rewrites their own registration (if allowed to)
+            # keeps whatever trust they had just before. A self-signed first
+            # registration has nothing before it, so it's never trusted.
+            result = bool(signer) and self.verify_chain_of_trust(
+                space_id, signer, at_time=entry["server_timestamp"] - 1
+            )
+            if not result:
+                print(f"Chain validation failed: {signer} wasn't trusted when it signed {member_id}'s registration")
+
+        self._registration_cache[cache_key] = result
+        return result
 
     def verify_tool_creation(
         self,
@@ -1180,7 +1146,8 @@ class AuthorizationEngine:
         path: str,
         tool_data: dict,
         creator_public_key: str,
-        signature_b64: str
+        signature_b64: str,
+        at_time: Optional[int] = None
     ) -> bool:
         """
         Verify that a tool creation is valid.
@@ -1232,7 +1199,7 @@ class AuthorizationEngine:
 
         # Load creator's capabilities
         creator_direct_caps = self._load_user_capabilities(space_id, creator_public_key)
-        creator_role_caps = self._load_role_capabilities(space_id, creator_public_key)
+        creator_role_caps = self._load_role_capabilities(space_id, creator_public_key, at_time)
         creator_all_caps = creator_direct_caps + creator_role_caps
         print(f"Found {len(creator_all_caps)} total capabilities")
 

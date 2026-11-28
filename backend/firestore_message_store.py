@@ -259,19 +259,23 @@ class FirestoreMessageStore(MessageStore):
         self,
         space_id: str,
         topic_id: str,
-        type: str
+        type: str,
+        at_or_before: Optional[int] = None
     ) -> Optional[Dict[str, Any]]:
         """
-        Get the most recent message of a given type
+        Get the most recent message of a given type, optionally as of a timestamp
 
         Uses indexed query on server_timestamp filtered by type for efficient retrieval.
+        The range filter is on the ordered field, so the existing index covers it.
         """
         query = self.db.collection('spaces').document(space_id) \
                       .collection('topics').document(topic_id) \
                       .collection('messages') \
-                      .where(filter=FieldFilter('type', '==', type)) \
-                      .order_by('server_timestamp', direction=firestore.Query.DESCENDING) \
-                      .limit(1)
+                      .where(filter=FieldFilter('type', '==', type))
+        if at_or_before is not None:
+            query = query.where(filter=FieldFilter('server_timestamp', '<=', at_or_before))
+        query = query.order_by('server_timestamp', direction=firestore.Query.DESCENDING) \
+                     .limit(1)
 
         # Execute query
         docs = list(query.stream())

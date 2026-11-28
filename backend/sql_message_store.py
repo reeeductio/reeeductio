@@ -349,10 +349,17 @@ class SqlMessageStore(MessageStore):
         self,
         space_id: str,
         topic_id: str,
-        type: str
+        type: str,
+        at_or_before: Optional[int] = None
     ) -> Optional[Dict[str, Any]]:
-        """Get the most recent message of a given type"""
+        """Get the most recent message of a given type, optionally as of a timestamp"""
         ph = self._get_placeholder
+
+        params: tuple = (space_id, topic_id, type)
+        time_filter = ""
+        if at_or_before is not None:
+            time_filter = f" AND server_timestamp <= {ph(3)}"
+            params = params + (at_or_before,)
 
         with self.get_connection() as conn:
             cursor = conn.cursor()
@@ -360,10 +367,10 @@ class SqlMessageStore(MessageStore):
                 SELECT message_hash, topic_id, type, prev_hash,
                        data, sender, signature, server_timestamp
                 FROM messages
-                WHERE space_id = {ph(0)} AND topic_id = {ph(1)} AND type = {ph(2)}
+                WHERE space_id = {ph(0)} AND topic_id = {ph(1)} AND type = {ph(2)}{time_filter}
                 ORDER BY server_timestamp DESC
                 LIMIT 1
-            """, (space_id, topic_id, type))
+            """, params)
 
             row = cursor.fetchone()
             if not row:

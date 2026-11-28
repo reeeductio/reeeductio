@@ -364,7 +364,8 @@ class Space:
         self,
         path: str,
         data: str,
-        signed_by: str
+        signed_by: str,
+        at_time: Optional[int] = None
     ) -> None:
         """
         Validate state-specific constraints before allowing a state message to be posted.
@@ -376,6 +377,7 @@ class Space:
             path: State path being modified
             data: Base64-encoded state data
             signed_by: Typed identifier of the signer (user or tool)
+            at_time: Server timestamp the message will get (ms), for role expiry
 
         Raises:
             ValueError: If validation fails
@@ -416,7 +418,7 @@ class Space:
 
             # Verify the capability grant (privilege escalation check for users)
             print("Verifying capability grant")
-            if not self.verify_capability_grant(path, capability_dict, signed_by):
+            if not self.verify_capability_grant(path, capability_dict, signed_by, at_time):
                 print("Capability grant verification failed")
                 raise ValueError("Invalid capability grant or privilege escalation")
         else:
@@ -446,7 +448,7 @@ class Space:
                     raise ValueError(f"Role grant role_id mismatch: path has '{path_role_id}' but data has '{role_grant_dict.get('role_id')}'")
 
             # Verify the role grant (subset checking)
-            if not self.authz.verify_role_grant(self.space_id, path, role_grant_dict, signed_by):
+            if not self.authz.verify_role_grant(self.space_id, path, role_grant_dict, signed_by, at_time):
                 raise ValueError("Invalid role grant or privilege escalation")
         else:
             print("State operation is not role grant")
@@ -559,12 +561,26 @@ class Space:
         user = self.authenticate_request(token)
         sender = user["id"]
 
+        # The message's timestamp, fixed up front: every authorization check
+        # below is made as of this time, so a client replaying the chain can
+        # reproduce it from the stored message. It's strictly later than the
+        # message this one links to, so timestamps strictly increase along a
+        # topic's chain (the chain write below only succeeds if prev_hash is
+        # still the head) and "as of time T" is never ambiguous.
+        server_timestamp = int(time.time() * 1000)
+        if prev_hash is not None:
+            prev_msg = self.message_store.get_message_by_hash(self.space_id, topic_id, prev_hash)
+            if prev_msg is not None and prev_msg["server_timestamp"] >= server_timestamp:
+                server_timestamp = prev_msg["server_timestamp"] + 1
+
         # Check tool use limit BEFORE processing (returns True if usage should be tracked)
         should_track_usage = self._check_tool_limit(sender)
 
         # Check create permission
         # state topic is special - Doesn't require topic permission to send
-        if topic_id != "state" and not self.check_permission(sender, "create", f"topics/{topic_id}/messages/"):
+        if topic_id != "state" and not self.check_permission(
+            sender, "create", f"topics/{topic_id}/messages/", at_time=server_timestamp
+        ):
             raise ValueError("No post permission")
 
         # Validate message hash
@@ -590,7 +606,7 @@ class Space:
                 raise ValueError(f"Invalid path: {e}")
 
             # Perform state-specific validation (chain of trust, capabilities, roles, tool creation)
-            self._check_state_operation(path, data, sender)
+            self._check_state_operation(path, data, sender, server_timestamp)
 
             # Determine operation type based on data and existing state
             if data:
@@ -603,7 +619,7 @@ class Space:
 
             # Check permission for this specific state path
             # Use unified namespace: prefix with "state/"
-            if not self.check_permission(sender, operation, f"state/{path}"):
+            if not self.check_permission(sender, operation, f"state/{path}", at_time=server_timestamp):
                 raise ValueError(f"No {operation} permission for state path: {path}")
             
             # Invalidate the cache for this path
@@ -615,7 +631,6 @@ class Space:
             self.state_store.invalidate_cache(path)
 
         # Store message with atomic chain validation
-        server_timestamp = int(time.time() * 1000)
         try:
             self.message_store.add_message(
                 space_id=self.space_id,
@@ -814,7 +829,7 @@ class Space:
             operation = "delete"
 
         # Check permission for this specific data path
-        if not self.check_permission(member["id"], operation, f"data/{path}"):
+        if not self.check_permission(member["id"], operation, f"data/{path}", at_time=signed_at):
             raise ValueError(f"No {operation} permission for data path: {path}")
         
         # Save the data in the store
@@ -857,28 +872,32 @@ class Space:
         self,
         user_id: str,
         operation: str,
-        path: str
+        path: str,
+        at_time: Optional[int] = None
     ) -> bool:
-        """Check if user has permission for operation on path"""
+        """Check if user has permission for operation on path, as of at_time (default now)"""
         return self.authz.check_permission(
             self.space_id,
             user_id,
             operation,
-            path
+            path,
+            at_time
         )
 
     def verify_capability_grant(
         self,
         path: str,
         capability_dict: dict,
-        signed_by: str
+        signed_by: str,
+        at_time: Optional[int] = None
     ) -> bool:
         """Verify a capability grant is valid"""
         return self.authz.verify_capability_grant(
             self.space_id,
             path,
             capability_dict,
-            signed_by
+            signed_by,
+            at_time
         )
 
     def is_capability_path(self, path: str) -> bool:

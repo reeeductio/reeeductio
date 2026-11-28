@@ -92,6 +92,20 @@ Blobs already accept optional AAD, and their DEKs live inside encrypted data or 
 
 This protects plaintext content, above all `auth/` state and state deletes (which have empty data and so no ciphertext). It also replaces `expected_signer` as the general check on who wrote something. The client checks capabilities, not just membership.
 
+#### Rules decided 2026-11-27 (backend part done)
+
+The backend didn't enforce member removal: a delete (empty data) still counted as a value, so a removed user kept their login, session and rights. Before porting, the rules were settled and the backend fixed to match:
+
+- **Delete means gone.** A state message with empty data deletes its path, effective from that message. Deleted paths read as absent everywhere: membership, trust, "does this exist" (so re-creating counts as `create`), and rights and role listings. Deleting `auth/users/{id}` or `auth/tools/{id}` removes the member. No `disabled_at` or similar fields: the chain's own events and timestamps are enough.
+- **No cascade.** A member is trusted if their registration currently exists, and its signer was trusted when it was written. Removing someone doesn't remove the members they added. Otherwise, deleting a used invitation tool would lock out everyone who joined with it.
+- **Server checks current state; clients look into the past.** Every incoming write is checked against current state. The server's only look at history is a tampering guard: it walks a registration's signers back to the space admin, each as of when they signed. That answer never changes, so it's cached per registration message. It isn't perfect, but it catches records inserted straight into the database.
+- **Timestamps strictly increase along each topic's chain.** Each message gets a timestamp later than the one it links to, so "state as of time T" is never ambiguous.
+- **Role expiry is compared with the event's own time:** the new message's `server_timestamp`, or a data entry's `signed_at`. The server and replaying clients get the same answer.
+- **Port what's enforced, not what's written.** `verify_tool_creation` is never called. Tool creation is authorized by `create` on `state/auth/tools/{id}`, plus the usual capability-grant checks. Granting an individual capability counts only the granter's direct rights, while role grants also count rights held through roles. That difference is unchanged for now.
+- Removed: the chain-of-trust cache (never cleared), the defensive signer checks (they read `signed_by`, a field state messages don't have, so they never ran), and the self-signed check (it would have revoked members who edit their own registration).
+
+Tests: [test_member_removal.py](../backend/tests/test_member_removal.py).
+
 #### State: replay forward, once
 
 - The client replays the `state` topic forward from `prev_hash = null`, never from a starting point the server picks. It keeps the result in its local store. The only starting trust is the root key, which is `space_id`. The first message needs no special rule: the general rule below applies to the empty state, in which only the root key has any rights, so only the root key can write it.

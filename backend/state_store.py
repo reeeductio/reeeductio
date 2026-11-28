@@ -26,6 +26,23 @@ class StateStore(ABC):
         # to avoid cache coherency issues across multiple application instances
         self._cache: Optional[LRUCache] = None
 
+    def get_state_at(
+        self,
+        space_id: str,
+        path: str,
+        at_or_before: int
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Get the state message at a path as of a timestamp, or None if there was
+        no value then (never set, or deleted).
+
+        Args:
+            space_id: Space identifier
+            path: State path
+            at_or_before: Server timestamp (ms); messages after it are ignored
+        """
+        raise NotImplementedError
+
     @abstractmethod
     def get_state(
         self,

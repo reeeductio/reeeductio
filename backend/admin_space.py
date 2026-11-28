@@ -81,7 +81,8 @@ class AdminSpace(Space):
         self,
         path: str,
         data: str,
-        signed_by: str
+        signed_by: str,
+        at_time: Optional[int] = None
     ) -> None:
         """
         Validate state-specific constraints before allowing a state message to be posted.
@@ -100,7 +101,7 @@ class AdminSpace(Space):
             AdminSpaceValidationError: If admin-specific validation fails
         """
         # First, run the standard Space validation
-        super()._check_state_operation(path, data, signed_by)
+        super()._check_state_operation(path, data, signed_by, at_time)
 
         # Now apply admin-space-specific validation
         segments = path.strip('/').split('/')

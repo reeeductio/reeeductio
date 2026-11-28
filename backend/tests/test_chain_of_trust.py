@@ -317,69 +317,28 @@ def test_tool_capabilities_rejected_for_untrusted_tool(unique_space, unique_admi
     assert not unique_space.authz.check_permission(space_id, attacker_tool_id, "write", "anything")
 
 
-def test_chain_cache_works(unique_space, unique_admin_keypair, user_keypair):
-    """Test that chain validation cache improves performance"""
+def test_registration_trust_is_cached_by_message(unique_space, unique_admin_keypair, user_keypair):
+    """Trust in a registration depends only on history, so it's cached by message hash"""
     space_id = unique_admin_keypair['space_id']
     admin_id = unique_admin_keypair['user_id']
     admin_private = unique_admin_keypair['private']
     user_id = user_keypair['user_id']
 
     admin_token = authenticate_with_challenge(unique_space, admin_id, admin_private)
-
-    # Create user
-    user_info = {"user_id": user_id}
     set_space_state(
         space=unique_space,
         path=f"auth/users/{user_id}",
-        contents=user_info,
+        contents={"user_id": user_id},
         token=admin_token,
         keypair=unique_admin_keypair
     )
 
-    # First validation should populate cache
-    assert unique_space.authz.verify_chain_of_trust(space_id, user_id, skip_cache=False)
-
-    # Check cache is populated
-    cache_key = (space_id, user_id)
-    assert cache_key in unique_space.authz._chain_validation_cache
-    assert unique_space.authz._chain_validation_cache[cache_key] == True
-
-    # Second validation should use cache (we can't directly verify this,
-    # but we can verify the result is correct)
-    assert unique_space.authz.verify_chain_of_trust(space_id, user_id, skip_cache=False)
-
-
-def test_chain_cache_invalidation(unique_space, unique_admin_keypair, user_keypair):
-    """Test that chain cache is properly invalidated"""
-    space_id = unique_admin_keypair['space_id']
-    admin_id = unique_admin_keypair['user_id']
-    admin_private = unique_admin_keypair['private']
-    user_id = user_keypair['user_id']
-
-    admin_token = authenticate_with_challenge(unique_space, admin_id, admin_private)
-
-    # Create user
-    user_info = {"user_id": user_id}
-    set_space_state(
-        space=unique_space,
-        path=f"auth/users/{user_id}",
-        contents=user_info,
-        token=admin_token,
-        keypair=unique_admin_keypair
-    )
-
-    # Populate cache
     assert unique_space.authz.verify_chain_of_trust(space_id, user_id)
-    cache_key = (space_id, user_id)
-    assert cache_key in unique_space.authz._chain_validation_cache
+    entry = unique_space.state_store.get_state(space_id, f"auth/users/{user_id}")
+    assert unique_space.authz._registration_cache[(space_id, entry["message_hash"])] is True
 
-    # Invalidate cache for this user
-    unique_space.authz.invalidate_chain_cache(space_id, user_id)
-    assert cache_key not in unique_space.authz._chain_validation_cache
-
-    # Can still verify (will repopulate cache)
+    # Same answer from the cache
     assert unique_space.authz.verify_chain_of_trust(space_id, user_id)
-    assert cache_key in unique_space.authz._chain_validation_cache
 
 
 @pytest.mark.skip(reason="Needs adaptation for event-sourced model - requires direct message store manipulation")

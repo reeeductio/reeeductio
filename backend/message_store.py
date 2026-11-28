@@ -145,7 +145,8 @@ class MessageStore(ABC):
         self,
         space_id: str,
         topic_id: str,
-        type: str
+        type: str,
+        at_or_before: Optional[int] = None
     ) -> Optional[Dict[str,Any]]:
         """
         Get the most recent message of a given type
@@ -154,6 +155,9 @@ class MessageStore(ABC):
             space_id: Space identifier
             topic_id: Topic identifier within the space
             type: Message type within the topic
+            at_or_before: If given, only consider messages whose server_timestamp
+                is at or before this time (ms). Timestamps strictly increase along
+                a topic's chain, so this is the value as of that point in the chain.
 
         Returns:
             Dictionary containing:
