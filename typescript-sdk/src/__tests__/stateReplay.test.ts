@@ -183,6 +183,98 @@ describe('state replay', () => {
       await expect(space.syncState()).rejects.toThrow(/roles\/mod/);
     });
 
+    // Tool grants are limited by the tool's creator (AUDIT_2026_11 H6). These
+    // mirror python-sdk/tests/test_state_replay.py and the backend's H6 tests.
+    describe('tool grants are limited by the creator', () => {
+      const GRANT_RIGHTS = { op: 'create', path: 'state/auth/users/{any}/rights/{...}' };
+      const GRANT_ROLES = { op: 'create', path: 'state/auth/users/{any}/roles/{...}' };
+      const MAKE_TOOLS = { op: 'create', path: 'state/auth/tools/{...}' };
+      const GOD = { op: 'write', path: '{...}' };
+
+      /** Alice (with tool-making and grant rights) creates a tool and gives it rights she holds. */
+      async function userMadeTool(s: StateChain, owner: KeyPair, alice: KeyPair, tool: KeyPair, toolRights: Record<string, unknown>) {
+        await s.register(owner, alice, { tools: MAKE_TOOLS, grant: GRANT_RIGHTS, roles: GRANT_ROLES, chat: CHAT_WRITE });
+        await s.setJson(`auth/tools/${tid(tool)}`, { tool_id: tid(tool) }, alice);
+        for (const [capId, cap] of Object.entries(toolRights)) {
+          await s.setJson(`auth/tools/${tid(tool)}/rights/${capId}`, cap, alice);
+        }
+      }
+
+      it("rejects a tool laundering rights its creator lacks", async () => {
+        const { owner, server, space } = await setup();
+        const alice = await generateKeyPair();
+        const tool = await generateKeyPair();
+        const s = server.state;
+        await userMadeTool(s, owner, alice, tool, { g: GRANT_RIGHTS });
+        await space.syncState(); // Everything so far is within Alice's rights
+        await s.setJson(`auth/users/${uid(alice)}/rights/god`, GOD, tool, { asTool: true });
+        await expect(space.syncState()).rejects.toThrow(/capability grant/);
+      });
+
+      it("accepts a tool grant within its creator's rights", async () => {
+        const { owner, server, space } = await setup();
+        const alice = await generateKeyPair();
+        const tool = await generateKeyPair();
+        const bob = await generateKeyPair();
+        const s = server.state;
+        await userMadeTool(s, owner, alice, tool, { g: GRANT_RIGHTS });
+        await s.register(owner, bob);
+        await s.setJson(`auth/users/${uid(bob)}/rights/chat`, CHAT_WRITE, tool, { asTool: true });
+        await space.syncState();
+      });
+
+      it("limits a tool's role grants to its creator's rights", async () => {
+        const { owner, server, space } = await setup();
+        const alice = await generateKeyPair();
+        const tool = await generateKeyPair();
+        const bob = await generateKeyPair();
+        const s = server.state;
+        await s.setJson('auth/roles/chatter/rights/chat', CHAT_WRITE, owner);
+        await s.setJson('auth/roles/admin/rights/all', GOD, owner);
+        await userMadeTool(s, owner, alice, tool, { g: GRANT_ROLES });
+        await s.register(owner, bob);
+        // Alice holds the chatter role's rights, and the tool needn't
+        await s.setJson(`auth/users/${uid(bob)}/roles/chatter`, { user_id: uid(bob), role_id: 'chatter' }, tool, { asTool: true });
+        await space.syncState();
+        await s.setJson(`auth/users/${uid(bob)}/roles/admin`, { user_id: uid(bob), role_id: 'admin' }, tool, { asTool: true });
+        await expect(space.syncState()).rejects.toThrow(/roles\/admin/);
+      });
+
+      it('rejects grants by a tool whose creator was removed', async () => {
+        for (const kind of ['rights', 'roles'] as const) {
+          const { owner, server, space } = await setup();
+          const alice = await generateKeyPair();
+          const tool = await generateKeyPair();
+          const bob = await generateKeyPair();
+          const s = server.state;
+          await s.setJson('auth/roles/chatter/rights/chat', CHAT_WRITE, owner);
+          await userMadeTool(s, owner, alice, tool, { g: GRANT_RIGHTS, r: GRANT_ROLES });
+          await s.register(owner, bob);
+          await s.add(`auth/users/${uid(alice)}`, '', owner); // Alice is removed
+          await space.syncState(); // The tool itself stays registered
+          if (kind === 'rights') {
+            await s.setJson(`auth/users/${uid(bob)}/rights/chat`, CHAT_WRITE, tool, { asTool: true });
+          } else {
+            await s.setJson(`auth/users/${uid(bob)}/roles/chatter`, { user_id: uid(bob), role_id: 'chatter' }, tool, { asTool: true });
+          }
+          await expect(space.syncState()).rejects.toThrow(/grant/);
+        }
+      });
+
+      it('rejects grants by a tool whose creator lost the right', async () => {
+        const { owner, server, space } = await setup();
+        const alice = await generateKeyPair();
+        const tool = await generateKeyPair();
+        const bob = await generateKeyPair();
+        const s = server.state;
+        await userMadeTool(s, owner, alice, tool, { g: GRANT_RIGHTS });
+        await s.register(owner, bob);
+        await s.add(`auth/users/${uid(alice)}/rights/chat`, '', owner); // Alice loses chat
+        await s.setJson(`auth/users/${uid(bob)}/rights/chat`, CHAT_WRITE, tool, { asTool: true });
+        await expect(space.syncState()).rejects.toThrow(/capability grant/);
+      });
+    });
+
     it('stops honoring an expired role', async () => {
       const { owner, server, space } = await setup();
       const alice = await generateKeyPair();

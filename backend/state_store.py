@@ -7,8 +7,7 @@ state (EventSourcedStateStore).
 """
 
 from abc import ABC, abstractmethod
-from typing import Optional, List, Dict, Any, Union
-from lru_cache import LRUCache
+from typing import Optional, List, Dict, Any
 
 
 class StateStore(ABC):
@@ -18,13 +17,10 @@ class StateStore(ABC):
         """
         Initialize the state store.
 
-        Subclasses should call super().__init__() and optionally initialize
-        the cache for local storage backends.
+        State stores don't cache current state: it can change on another
+        instance at any time (see "Caching and multiple instances" in
+        docs-internal/EVENT_SOURCED_STATE.md).
         """
-        # Optional cache for local storage backends (SQLite, LMDB)
-        # Remote storage backends (DynamoDB, etc.) should leave this as None
-        # to avoid cache coherency issues across multiple application instances
-        self._cache: Optional[LRUCache] = None
 
     def get_state_at(
         self,
@@ -97,17 +93,3 @@ class StateStore(ABC):
             Results are ordered by path lexicographically
         """
         pass
-
- 
-    def invalidate_cache(
-            self,
-            path: str
-    ):
-        """
-        Clear any cached value for the given path
-
-        Args:
-            path: State path (e.g., "profiles/alice")
-        """
-        if self._cache is not None:
-            self._cache.delete(path)

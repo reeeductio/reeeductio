@@ -192,6 +192,88 @@ async def test_tool_cannot_grant_other_roles(space, state, owner, cls):
         await call(space.sync_state())
 
 
+# Tool grants are limited by the tool's creator (AUDIT_2026_11 H6). These
+# mirror the backend's test_audit_2026_11.py H6 tests and the TS stateReplay
+# tests of the same names.
+
+GRANT_RIGHTS = {"op": "create", "path": "state/auth/users/{any}/rights/{...}"}
+GRANT_ROLES = {"op": "create", "path": "state/auth/users/{any}/roles/{...}"}
+MAKE_TOOLS = {"op": "create", "path": "state/auth/tools/{...}"}
+GOD = {"op": "write", "path": "{...}"}
+
+
+def _user_made_tool(state, owner, alice, tool, tool_rights):
+    """Alice (with tool-making and grant rights) creates a tool and gives it rights she holds."""
+    state.register(owner, alice, {"tools": MAKE_TOOLS, "grant": GRANT_RIGHTS, "roles": GRANT_ROLES, "chat": CHAT_WRITE})
+    state.set_json(f"auth/tools/{tid(tool)}", {"tool_id": tid(tool)}, alice)
+    for cap_id, cap in tool_rights.items():
+        state.set_json(f"auth/tools/{tid(tool)}/rights/{cap_id}", cap, alice)
+
+
+@both_classes
+async def test_tool_cannot_launder_rights_its_creator_lacks(space, state, owner, cls):
+    alice, tool = generate_keypair(), generate_keypair()
+    _user_made_tool(state, owner, alice, tool, {"g": GRANT_RIGHTS})
+    await call(space.sync_state())  # Everything so far is within Alice's rights
+    state.set_json(f"auth/users/{uid(alice)}/rights/god", GOD, tool, as_tool=True)
+    with pytest.raises(UnauthorizedWriteError, match="capability grant"):
+        await call(space.sync_state())
+
+
+@both_classes
+async def test_tool_grant_within_creator_rights_accepted(space, state, owner, cls):
+    alice, tool, bob = generate_keypair(), generate_keypair(), generate_keypair()
+    _user_made_tool(state, owner, alice, tool, {"g": GRANT_RIGHTS})
+    state.register(owner, bob)
+    state.set_json(f"auth/users/{uid(bob)}/rights/chat", CHAT_WRITE, tool, as_tool=True)
+    await call(space.sync_state())
+
+
+@both_classes
+async def test_tool_role_grant_limited_to_creator_rights(space, state, owner, cls):
+    alice, tool, bob = generate_keypair(), generate_keypair(), generate_keypair()
+    state.set_json("auth/roles/chatter/rights/chat", CHAT_WRITE, owner)
+    state.set_json("auth/roles/admin/rights/all", GOD, owner)
+    _user_made_tool(state, owner, alice, tool, {"g": GRANT_ROLES})
+    state.register(owner, bob)
+    # Alice holds the chatter role's rights, and the tool needn't
+    chatter = {"user_id": uid(bob), "role_id": "chatter"}
+    state.set_json(f"auth/users/{uid(bob)}/roles/chatter", chatter, tool, as_tool=True)
+    await call(space.sync_state())
+    state.set_json(f"auth/users/{uid(bob)}/roles/admin", {"user_id": uid(bob), "role_id": "admin"}, tool, as_tool=True)
+    with pytest.raises(UnauthorizedWriteError, match="roles/admin"):
+        await call(space.sync_state())
+
+
+@both_classes
+async def test_tool_of_removed_creator_cannot_grant(space, state, owner, cls):
+    alice, tool, bob = generate_keypair(), generate_keypair(), generate_keypair()
+    state.set_json("auth/roles/chatter/rights/chat", CHAT_WRITE, owner)
+    _user_made_tool(state, owner, alice, tool, {"g": GRANT_RIGHTS, "r": GRANT_ROLES})
+    state.register(owner, bob)
+    state.add(f"auth/users/{uid(alice)}", b"", owner)  # Alice is removed
+    await call(space.sync_state())  # The tool itself stays registered
+    for path, value in (
+        (f"auth/users/{uid(bob)}/rights/chat", CHAT_WRITE),
+        (f"auth/users/{uid(bob)}/roles/chatter", {"user_id": uid(bob), "role_id": "chatter"}),
+    ):
+        state.set_json(path, value, tool, as_tool=True)
+        with pytest.raises(UnauthorizedWriteError, match="grant"):
+            await call(space.sync_state())
+        state.messages.pop()
+
+
+@both_classes
+async def test_tool_of_creator_who_lost_the_right_cannot_grant(space, state, owner, cls):
+    alice, tool, bob = generate_keypair(), generate_keypair(), generate_keypair()
+    _user_made_tool(state, owner, alice, tool, {"g": GRANT_RIGHTS})
+    state.register(owner, bob)
+    state.add(f"auth/users/{uid(alice)}/rights/chat", b"", owner)  # Alice loses chat
+    state.set_json(f"auth/users/{uid(bob)}/rights/chat", CHAT_WRITE, tool, as_tool=True)
+    with pytest.raises(UnauthorizedWriteError, match="capability grant"):
+        await call(space.sync_state())
+
+
 @both_classes
 async def test_expired_role_grants_nothing(space, state, owner, cls):
     alice = generate_keypair()

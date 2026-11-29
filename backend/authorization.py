@@ -32,6 +32,7 @@ from identifiers import extract_public_key, decode_identifier, IdType
 from path_validation import validate_capability_path, PathValidationError, parse_resource_path
 from blob_store import BlobStore
 from data_store import DataStore
+from lru_cache import LRUCache
 import fnmatch
 import base64
 import json
@@ -115,8 +116,15 @@ class AuthorizationEngine:
         self.blob_store = blob_store
         self.data_store = data_store
         # (space_id, registration message_hash) -> was its signer trusted when
-        # it was written. Depends only on history, so entries never go stale.
-        self._registration_cache: Dict[tuple, bool] = {}
+        # it was written. Depends only on history, so entries never go stale,
+        # on this instance or any other.
+        self._registration_cache = LRUCache(max_size=100_000)
+        # (space_id, message_hash, signature) of state messages whose hash and
+        # signature have been checked. Only successes are kept. The hash is
+        # still recomputed from the fields on every use (cheap), so a cached
+        # entry vouches only for a message with exactly those contents; the
+        # Ed25519 check is what's skipped.
+        self._verified_signatures = LRUCache(max_size=100_000)
 
     def _is_tool(self, identifier: str) -> bool:
         """Check if an identifier is a tool (has 'T' type prefix)"""
@@ -165,6 +173,10 @@ class AuthorizationEngine:
             print("Message hash does not match")
             return False
 
+        cache_key = (space_id, state_entry["message_hash"], state_entry["signature"])
+        if self._verified_signatures.get(cache_key):
+            return True
+
         try:
             # Extract sender's public key
             sender_public_key = extract_public_key(state_entry["sender"])
@@ -173,11 +185,14 @@ class AuthorizationEngine:
             signature_bytes = base64.b64decode(state_entry["signature"])
 
             # Verify signature over message hash (typed identifier)
-            return self.crypto.verify_message_signature(
+            valid = self.crypto.verify_message_signature(
                 message_hash=state_entry["message_hash"],
                 signature=signature_bytes,
                 sender_public_key=sender_public_key
             )
+            if valid:
+                self._verified_signatures.set(cache_key, True)
+            return valid
         except Exception as e:
             print(f"State entry signature verification failed: {e}")
             return False
@@ -532,6 +547,33 @@ class AuthorizationEngine:
 
         return all_role_capabilities
 
+    def next_role_expiry(self, space_id: str, member_id: str, now: int) -> Optional[int]:
+        """
+        The earliest expires_at after now among the member's role grants, or None.
+
+        A permission decision made at now holds, for unchanged state, until
+        then. The WebSocket stream uses this to know when a cached decision
+        must be re-made.
+        """
+        if self._is_tool(member_id):
+            return None
+        prefix = f"auth/users/{member_id}/roles/"
+        earliest: Optional[int] = None
+        for state in self.state_store.list_state(space_id, prefix):
+            path = state.get("type")
+            if not is_direct_child(prefix, path):
+                continue
+            try:
+                grant = json.loads(base64.b64decode(state["data"]))
+            except Exception:
+                continue
+            if not is_valid_role_grant(grant, member_id, path[len(prefix):]):
+                continue
+            expires_at = grant.get("expires_at")
+            if expires_at and expires_at >= now and (earliest is None or expires_at < earliest):
+                earliest = expires_at
+        return earliest
+
     def _load_tool_capabilities(
         self,
         space_id: str,
@@ -736,13 +778,36 @@ class AuthorizationEngine:
             parts[1] == 'tools'
         )
     
+    def _tool_creator(self, space_id: str, tool_id: str) -> Optional[str]:
+        """
+        The creator of a tool: the sender of its registration message in force
+        (auth/tools/{tool_id}), or None if it isn't registered.
+        """
+        entry = self.state_store.get_state(space_id, f"auth/tools/{tool_id}")
+        if not entry:
+            return None
+        return entry.get("sender") or None
+
+    def _trusted_tool_creator(self, space_id: str, tool_id: str, seen: frozenset) -> Optional[str]:
+        """
+        The tool's creator if it is still trusted (not removed), else None.
+        None too for a cycle of tools creating each other.
+        """
+        if tool_id in seen:
+            return None
+        creator = self._tool_creator(space_id, tool_id)
+        if creator is None or not self.verify_chain_of_trust(space_id, creator):
+            return None
+        return creator
+
     def verify_capability_grant(
         self,
         space_id: str,
         path: str,
         capability_data: dict,
         granted_by: str,
-        at_time: Optional[int] = None
+        at_time: Optional[int] = None,
+        _seen: frozenset = frozenset()
     ) -> bool:
         """
         Verify that a capability grant is valid
@@ -750,7 +815,18 @@ class AuthorizationEngine:
         Checks:
         1. Capability path pattern is valid (no unknown wildcards)
         2. For users (not tools): Granter has the capability they're trying to grant (superset check)
-        3. For tools: They can write any capability for which they have write permission
+        3. For tools: the grant must be one the tool's creator could make
+           directly, as of now (see below)
+
+        A tool is limited twice (AUDIT_2026_11 H6): by its own rights, since it
+        needs create/write permission on the grant's path (checked by the
+        caller, like any write), and by its creator's rights, checked here. The
+        creator is the sender of the tool's current registration at
+        auth/tools/{tool_id}. Their rights are taken as they stand now, not as
+        they were when the tool was made, so a creator who has since been
+        removed or lost the right can no longer grant through the tool. A
+        creator that is itself a tool is checked the same way, up the chain;
+        a cycle is rejected.
 
         Note: The state entry signature is verified separately by the caller.
         This method only validates the capability grant logic.
@@ -792,11 +868,15 @@ class AuthorizationEngine:
         except Exception:
             return False
 
-        # Tools can write any capability for which they have write permission
-        # No superset check needed for tools - they just need the write capability
+        # A tool may only make grants its creator could make (H6)
         if self._is_tool(granted_by):
-            print(f"Granter {granted_by} is a tool - skipping superset check")
-            return True
+            creator = self._trusted_tool_creator(space_id, granted_by, _seen)
+            if creator is None:
+                print(f"Tool {granted_by} has no trusted creator who could make this grant")
+                return False
+            return self.verify_capability_grant(
+                space_id, path, capability_data, creator, at_time, _seen | {granted_by}
+            )
 
         # For users: verify they have superset of the capability they're granting
         # Load granter's capabilities
@@ -835,7 +915,8 @@ class AuthorizationEngine:
         path: str,
         role_grant_data: dict,
         granted_by: str,
-        at_time: Optional[int] = None
+        at_time: Optional[int] = None,
+        _seen: frozenset = frozenset()
     ) -> bool:
         """
         Verify that a role grant is valid
@@ -844,6 +925,9 @@ class AuthorizationEngine:
         1. Granter exists (or is space_id)
         2. Role exists
         3. Granter has superset of all capabilities in the role
+
+        A tool's role grant must also be one its creator could make directly,
+        as of now, as for capability grants (see verify_capability_grant).
 
         Note: The state entry signature is verified separately by the caller.
         This method only validates the role grant logic.
@@ -873,13 +957,18 @@ class AuthorizationEngine:
         except Exception:
             return False
 
-        # Tools are limited by path instead: a tool with create on
-        # state/auth/users/{any}/roles/user can grant exactly that role. Their
-        # permission on the path is checked by the caller, as for capability
-        # grants. (Tools have no user rights, so a superset check would block
-        # every role that grants anything.)
+        # Tools are limited by path: a tool with create on
+        # state/auth/users/{any}/roles/user can grant exactly that role (its
+        # permission on the path is checked by the caller). They are also
+        # limited by their creator: the grant must be one the creator could
+        # make now (H6). The tool itself needn't hold the role's rights.
         if self._is_tool(granted_by):
-            return True
+            creator = self._trusted_tool_creator(space_id, granted_by, _seen)
+            if creator is None:
+                return False
+            return self.verify_role_grant(
+                space_id, path, role_grant_data, creator, at_time, _seen | {granted_by}
+            )
 
         # Load all capabilities in this role
         role_capabilities = self._load_capability_entries(space_id, f"auth/roles/{role_id}/rights/")
@@ -1162,102 +1251,5 @@ class AuthorizationEngine:
             if not result:
                 print(f"Chain validation failed: {signer} wasn't trusted when it signed {member_id}'s registration")
 
-        self._registration_cache[cache_key] = result
+        self._registration_cache.set(cache_key, result)
         return result
-
-    def verify_tool_creation(
-        self,
-        space_id: str,
-        path: str,
-        tool_data: dict,
-        creator_public_key: str,
-        signature_b64: str,
-        at_time: Optional[int] = None
-    ) -> bool:
-        """
-        Verify that a tool creation is valid.
-
-        According to AUTHORIZATION.md, a tool can only be created if:
-        1. Creator has 'create' or 'write' permission on auth/tools/{tool_id}
-        2. Creator has superset permission for each capability being granted to the tool
-        3. Tool definition is properly signed by creator
-        4. Path-content consistency: tool_id in data matches path
-
-        Args:
-            space_id: Typed space identifier
-            path: State path where tool is being defined (auth/tools/{tool_id})
-            tool_data: The tool metadata being created
-            creator_public_key: Typed user identifier of creator
-            signature_b64: Base64-encoded signature
-
-        Returns:
-            True if tool creation is valid
-        """
-
-        print(f"Verifying tool creation for path {path}")
-
-        # Verify path-content consistency
-        # Path format: auth/tools/{tool_id}
-        parts = path.strip('/').split('/')
-        if len(parts) != 3 or parts[0] != 'auth' or parts[1] != 'tools':
-            return False
-
-        tool_id_from_path = parts[2]
-        tool_id_from_data = tool_data.get('tool_id')
-
-        if tool_id_from_path != tool_id_from_data:
-            print(f"Tool creation rejected: tool_id mismatch (path='{tool_id_from_path}', data='{tool_id_from_data}')")
-            return False
-
-        # Verify signature
-        # TODO: Implement proper signature verification for tool creation
-        # For now, trust state write validation
-
-        # Space creator can create any tool
-        try:
-            creator_bytes = extract_public_key(creator_public_key)
-            space_bytes = extract_public_key(space_id)
-            if creator_bytes == space_bytes:
-                return True
-        except Exception:
-            pass
-
-        # Load creator's capabilities
-        creator_direct_caps = self._load_user_capabilities(space_id, creator_public_key)
-        creator_role_caps = self._load_role_capabilities(space_id, creator_public_key, at_time)
-        creator_all_caps = creator_direct_caps + creator_role_caps
-        print(f"Found {len(creator_all_caps)} total capabilities")
-
-        # Check if creator has permission to create this specific tool
-        # Use unified namespace: prefix with "state/"
-        can_create_tools = False
-        for cap in creator_all_caps:
-            print(f"Looking at capability {cap["op"]} {cap["path"]}")
-            if self._capability_grants_permission(
-                cap,
-                "create",
-                f"state/{path}",  # Check permission for the actual path being created (with state/ prefix)
-                creator_public_key
-            ):
-                print("  Cap allows creating tools")
-                can_create_tools = True
-                break
-            else:
-                print("  Cap does not allow creating tools")
-
-        if not can_create_tools:
-            return False
-
-        # Load tool's capabilities to verify creator has superset
-        tool_capabilities = self._load_capability_entries(space_id, f"auth/tools/{tool_id_from_path}/rights/")
-
-        # If tool has no capabilities, creation is allowed (already checked can_create_tools)
-        if not tool_capabilities:
-            return True
-
-        # Check if creator has superset of all tool capabilities
-        # This prevents privilege escalation through tool creation
-        return self._has_capability_superset(
-            creator_all_caps,
-            tool_capabilities
-        )

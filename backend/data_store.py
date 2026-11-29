@@ -20,16 +20,20 @@ from identifiers import extract_public_key
 class DataStore(ABC):
     """Abstract base class for legacy data storage backends"""
 
+    #: True only for a store whose database is used by one server process at a
+    #: time (the per-space SQLite files). Only such a store may cache entries,
+    #: which change on write; a store shared between instances (Firestore)
+    #: must not. See "Caching and multiple instances" in
+    #: docs-internal/EVENT_SOURCED_STATE.md.
+    single_process: bool = False
+
     def __init__(self):
         """
         Initialize the data store.
 
-        Subclasses should call super().__init__() and optionally initialize
-        the cache for local storage backends.
+        Subclasses should call super().__init__(), and may set up self._cache
+        only if single_process is True.
         """
-        # Optional cache for local storage backends (SQLite, LMDB)
-        # Remote storage backends (DynamoDB, etc.) should leave this as None
-        # to avoid cache coherency issues across multiple application instances
         self._cache: Optional[LRUCache] = None
         self._crypto = CryptoUtils()
 

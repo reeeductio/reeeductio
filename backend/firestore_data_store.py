@@ -12,7 +12,6 @@ from typing import Optional, List, Dict, Any
 from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 from data_store import DataStore
-from lru_cache import LRUCache
 
 
 class FirestoreDataStore(DataStore):
@@ -27,7 +26,8 @@ class FirestoreDataStore(DataStore):
             database_id: Firestore database ID (default: "(default)")
         """
         super().__init__()
-        self._cache = LRUCache()
+        # No cache: other instances write to the same database
+        self._cache = None
 
         if project_id:
             self.db = firestore.Client(project=project_id, database=database_id)
@@ -138,8 +138,6 @@ class FirestoreDataStore(DataStore):
         doc = doc_ref.get()
         if doc.exists:
             doc_ref.delete()
-            cache_key = f"kv_data:{space_id}:{path}"
-            self._cache.pop(cache_key, None)
             return True
         return False
 

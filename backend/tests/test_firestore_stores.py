@@ -17,6 +17,7 @@ Run tests:
 """
 import sys
 import pytest
+from google.cloud import firestore
 from pathlib import Path
 
 # Add tests directory to path to import conftest
@@ -184,3 +185,110 @@ def test_chain_conflict_detection(firestore_message_store, unique_space_id):
     assert len(events) == 2
     assert events[0]["message_hash"] == "hash_1"
     assert events[1]["message_hash"] == "hash_2"
+
+
+# ============================================================================
+# AUDIT_2026_11 H5, H8, H9 on Firestore
+# ============================================================================
+
+from .test_audit_2026_11 import (
+    generic_state_index_matches_replay,
+    generic_use_limit_is_atomic,
+    generic_removal_seen_by_other_instance,
+    replay_state,
+    two_instances,
+)
+
+
+def test_h5_state_index_matches_full_replay_randomized(firestore_message_store, unique_space_id):
+    generic_state_index_matches_replay(firestore_message_store, unique_space_id, steps=120)
+
+
+def test_h5_existing_firestore_state_is_backfilled(firestore_message_store, unique_space_id):
+    """A state chain written before the index existed is indexed on first read."""
+    from firestore_message_store import FirestoreMessageStore
+
+    generic_state_index_matches_replay(firestore_message_store, unique_space_id, steps=40, seed=7)
+    expected = replay_state(firestore_message_store, unique_space_id)
+
+    # Make it look like a pre-index chain: no marker, no index documents
+    db = firestore_message_store.db
+    space_ref = db.collection('spaces').document(unique_space_id)
+    for doc in space_ref.collection('state_current').stream():
+        doc.reference.delete()
+    space_ref.collection('topics').document('state').update({'state_index_version': firestore.DELETE_FIELD})
+
+    fresh = FirestoreMessageStore(project_id='test-project')
+    got = fresh.list_current_state(unique_space_id, "")
+    assert got == [expected[p] for p in sorted(expected)]
+    marker = space_ref.collection('topics').document('state').get().to_dict()
+    assert marker['state_index_version'] == FirestoreMessageStore.STATE_INDEX_VERSION
+
+    # Chain appends after the backfill keep it current
+    head = firestore_message_store.get_chain_head(unique_space_id, "state")["message_hash"]
+    fresh.add_message(unique_space_id, "state", "M_after", "a", head, "", "U_writer", "sig", 10**9)
+    assert fresh.get_current_state(unique_space_id, "a") is None
+
+
+def test_h9_create_if_absent(firestore_message_store, unique_space_id):
+    store = firestore_message_store
+    store.initialize_tool_usage(unique_space_id, "T1")
+    assert store.try_consume_tool_use(unique_space_id, "T1", 10, 1)
+    store.initialize_tool_usage(unique_space_id, "T1")
+    assert store.get_tool_usage(unique_space_id, "T1")["use_count"] == 1
+    store.release_tool_use(unique_space_id, "T1")
+    store.release_tool_use(unique_space_id, "T1")
+    assert store.get_tool_usage(unique_space_id, "T1")["use_count"] == 0
+
+
+def test_h9_use_limit_is_atomic_under_concurrent_transactions(firestore_message_store, unique_space_id):
+    generic_use_limit_is_atomic(firestore_message_store, unique_space_id, threads=12, limit=4)
+
+
+def test_h8_removed_member_not_trusted_by_other_firestore_instance(firestore_emulator, unique_admin_keypair):
+    """Two Space instances (as if two Cloud Run instances) on one Firestore database."""
+    from firestore_message_store import FirestoreMessageStore
+    from firestore_data_store import FirestoreDataStore
+
+    space_a, space_b = two_instances(
+        unique_admin_keypair["space_id"],
+        [FirestoreMessageStore(project_id='test-project'), FirestoreMessageStore(project_id='test-project')],
+        [FirestoreDataStore(project_id='test-project'), FirestoreDataStore(project_id='test-project')],
+    )
+    generic_removal_seen_by_other_instance(space_a, space_b, unique_admin_keypair)
+
+
+@pytest.fixture
+def firestore_space(firestore_emulator, unique_admin_keypair):
+    """A Space on Firestore stores, with the admin's token."""
+    from firestore_message_store import FirestoreMessageStore
+    from firestore_data_store import FirestoreDataStore
+
+    [space] = two_instances(
+        unique_admin_keypair["space_id"],
+        [FirestoreMessageStore(project_id='test-project')],
+        [FirestoreDataStore(project_id='test-project')],
+    )
+    token = conftest.authenticate_with_challenge(
+        space, unique_admin_keypair["user_id"], unique_admin_keypair["private"])
+    return space, (unique_admin_keypair, token)
+
+
+@pytest.mark.parametrize("name", [
+    "test_h5_latest_per_path_after_delete",
+    "test_h6_tool_of_removed_creator_cannot_grant",
+    "test_tool_cannot_launder_rights_its_creator_lacks",
+    "test_unauthorized_tool_write_does_not_touch_usage_counter",
+    "test_h9_unauthorized_create_does_not_reset_counter",
+    "test_h9_recreating_a_tool_keeps_its_count",
+    "test_h9_data_writes_are_counted",
+    "test_h9_concurrent_tool_data_writes_never_exceed_limit",
+])
+def test_audit_space_tests_on_firestore(firestore_space, name, monkeypatch):
+    from . import test_audit_2026_11 as audit
+    space, admin = firestore_space
+    test = getattr(audit, name)
+    if "monkeypatch" in test.__code__.co_varnames[:test.__code__.co_argcount]:
+        test(space, admin, monkeypatch)
+    else:
+        test(space, admin)

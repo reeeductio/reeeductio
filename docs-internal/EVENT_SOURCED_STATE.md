@@ -14,14 +14,64 @@ State changes are represented as messages in the `state` topic. The message chai
 - **Conflict detection** - Concurrent writes are detected via chain validation
 - **Replay capability** - State can be reconstructed by replaying events
 
-### 2. State Store as Cache
+### 2. Current State as a Materialized View
 
-The state store (`StateStore` implementations) provides:
-- **Fast lookups** - O(1) access to current state by path
-- **Query capabilities** - List states by prefix, range queries
-- **Eventual consistency** - Synchronized with message chain
+The state store (`EventSourcedStateStore`) answers "what is at this path now?" and "what is under this prefix now?" from a **current-state index** that each message store keeps next to the chain (see [Current-state index](#current-state-index)):
+- **Fast lookups** - one indexed read per path
+- **Prefix listings** - the latest message of every path under a prefix, with no limit
+- **Always consistent** - the index is written in the same transaction as the chain append, so it can't disagree with a replay
 
-The state store can be rebuilt at any time by replaying the state topic.
+The index can be rebuilt at any time by replaying the state topic.
+
+## Current-state index
+
+(Introduced for AUDIT_2026_11 H5. Before it, `list_state` scanned only the oldest 10,000 state messages, so later grants and revocations were invisible.)
+
+**Rule.** For each path, the index holds the most recent message on the `state` topic whose `type` is that path, deletes included. Reading it gives exactly what replaying the whole chain gives:
+- `get_current_state(space_id, path)`: that message, or None if there is none or it's a delete.
+- `list_current_state(space_id, prefix)`: the current message of every path starting with `prefix`, ordered by path, leaving out deletes. There is no limit. A delete affects only its own path: deleting `a` leaves `a/x` in place (no cascade).
+
+**Writes.** `add_message` updates the index inside the transaction that checks the chain head and appends the message, so the index and the chain move together:
+- SQL: table `state_current (space_id, path, message_hash, prev_hash, data, sender, signature, server_timestamp)`, primary key `(space_id, path)`, upserted by `add_message`. A delete is stored as a row with empty data. On SQLite the transaction starts with `BEGIN IMMEDIATE`, so the head check, the insert and the upsert hold the write lock together even if several processes share a file.
+- Firestore: documents `spaces/{space_id}/state_current/{sha256(path)}` (IDs can't contain `/`), each with a `path` field, written (or tombstoned) in the chain-append transaction. That transaction already reads `topics/state`, so state appends for a space are serialized by Firestore across all instances.
+
+**Reads.** A point lookup by path, and a prefix listing as a range on `path` (`path >= prefix AND path < prefix + U+FFFF`; paths are ASCII slugs). On SQL the range uses the primary key; on Firestore it's a single-field range plus order on `path`, which the automatic single-field index covers, so no composite index is needed.
+
+**Why an index rather than a query.** Firestore has no "latest row per group" query, and the chain-append transaction is the natural place to keep a per-path document current. SQL could use a grouped query instead, but uses the same index so both stores behave identically.
+
+**Signatures.** The authorization engine checks a state message's hash and signature the first time it uses it and caches the success by `(space_id, message_hash, signature)`. The hash is recomputed from the fields on every use, so the cache only skips the Ed25519 check for a message with exactly the contents that were verified.
+
+**Databases from before the index.**
+- SQLite: opening the store backfills the index once from the messages table (latest message per path, in one write transaction) and records `state_index_version` in a `store_meta` table.
+- Firestore: a state chain started by this code is marked with `state_index_version: 1` on `topics/state` at its first message. The first read of an unmarked space calls `backfill_state_index`, which writes the latest message of each path with `create()` (never overwriting a document a newer append wrote) and then sets the marker. It is safe while other instances write, but backend versions that don't maintain the index must not write to the same database afterwards.
+
+## Caching and multiple instances
+
+(AUDIT_2026_11 H8.) The backend can run as several instances against one Firestore database (Cloud Run allows up to 3; see `backend/CLOUD_RUN.md`). A write is handled by one instance, and the others never hear about it. So:
+
+1. **No in-process cache may hold current state, or anything derived from it**, unless it is re-validated against the database on every use. Membership, rights, roles, tool definitions and chain heads are read from the store each time.
+2. **Immutable facts may be cached anywhere**: a message by its hash, the result of verifying a message's signature, and anything that depends only on history before a given message (timestamps strictly increase along a chain, and chains are append-only, so that history never changes).
+3. **Mutable entries may be cached only by a store that declares `single_process = True`**: one whose database is used by one server process. Today that is only the per-space SQLite stores (`SqliteMessageStore`, `SqliteDataStore`). `FirestoreMessageStore` and `FirestoreDataStore` leave it False. Don't point several processes at one SQLite file: the data-store cache would go stale (the message store would stay correct).
+
+Every in-process cache in the backend, and why it's safe:
+
+| Cache | Where | Safe across instances? |
+|-------|-------|------------------------|
+| State by path (was an LRU of current state) | `EventSourcedStateStore` | Removed. Reads go to the current-state index. |
+| Chain heads | `SqlMessageStore` | Removed. Always read from the database. |
+| Messages by hash | `SqlMessageStore._cache` | Yes: content-addressed and never modified. |
+| Data entries | `SqlDataStore._cache` (SQLite only) | Only single-process (rule 3). Writes through the store invalidate it. |
+| Data entries | `FirestoreDataStore` | Removed (it was never read). |
+| "Index complete" markers | `FirestoreMessageStore._state_index_ready` | Yes: the marker is only ever set, never cleared. |
+| Registration trusted when written | `AuthorizationEngine._registration_cache`, keyed by registration message hash | Yes: depends only on history before that message. Whether the registration is still in force is read fresh each time. |
+| Signature verified | `AuthorizationEngine._verified_signatures`, keyed by `(space, hash, signature)` | Yes: immutable; the hash is recomputed on each use. |
+| Tool definitions (`use_limit`, `expires_at`, creator) | `Space`, `AuthorizationEngine` | Not cached: read from the index on each write. |
+| Use counts | message store | Not cached: atomic in the database. |
+| Stream decisions | `Space._stream_decisions` | Yes: valid only for the state chain head read fresh at each broadcast, and only until a relevant role expiry. |
+| Open sockets | `Space.websockets` | Per instance by nature. A removal made elsewhere is caught at the next keep-alive or broadcast. (An instance only broadcasts messages posted through it.) |
+| Login challenges, OPAQUE pending logins/registrations | `Space` | Per instance: a login must finish on the instance that started it, or it fails (closed). Not auth state. |
+| OPAQUE server | `Space._opaque_server` | Yes: the setup entry is re-read on each use and the server rebuilt if it changed. |
+| Space objects and the admin-space registration check | `SpaceManager._spaces` | The Space objects hold only the caches above. The registration check runs once, when an instance first loads a space, so a space deleted from the admin space keeps being served by instances that already loaded it (not a member-trust issue; not yet fixed). |
 
 ### 3. Dual Authorization
 
@@ -176,6 +226,8 @@ async def post_message(self, topic_id: str, message_hash: str,
 ```
 
 ### Applying State Events
+
+(Historical: the backend no longer keeps a separate state cache. The current-state index is updated by the message store inside `add_message`; see [Current-state index](#current-state-index).)
 
 The `_apply_state_event()` helper updates the state cache without re-authorizing:
 

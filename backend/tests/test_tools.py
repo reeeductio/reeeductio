@@ -263,58 +263,6 @@ class TestToolCreationValidation:
         assert authz.is_capability_path("auth/users/U_abc123/rights/cap_001")
         assert authz.is_capability_path("auth/roles/moderator/rights/cap_001")
 
-    def test_verify_tool_creation_path_content_consistency(self, authz, admin_keypair, tool_keypair, temp_db_path):
-        """Test path-content consistency for tool creation"""
-        space_id = admin_keypair['space_id']
-        admin_id = admin_keypair['user_id']
-        tool_id = tool_keypair['tool_id']
-
-        # Valid: tool_id matches path
-        tool_data_valid = {
-            "tool_id": tool_id,
-            "description": "Test tool"
-        }
-        assert authz.verify_tool_creation(
-            space_id,
-            f"auth/tools/{tool_id}",
-            tool_data_valid,
-            admin_id,
-            "fake_signature"
-        )
-
-        # Invalid: tool_id mismatch
-        tool_data_invalid = {
-            "tool_id": "T_wrongid",
-            "description": "Test tool"
-        }
-        assert not authz.verify_tool_creation(
-            space_id,
-            f"auth/tools/{tool_id}",
-            tool_data_invalid,
-            admin_id,
-            "fake_signature"
-        )
-
-    def test_space_creator_can_create_tools(self, authz, admin_keypair, tool_keypair):
-        """Space creator can create any tool"""
-        space_id = admin_keypair['space_id']
-        admin_id = admin_keypair['user_id']
-        tool_id = tool_keypair['tool_id']
-
-        tool_data = {
-            "tool_id": tool_id,
-            "description": "Test tool"
-        }
-
-        # Space creator can create tools
-        assert authz.verify_tool_creation(
-            space_id,
-            f"auth/tools/{tool_id}",
-            tool_data,
-            admin_id,
-            "fake_signature"
-        )
-
     def test_user_needs_permission_to_create_tools(self, unique_space, unique_admin_keypair, user_keypair, tool_keypair):
         """Non-creator users need explicit permission to create tools"""
         space_id = unique_admin_keypair['space_id']
@@ -339,15 +287,11 @@ class TestToolCreationValidation:
             "tool_id": tool_id,
             "description": "Test tool"
         }
+        user_token = authenticate_with_challenge(unique_space, user_id, user_keypair['private'])
 
         # User without permission cannot create tools
-        assert not unique_space.authz.verify_tool_creation(
-            space_id,
-            f"auth/tools/{tool_id}",
-            tool_data,
-            user_id,
-            "fake_signature"
-        )
+        with pytest.raises(ValueError, match="permission"):
+            set_space_state(unique_space, f"auth/tools/{tool_id}", tool_data, user_token, user_keypair)
 
         # Grant user permission to create tools
         user_cap = {
@@ -363,14 +307,8 @@ class TestToolCreationValidation:
         )
 
         # Now user can create tools
-        print("Verifying tool creation ability")
-        assert unique_space.authz.verify_tool_creation(
-            space_id,
-            f"auth/tools/{tool_id}",
-            tool_data,
-            user_id,
-            "fake_signature"
-        )
+        set_space_state(unique_space, f"auth/tools/{tool_id}", tool_data, user_token, user_keypair)
+        assert unique_space.is_member(tool_id)
 
     def test_cannot_create_tool_more_powerful_than_self(self, unique_space, unique_admin_keypair, user_keypair, tool_keypair):
         """Users cannot create tools with capabilities they don't have (privilege escalation prevention)"""
@@ -425,14 +363,7 @@ class TestToolCreationValidation:
             "description": "Privilege escalation attempt"
         }
         # User SHOULD be able to create the bare tool with no capabilities
-        assert unique_space.authz.verify_tool_creation(
-            space_id,
-            f"auth/tools/{tool_id}",
-            tool_info,
-            user_id,
-            "fake_signature"
-        )
-        # Actually create the bare tool (as the user, not the admin)
+        # (as the user, not the admin)
         user_token = authenticate_with_challenge(unique_space, user_id, user_private)
         set_space_state(
             space=unique_space,
@@ -727,27 +658,26 @@ class TestToolUseLimiting:
         assert usage['use_count'] == 0
         assert usage['last_used_at'] is None
 
-        # Increment once
-        now = 1000000
-        count = message_store.increment_tool_usage(space_id, tool_id, now)
-        assert count == 1
-
-        # Verify stored correctly
+        # Initializing again never resets the count
+        assert message_store.try_consume_tool_use(space_id, tool_id, 5, 1000000)
+        message_store.initialize_tool_usage(space_id, tool_id)
         usage = message_store.get_tool_usage(space_id, tool_id)
-        assert usage is not None
         assert usage['use_count'] == 1
-        assert usage['last_used_at'] == now
+        assert usage['last_used_at'] == 1000000
 
-        # Increment again
-        now2 = 2000000
-        count = message_store.increment_tool_usage(space_id, tool_id, now2)
-        assert count == 2
-
-        # Verify incremented
+        # Uses are counted up to the limit, and no further
+        assert message_store.try_consume_tool_use(space_id, tool_id, 2, 2000000)
+        assert not message_store.try_consume_tool_use(space_id, tool_id, 2, 3000000)
         usage = message_store.get_tool_usage(space_id, tool_id)
-        assert usage is not None
         assert usage['use_count'] == 2
-        assert usage['last_used_at'] == now2
+        assert usage['last_used_at'] == 2000000
+
+        # A released use can be taken again; the count never goes below 0
+        message_store.release_tool_use(space_id, tool_id)
+        assert message_store.get_tool_usage(space_id, tool_id)['use_count'] == 1
+        for _ in range(3):
+            message_store.release_tool_use(space_id, tool_id)
+        assert message_store.get_tool_usage(space_id, tool_id)['use_count'] == 0
 
     def test_regular_users_not_subject_to_use_limits(self, unique_space, user_keypair, unique_admin_keypair):
         """Regular users (U_*) should not be subject to use limits"""

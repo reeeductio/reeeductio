@@ -13,16 +13,22 @@ from lru_cache import LRUCache
 class MessageStore(ABC):
     """Abstract base class for message storage backends"""
 
+    #: True only for a store whose database is used by one server process at a
+    #: time (the per-space SQLite files). Stores shared between instances, such
+    #: as Firestore, must leave it False. Either way, a message store may only
+    #: cache immutable facts (messages by hash); current state and chain heads
+    #: are always read from the database. See "Caching and multiple instances"
+    #: in docs-internal/EVENT_SOURCED_STATE.md.
+    single_process: bool = False
+
     def __init__(self):
         """
         Initialize the message store.
 
-        Subclasses should call super().__init__() and optionally initialize
-        the cache for local storage backends.
+        Subclasses should call super().__init__().
         """
-        # Optional cache for local storage backends (SQLite)
-        # Remote storage backends (PostgreSQL, MySQL) should leave this as None
-        # to avoid cache coherency issues across multiple application instances
+        # Optional cache of messages by hash. Messages are content-addressed
+        # and never change, so this is safe for any store.
         self._cache: Optional[LRUCache] = None
 
     @abstractmethod
@@ -173,12 +179,49 @@ class MessageStore(ABC):
         """
 
     @abstractmethod
+    def get_current_state(
+        self,
+        space_id: str,
+        path: str
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Get the current state message at a path: the most recent message on the
+        "state" topic with this type, or None if there is none or it's a delete.
+
+        Read from the current-state index, which is updated in the same
+        transaction as the chain append, so it always agrees with the chain.
+
+        Returns:
+            Message dictionary (same fields as get_most_recent_message), or None
+        """
+        pass
+
+    @abstractmethod
+    def list_current_state(
+        self,
+        space_id: str,
+        prefix: str
+    ) -> List[Dict[str, Any]]:
+        """
+        List the current state message of every path starting with prefix.
+
+        Exactly what replaying the whole state topic gives: for each path its
+        most recent message, leaving out paths whose most recent message is a
+        delete (deletes don't cascade to paths below). No limit.
+
+        Returns:
+            Message dictionaries ordered by path
+        """
+        pass
+
+    @abstractmethod
     def initialize_tool_usage(self, space_id: str, tool_id: str) -> None:
         """
-        Initialize tool usage tracking for a use-limited tool.
+        Create the usage record for a use-limited tool, with use_count=0, if
+        there isn't one yet. Never resets an existing record.
 
-        This should be called when a tool with use_limit is created.
-        Creates a row with use_count=0 so that increment_tool_usage can always UPDATE.
+        Called after an authorized create of auth/tools/{tool_id} has been
+        committed. A tool that's deleted and created again keeps its count.
 
         Args:
             space_id: Space identifier
@@ -187,23 +230,39 @@ class MessageStore(ABC):
         pass
 
     @abstractmethod
-    def increment_tool_usage(self, space_id: str, tool_id: str, timestamp: int) -> int:
+    def try_consume_tool_use(
+        self,
+        space_id: str,
+        tool_id: str,
+        use_limit: int,
+        timestamp: int
+    ) -> bool:
         """
-        Increment tool use count and return new count.
+        Atomically count one use of a tool if it has fewer than use_limit uses.
+
+        One atomic "increment if below limit" step (a conditional UPDATE in
+        SQL, a transaction in Firestore), so parallel requests, on any number of
+        instances, never take the count past use_limit. A tool with no record
+        yet counts as 0 uses (a record is created).
 
         This is operational metadata (NOT part of space state).
-        Used to track and enforce use_limit for tools.
-
-        NOTE: Assumes initialize_tool_usage has been called for this tool.
-        Will only UPDATE (never INSERT).
 
         Args:
             space_id: Space identifier
             tool_id: Tool identifier (T_*)
+            use_limit: The tool's use_limit
             timestamp: Current timestamp in milliseconds
 
         Returns:
-            New use count after increment
+            True if the use was counted, False if the limit was already reached
+        """
+        pass
+
+    @abstractmethod
+    def release_tool_use(self, space_id: str, tool_id: str) -> None:
+        """
+        Give back a use counted by try_consume_tool_use, because the write it
+        was reserved for failed. Never takes the count below 0.
         """
         pass
 

@@ -103,8 +103,14 @@ class Space:
             data_store=self.data_store
         )
 
-        # WebSocket connections for this space
-        self.websockets: Set[WebSocket] = set()
+        # WebSocket connections for this space: socket -> member it's for
+        self.websockets: Dict[WebSocket, str] = {}
+        # Cached stream decisions, valid only for one state chain head (any
+        # state write, on any instance, moves the head and clears them):
+        # (member_id, topic_id) -> (allowed, valid_until_ms or None). See
+        # _stream_allowed.
+        self._stream_decisions: Dict[Tuple[str, str], Tuple[bool, Optional[int]]] = {}
+        self._stream_decisions_head: Optional[str] = None
 
         # In-memory challenge storage (for authentication)
         # In production, store in Redis with TTL
@@ -116,8 +122,11 @@ class Space:
         self._opaque_login_state: Dict[str, Dict[str, Any]] = {}
         self._opaque_state_expiry_seconds = 300  # 5 minutes
 
-        # Cached OPAQUE server instance (lazy-loaded)
+        # Cached OPAQUE server instance, with the setup entry it was built
+        # from. The setup is re-read every time and the server rebuilt if it
+        # changed (another instance may have replaced it).
         self._opaque_server: Optional[Any] = None
+        self._opaque_server_setup: Optional[str] = None
 
     #region Authentication
     # ========================================================================
@@ -474,18 +483,6 @@ class Space:
             if not self.authz.verify_chain_of_trust(self.space_id, signed_by):
                 raise ValueError(f"Creator {signed_by} has invalid chain of trust - cannot create new members")
 
-        # Initialize tool usage tracking if creating a use-limited tool
-        # This should happen before the message is posted
-        if path.startswith("auth/tools/") and path.count('/') == 2:
-            import base64
-            import json
-            try:
-                tool_def = json.loads(base64.b64decode(data))
-                if tool_def.get('use_limit') is not None:
-                    tool_id = path.split('/')[-1]
-                    self.message_store.initialize_tool_usage(self.space_id, tool_id)
-            except Exception:
-                pass  # Invalid JSON, will be caught elsewhere
 
     async def set_state(
         self,
@@ -586,8 +583,9 @@ class Space:
             if prev_msg is not None and prev_msg["server_timestamp"] >= server_timestamp:
                 server_timestamp = prev_msg["server_timestamp"] + 1
 
-        # Check tool use limit BEFORE processing (returns True if usage should be tracked)
-        should_track_usage = self._check_tool_limit(sender)
+        # A tool must be registered, unexpired and under its use limit. The
+        # use itself is counted atomically just before the write (below).
+        use_limit = self._tool_write_gate(sender, server_timestamp)
 
         # Check create permission
         # state topic is special - Doesn't require topic permission to send
@@ -634,14 +632,10 @@ class Space:
             # Use unified namespace: prefix with "state/"
             if not self.check_permission(sender, operation, f"state/{path}", at_time=server_timestamp):
                 raise ValueError(f"No {operation} permission for state path: {path}")
-            
-            # Invalidate the cache for this path
-            # NOTE: This is safer than attempting to update the cache in place, and avoids potential
-            #       race conditions if we have multiple calls to this method running concurrently.
-            #       The state store will safely re-load its cache from the database the next time
-            #       this path entry is read.  The database is the source of ground truth, because
-            #       it uses transactions to prevent race conditions.
-            self.state_store.invalidate_cache(path)
+
+        # Count the tool's use (atomically, against its limit) only now that
+        # the write is authorized, and give it back if the write fails
+        reserved = self._reserve_tool_use(sender, use_limit)
 
         # Store message with atomic chain validation
         try:
@@ -657,12 +651,21 @@ class Space:
                 server_timestamp=server_timestamp
             )
         except ChainConflictError as e:
+            self._release_tool_use(sender, reserved)
             # Chain conflict - client needs to get new head and retry
             raise ValueError(f"Chain conflict: {e}. Please get current chain head and retry.")
+        except Exception:
+            self._release_tool_use(sender, reserved)
+            raise
 
-        # Increment tool usage after successful write (only if tool has use_limit)
-        if should_track_usage:
-            self._increment_tool_usage(sender)
+        if topic_id == "state":
+            # A use-limited tool's counter starts once its authorized create
+            # is committed, and only if it has none (never reset). (H9)
+            if operation == "create" and self.authz.is_tool_definition_path(msg_type):
+                self._initialize_tool_usage(msg_type, data)
+            # A removed member's or tool's open sockets are closed (H7)
+            if operation == "delete" and self._is_registration_path(msg_type):
+                await self.close_member_websockets(msg_type.split("/")[2])
 
         # Broadcast to WebSocket subscribers
         message_dict = {
@@ -824,6 +827,9 @@ class Space:
         # Get current timestamp (before db operations)
         server_timestamp = int(time.time() * 1000)
 
+        # Tools: registered, unexpired, under their use limit (counted below)
+        use_limit = self._tool_write_gate(member["id"], server_timestamp)
+
         CLOCK_SKEW_THRESHOLD = 60_000 # 60 seconds
         if server_timestamp - signed_at > CLOCK_SKEW_THRESHOLD:
             raise ValueError("Signature is too far in the past")
@@ -860,8 +866,13 @@ class Space:
         if not self.check_permission(member["id"], operation, f"data/{path}", at_time=signed_at):
             raise ValueError(f"No {operation} permission for data path: {path}")
         
-        # Save the data in the store
-        self.data_store.set_data(self.space_id, path, data, signature, signed_by, signed_at, state_head)
+        # Save the data in the store, counting a tool's use first (H9)
+        reserved = self._reserve_tool_use(member["id"], use_limit)
+        try:
+            self.data_store.set_data(self.space_id, path, data, signature, signed_by, signed_at, state_head)
+        except Exception:
+            self._release_tool_use(member["id"], reserved)
+            raise
 
         return server_timestamp
     
@@ -884,12 +895,19 @@ class Space:
         # Authenticate
         member = self.authenticate_request(token)
 
+        use_limit = self._tool_write_gate(member["id"], int(time.time() * 1000))
+
         # Check permission for this specific data path
         if not self.check_permission(member["id"], "delete", f"data/{path}"):
             raise ValueError(f"No delete permission for data path: {path}")
-        
-        # Remove the data from the store
-        self.data_store.delete_data(self.space_id, path)
+
+        # Remove the data from the store, counting a tool's use first
+        reserved = self._reserve_tool_use(member["id"], use_limit)
+        try:
+            self.data_store.delete_data(self.space_id, path)
+        except Exception:
+            self._release_tool_use(member["id"], reserved)
+            raise
 
     #region Authorization
     # ========================================================================
@@ -972,73 +990,99 @@ class Space:
         space_pubkey = extract_public_key(self.space_id)
         return user_pubkey == space_pubkey
 
-    def _check_tool_limit(self, member_id: str) -> bool:
-        """
-        Check if tool has exceeded use limit.
+    def _is_registration_path(self, path: str) -> bool:
+        """auth/users/{id} or auth/tools/{id}"""
+        parts = path.strip('/').split('/')
+        return len(parts) == 3 and parts[0] == 'auth' and parts[1] in ('users', 'tools')
 
-        This is called BEFORE a write operation for tools only.
-        Regular users are not subject to use limits.
+    def _tool_write_gate(self, member_id: str, now: int) -> Optional[int]:
+        """
+        Check that a tool may write at all, before a write is processed.
+
+        Called for every write: message posts (any topic, state included),
+        data writes and deletes, and blob uploads. Users aren't limited.
+
+        A tool must be registered, its expires_at (if set) must not have
+        passed, and it must be below its use_limit (if set). The use limit is
+        checked here only to fail early; the use is counted atomically by
+        _reserve_tool_use just before the write, which is what enforces it.
 
         Args:
             member_id: User or tool identifier
+            now: Time of the write (ms)
 
         Returns:
-            True if the tool has a use_limit (and usage should be tracked), False otherwise
+            The tool's use_limit, or None if it has none (or isn't a tool)
 
         Raises:
-            ValueError: If tool has exceeded use limit or tool not found
+            ValueError: Tool not registered, expired, malformed definition,
+                or use limit already reached
         """
-        # Only check limits for tools (T_*)
         if not member_id.startswith('T'):
-            return False
-        
-        tool_id = member_id
+            return None
 
-        # Get tool definition from state
+        tool_id = member_id
         tool_data = self.state_store.get_state(self.space_id, f"auth/tools/{tool_id}")
         if not tool_data:
             raise ValueError(f"Tool {tool_id} not found in space")
 
-        # Check if tool has use_limit
-        import base64
-        import json
         try:
             tool_def = json.loads(base64.b64decode(tool_data['data']))
         except Exception as e:
             raise ValueError(f"Invalid tool definition for {tool_id}: {e}")
+        if not isinstance(tool_def, dict):
+            raise ValueError(f"Invalid tool definition for {tool_id}")
+
+        # expires_at: absent/null, or a finite number of ms (part of M4)
+        expires_at = tool_def.get('expires_at')
+        if expires_at is not None:
+            if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)) or expires_at != expires_at:
+                raise ValueError(f"Invalid tool definition for {tool_id}: bad expires_at")
+            if now > expires_at:
+                raise ValueError(f"Tool {tool_id} has expired")
 
         use_limit = tool_def.get('use_limit')
         if use_limit is None:
-            # No limit set - unlimited uses allowed, don't track
-            return False
+            return None
+        if isinstance(use_limit, bool) or not isinstance(use_limit, int) or use_limit < 0:
+            raise ValueError(f"Invalid tool definition for {tool_id}: bad use_limit")
 
-        # Get current usage
         usage = self.message_store.get_tool_usage(self.space_id, tool_id)
-        current_count = usage['use_count'] if usage else 0
-
-        # Check limit
-        if current_count >= use_limit:
+        if usage and usage['use_count'] >= use_limit:
             raise ValueError(f"Tool {tool_id} has exceeded use limit ({use_limit})")
+        return use_limit
 
-        # Tool has a limit and hasn't exceeded it - track this use
+    def _reserve_tool_use(self, member_id: str, use_limit: Optional[int]) -> bool:
+        """
+        Count one use of a use-limited tool, atomically, right before its write.
+
+        Returns True if a use was counted (to be released if the write fails).
+        Raises ValueError if the limit has been reached, so parallel requests,
+        on any instance, can never exceed it.
+        """
+        if use_limit is None:
+            return False
+        now = int(time.time() * 1000)
+        if not self.message_store.try_consume_tool_use(self.space_id, member_id, use_limit, now):
+            raise ValueError(f"Tool {member_id} has exceeded use limit ({use_limit})")
         return True
 
-    def _increment_tool_usage(self, user_public_key: str) -> None:
-        """
-        Increment tool usage counter after a successful write operation.
+    def _release_tool_use(self, member_id: str, reserved: bool) -> None:
+        """Give back a use reserved for a write that then failed"""
+        if reserved:
+            try:
+                self.message_store.release_tool_use(self.space_id, member_id)
+            except Exception as e:
+                print(f"Failed to release tool use for {member_id}: {e}")
 
-        This is called AFTER a write operation succeeds for tools only.
-        Regular users do not have usage tracked.
-
-        Args:
-            user_public_key: User or tool public key
-        """
-        # Only track usage for tools (T_*)
-        if not user_public_key.startswith('T'):
+    def _initialize_tool_usage(self, path: str, data: str) -> None:
+        """After an authorized tool create: start its counter if it has a use_limit"""
+        try:
+            tool_def = json.loads(base64.b64decode(data))
+        except Exception:
             return
-
-        now = int(time.time() * 1000)
-        self.message_store.increment_tool_usage(self.space_id, user_public_key, now)
+        if isinstance(tool_def, dict) and tool_def.get('use_limit') is not None:
+            self.message_store.initialize_tool_usage(self.space_id, path.split('/')[2])
 
     #region Blobs
     # ========================================================================
@@ -1159,8 +1203,8 @@ class Space:
         if not self.blob_store:
             raise ValueError("Blob store not configured for this space")
 
-        # Check tool use limit BEFORE processing (returns True if usage should be tracked)
-        should_track_usage = self._check_tool_limit(user_id)
+        # Tools: registered, unexpired, under their use limit (counted below)
+        use_limit = self._tool_write_gate(user_id, int(time.time() * 1000))
 
         # Authorize upload
         self.authorize_blob_upload(user_id, token)
@@ -1170,12 +1214,13 @@ class Space:
         if blob_id != expected_blob_id:
             raise ValueError(f"blob_id mismatch: provided {blob_id}, expected {expected_blob_id}")
 
-        # Store blob with ownership metadata
-        self.blob_store.add_blob(blob_id, blob_data, self.space_id, user_id)
-
-        # Increment tool usage after successful write (only if tool has use_limit)
-        if should_track_usage:
-            self._increment_tool_usage(user_id)
+        # Store blob with ownership metadata, counting a tool's use first
+        reserved = self._reserve_tool_use(user_id, use_limit)
+        try:
+            self.blob_store.add_blob(blob_id, blob_data, self.space_id, user_id)
+        except Exception:
+            self._release_tool_use(user_id, reserved)
+            raise
 
         return {
             "blob_id": blob_id,
@@ -1291,17 +1336,18 @@ class Space:
         Raises:
             ValueError: If OPAQUE is not available or not enabled for this space
         """
-        if self._opaque_server is not None:
-            return self._opaque_server
-
         # Load server setup from data store (must be uploaded by admin)
         setup_data = self.data_store.get_data(self.space_id, "opaque/server/setup")
         if not setup_data:
             raise ValueError("OPAQUE is not enabled for this space (no server setup found)")
 
+        if self._opaque_server is not None and self._opaque_server_setup == setup_data["data"]:
+            return self._opaque_server
+
         try:
             setup_bytes = base64.b64decode(setup_data["data"])
             self._opaque_server = OpaqueServer(setup_bytes)
+            self._opaque_server_setup = setup_data["data"]
             return self._opaque_server
         except Exception as e:
             raise ValueError(f"Invalid OPAQUE server setup: {e}")
@@ -1632,22 +1678,34 @@ class Space:
     # WebSocket Management
     # ========================================================================
 
-    async def handle_websocket(self, websocket: WebSocket) -> None:
+    async def handle_websocket(self, websocket: WebSocket, member_id: str) -> None:
         """
         Handle a WebSocket connection for this space.
 
-        Manages the full lifecycle: accept, keep-alive, ping/pong, and cleanup.
+        Manages the full lifecycle: membership check, accept, keep-alive,
+        ping/pong, and cleanup. The caller has verified member_id's JWT.
+
+        The socket only receives the messages member_id may read (see
+        broadcast_message). Membership is checked when it connects, at every
+        keep-alive, and at every broadcast, and the socket is closed as soon as
+        member_id is found to be removed.
 
         Args:
             websocket: The WebSocket connection to handle
+            member_id: The authenticated user or tool
         """
+        # A removed member's JWT stays valid until it expires; check now
+        if not self._stream_member_present(member_id):
+            await websocket.close(code=1008, reason="Not a member of this space")
+            return
+
         # Accept and register the connection
         await websocket.accept()
-        self.websockets.add(websocket)
+        self.websockets[websocket] = member_id
 
         try:
             # Keep connection alive and handle incoming messages
-            while True:
+            while websocket in self.websockets:
                 # Wait for any client messages (ping/pong, etc.)
                 # In this implementation, we primarily send messages to clients
                 # but we need to keep the connection open
@@ -1657,6 +1715,11 @@ class Space:
                     if data == "ping":
                         await websocket.send_text("pong")
                 except asyncio.TimeoutError:
+                    # Re-check membership: the removal may have happened on
+                    # another instance, which can't close this socket
+                    if not self._stream_member_present(member_id):
+                        await self._close_websocket(websocket)
+                        break
                     # Send periodic ping to keep connection alive
                     try:
                         await websocket.send_text(json.dumps({"type": "ping"}))
@@ -1670,21 +1733,121 @@ class Space:
             pass
         finally:
             # Clean up connection
-            self.websockets.discard(websocket)
+            self.websockets.pop(websocket, None)
 
     def disconnect_websocket(self, websocket: WebSocket) -> None:
         """Remove a WebSocket connection from this space"""
-        self.websockets.discard(websocket)
+        self.websockets.pop(websocket, None)
+
+    async def _close_websocket(self, websocket: WebSocket) -> None:
+        """Stop sending to a socket and close it (policy violation)"""
+        self.websockets.pop(websocket, None)
+        try:
+            await websocket.close(code=1008, reason="No longer a member of this space")
+        except Exception:
+            pass
+
+    async def close_member_websockets(self, member_id: str) -> None:
+        """Close every open socket of a member or tool (called on removal)"""
+        for websocket, owner in list(self.websockets.items()):
+            if owner == member_id:
+                await self._close_websocket(websocket)
+
+    def _stream_member_present(self, member_id: str) -> bool:
+        """Whether member_id is still a member (fresh read: no stale cache)"""
+        try:
+            return self.is_member(member_id)
+        except Exception:
+            return False
+
+    def _refresh_stream_decisions(self) -> None:
+        """
+        Drop cached stream decisions if the state chain has moved.
+
+        Decisions depend only on state (and the clock, see _stream_allowed),
+        and every state write, on any instance, moves the chain head. The head
+        is read before any state, so a decision is never filed under a head
+        newer than the state it was made from.
+        """
+        head = self.message_store.get_chain_head(self.space_id, "state")
+        head_hash = head["message_hash"] if head else None
+        if head_hash != self._stream_decisions_head:
+            self._stream_decisions = {}
+            self._stream_decisions_head = head_hash
+
+    def _stream_allowed(self, member_id: str, topic_id: str, now: int) -> Optional[bool]:
+        """
+        Whether a member's socket gets a message on topic_id: True or False,
+        or None if the member has been removed (close the socket).
+
+        The same rules as the REST API:
+        - every topic but state: check_permission(member, "read",
+          "topics/{topic}/messages/"), as GET /topics/{topic}/messages does;
+        - state: any member, as GET /topics/state/messages allows any valid
+          JWT for the space. The stream is stricter in one way: the member
+          must still be registered (see L2).
+
+        Cached per (member, topic) until the state head moves or, for a
+        decision that depends on a role grant with an expiry, until the
+        earliest such expiry passes.
+        """
+        key = (member_id, topic_id)
+        cached = self._stream_decisions.get(key)
+        if cached is not None:
+            allowed, valid_until = cached
+            if valid_until is None or now <= valid_until:
+                return allowed
+
+        member_key = (member_id, "")
+        present = self._stream_decisions.get(member_key)
+        if present is None:
+            present = (self._stream_member_present(member_id), None)
+            self._stream_decisions[member_key] = present
+        if not present[0]:
+            return None
+
+        if topic_id == "state":
+            allowed, valid_until = True, None
+        else:
+            allowed = self.check_permission(
+                member_id, "read", f"topics/{topic_id}/messages/", at_time=now
+            )
+            valid_until = self.authz.next_role_expiry(self.space_id, member_id, now)
+        self._stream_decisions[key] = (allowed, valid_until)
+        return allowed
 
     async def broadcast_message(self, message: dict) -> None:
-        """Broadcast a message to all connected WebSocket clients"""
+        """
+        Send a new message to the connected sockets allowed to read it.
+
+        Each socket is checked with the same read rule the REST API applies
+        to that topic (see _stream_allowed), against current state, so a
+        revoked right or an expired role stops delivery from the next
+        broadcast on. Sockets of members found to be removed are closed.
+        """
         if not self.websockets:
             return
 
+        topic_id = message.get("topic_id")
+        if not isinstance(topic_id, str):
+            return
+
+        self._refresh_stream_decisions()
+        now = int(time.time() * 1000)
         message_json = json.dumps(message)
         dead_connections = set()
 
-        for websocket in self.websockets:
+        for websocket, member_id in list(self.websockets.items()):
+            try:
+                allowed = self._stream_allowed(member_id, topic_id, now)
+            except Exception as e:
+                print(f"Stream permission check failed for {member_id}: {e}")
+                allowed = False  # Fail closed
+            if allowed is None:
+                await self._close_websocket(websocket)
+                continue
+            if not allowed:
+                continue
             try:
                 await websocket.send_text(message_json)
             except Exception:
@@ -1755,7 +1918,7 @@ class Space:
         Useful for testing or graceful shutdown.
         """
         # Close all WebSocket connections
-        for websocket in list(self.websockets):
+        for websocket in list(self.websockets.keys()):
             try:
                 asyncio.create_task(websocket.close())
             except Exception:

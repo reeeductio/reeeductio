@@ -996,6 +996,9 @@ async def websocket_stream(
     WebSocket endpoint for streaming real-time messages from a space.
 
     Authentication: Provide JWT token via query parameter ?token=<jwt>
+
+    The stream only carries messages on topics the member may read through
+    the REST API, and closes when the member is removed (AUDIT_2026_11 H7).
     """
     # Authenticate the connection
     try:
@@ -1006,8 +1009,9 @@ async def websocket_stream(
 
     space = space_manager.get_space(space_id)
 
-    # Handle the WebSocket connection (accept, keep-alive, broadcast, cleanup)
-    await space.handle_websocket(websocket)
+    # Handle the WebSocket connection (membership check, accept, keep-alive,
+    # per-member filtered broadcasts, cleanup)
+    await space.handle_websocket(websocket, current_user["id"])
 
 
 # ============================================================================

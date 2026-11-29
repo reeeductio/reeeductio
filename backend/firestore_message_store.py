@@ -6,7 +6,10 @@ message chains per topic. Supports multi-instance deployments with automatic
 consistency and efficient time-range queries.
 """
 
-from typing import Optional, List, Dict, Any
+import hashlib
+import threading
+from typing import Optional, List, Dict, Any, Set
+from google.api_core.exceptions import Conflict
 from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 from message_store import MessageStore
@@ -27,11 +30,27 @@ class FirestoreMessageStore(MessageStore):
         super().__init__()
         # No cache for remote storage (multi-instance safety)
         self._cache = None
+        # Spaces whose current-state index is known to be complete. The marker
+        # this caches is only ever set, never cleared, so caching it is safe
+        # across instances.
+        self._state_index_ready: Set[str] = set()
+        self._state_index_lock = threading.Lock()
 
         if project_id:
             self.db = firestore.Client(project=project_id, database=database_id)
         else:
             self.db = firestore.Client(database=database_id)
+
+    STATE_INDEX_VERSION = 1
+
+    @staticmethod
+    def _state_doc_id(path: str) -> str:
+        """Document ID for a state path (paths contain '/', which IDs can't)"""
+        return hashlib.sha256(path.encode("utf-8")).hexdigest()
+
+    def _state_ref(self, space_id: str, path: str):
+        return self.db.collection('spaces').document(space_id) \
+                      .collection('state_current').document(self._state_doc_id(path))
 
     def add_message(
         self,
@@ -104,10 +123,30 @@ class FirestoreMessageStore(MessageStore):
             })
 
             # Update chain head
-            transaction.set(topic_ref, {
+            topic_update = {
                 'chain_head': message_hash,
                 'last_updated': server_timestamp
-            }, merge=True)
+            }
+
+            if topic_id == "state":
+                # Keep the current-state index in step, in the same
+                # transaction. A delete is kept as a row with empty data, so
+                # a missing row always means "never written".
+                transaction.set(self._state_ref(space_id, msg_type), {
+                    'path': msg_type,
+                    'message_hash': message_hash,
+                    'prev_hash': prev_hash,
+                    'data': data,
+                    'sender': sender,
+                    'signature': signature,
+                    'server_timestamp': server_timestamp
+                })
+                if not topic_doc.exists:
+                    # A state chain started by this code is indexed from its
+                    # first message
+                    topic_update['state_index_version'] = self.STATE_INDEX_VERSION
+
+            transaction.set(topic_ref, topic_update, merge=True)
 
         # Execute transaction
         transaction = self.db.transaction()
@@ -294,52 +333,186 @@ class FirestoreMessageStore(MessageStore):
             'server_timestamp': doc_data['server_timestamp']
         }
 
+    # ------------------------------------------------------------------
+    # Current state index
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _state_doc_to_message(doc_data: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            'message_hash': doc_data['message_hash'],
+            'topic_id': 'state',
+            'type': doc_data['path'],
+            'prev_hash': doc_data['prev_hash'],
+            'data': doc_data['data'],
+            'sender': doc_data['sender'],
+            'signature': doc_data['signature'],
+            'server_timestamp': doc_data['server_timestamp']
+        }
+
+    def _ensure_state_index(self, space_id: str) -> None:
+        """
+        Make sure the space's current-state index is complete before reading it.
+
+        A state chain started by this code is indexed from its first message.
+        One started before the index existed is backfilled once, here.
+        """
+        if space_id in self._state_index_ready:
+            return
+        topic_ref = self.db.collection('spaces').document(space_id) \
+                          .collection('topics').document('state')
+        topic_doc = topic_ref.get()
+        if not topic_doc.exists:
+            return  # No state yet; the first write will mark the index
+        if topic_doc.to_dict().get('state_index_version') == self.STATE_INDEX_VERSION:
+            with self._state_index_lock:
+                self._state_index_ready.add(space_id)
+            return
+        self.backfill_state_index(space_id)
+
+    def backfill_state_index(self, space_id: str) -> None:
+        """
+        Build the current-state index for a state chain written before it existed.
+
+        Safe to run while other instances write: every write by this code
+        updates the index in its chain transaction, so an index document that
+        already exists is at least as new as anything older code wrote, and a
+        missing one is filled in with create(), which never overwrites. When
+        done, the topic is marked so no instance backfills it again.
+
+        Older code that doesn't maintain the index must not write to the same
+        database once this has run.
+        """
+        topic_ref = self.db.collection('spaces').document(space_id) \
+                          .collection('topics').document('state')
+        latest: Dict[str, Dict[str, Any]] = {}
+        query = topic_ref.collection('messages').order_by('server_timestamp')
+        for doc in query.stream():
+            msg = doc.to_dict()
+            path = msg['type']
+            current = latest.get(path)
+            if current is None or msg['server_timestamp'] > current['server_timestamp']:
+                latest[path] = msg
+
+        for path, msg in latest.items():
+            try:
+                self._state_ref(space_id, path).create({
+                    'path': path,
+                    'message_hash': msg['message_hash'],
+                    'prev_hash': msg['prev_hash'],
+                    'data': msg['data'],
+                    'sender': msg['sender'],
+                    'signature': msg['signature'],
+                    'server_timestamp': msg['server_timestamp']
+                })
+            except Conflict:
+                pass  # Written by a chain append, which is newer
+
+        topic_ref.set({'state_index_version': self.STATE_INDEX_VERSION}, merge=True)
+        with self._state_index_lock:
+            self._state_index_ready.add(space_id)
+
+    def get_current_state(
+        self,
+        space_id: str,
+        path: str
+    ) -> Optional[Dict[str, Any]]:
+        """Current state at a path, from the state index (None if absent or deleted)"""
+        self._ensure_state_index(space_id)
+        doc = self._state_ref(space_id, path).get()
+        if not doc.exists:
+            return None
+        doc_data = doc.to_dict()
+        if not doc_data.get('data') or doc_data.get('path') != path:
+            return None
+        return self._state_doc_to_message(doc_data)
+
+    def list_current_state(
+        self,
+        space_id: str,
+        prefix: str
+    ) -> List[Dict[str, Any]]:
+        """
+        Current state of every path under prefix, ordered by path (deletes left out).
+
+        A range query on the single field 'path', so Firestore's automatic
+        single-field index covers it; no composite index is needed.
+        """
+        self._ensure_state_index(space_id)
+        index_ref = self.db.collection('spaces').document(space_id) \
+                          .collection('state_current')
+        if prefix:
+            # Paths are ASCII slugs, so every path starting with prefix sorts
+            # in [prefix, prefix + U+FFFF)
+            query = index_ref.where(filter=FieldFilter('path', '>=', prefix)) \
+                             .where(filter=FieldFilter('path', '<', prefix + '\uffff')) \
+                             .order_by('path')
+        else:
+            query = index_ref.order_by('path')
+
+        results = []
+        for doc in query.stream():
+            doc_data = doc.to_dict()
+            if not doc_data.get('data') or not doc_data['path'].startswith(prefix):
+                continue
+            results.append(self._state_doc_to_message(doc_data))
+        return results
+
+    # ------------------------------------------------------------------
+    # Tool usage
+    # ------------------------------------------------------------------
+
+    def _tool_usage_ref(self, space_id: str, tool_id: str):
+        return self.db.collection('spaces').document(space_id) \
+                      .collection('tool_usage').document(tool_id)
+
     def initialize_tool_usage(self, space_id: str, tool_id: str) -> None:
-        """Initialize tool usage tracking for a use-limited tool."""
-        doc_ref = self.db.collection('spaces').document(space_id) \
-                        .collection('tool_usage').document(tool_id)
+        """Create the usage record (use_count=0) if there isn't one; never resets"""
+        try:
+            self._tool_usage_ref(space_id, tool_id).create({
+                'use_count': 0,
+                'last_used_at': None
+            })
+        except Conflict:
+            pass  # Already exists; keep its count
 
-        doc_ref.set({
-            'use_count': 0,
-            'last_used_at': None
-        })
-
-    def increment_tool_usage(self, space_id: str, tool_id: str, timestamp: int) -> int:
-        """
-        Increment tool use count and return new count using Firestore transaction.
-
-        This is operational metadata (NOT part of space state).
-
-        Args:
-            space_id: Space identifier
-            tool_id: Tool identifier (T_*)
-            timestamp: Current timestamp in milliseconds
-
-        Returns:
-            New use count after increment
-        """
-        doc_ref = self.db.collection('spaces').document(space_id) \
-                        .collection('tool_usage').document(tool_id)
+    def try_consume_tool_use(
+        self,
+        space_id: str,
+        tool_id: str,
+        use_limit: int,
+        timestamp: int
+    ) -> bool:
+        """Atomically count one use if below use_limit (in a transaction)"""
+        doc_ref = self._tool_usage_ref(space_id, tool_id)
 
         @firestore.transactional
-        def update_in_transaction(transaction, doc_ref):
+        def consume(transaction):
             snapshot = doc_ref.get(transaction=transaction)
+            count = snapshot.get('use_count') if snapshot.exists else 0
+            if count >= use_limit:
+                return False
+            transaction.set(doc_ref, {
+                'use_count': count + 1,
+                'last_used_at': timestamp
+            }, merge=True)
+            return True
 
-            if snapshot.exists:
-                # Increment existing count
-                current_count = snapshot.get('use_count')
-                new_count = current_count + 1
-                transaction.update(doc_ref, {
-                    'use_count': new_count,
-                    'last_used_at': timestamp
-                })
-                return new_count
-            else:
-                # Tool not initialized
-                raise ValueError(f"Tool {tool_id} not initialized for space {space_id}")
+        # Contended transactions are retried; allow plenty of attempts so
+        # parallel uses fail only on the limit, not on contention
+        return consume(self.db.transaction(max_attempts=50))
 
-        transaction = self.db.transaction()
-        return update_in_transaction(transaction, doc_ref)
+    def release_tool_use(self, space_id: str, tool_id: str) -> None:
+        """Give back one counted use (never below 0)"""
+        doc_ref = self._tool_usage_ref(space_id, tool_id)
+
+        @firestore.transactional
+        def release(transaction):
+            snapshot = doc_ref.get(transaction=transaction)
+            if snapshot.exists and snapshot.get('use_count') > 0:
+                transaction.update(doc_ref, {'use_count': snapshot.get('use_count') - 1})
+
+        release(self.db.transaction(max_attempts=50))
 
     def get_tool_usage(self, space_id: str, tool_id: str) -> Optional[Dict[str, Any]]:
         """

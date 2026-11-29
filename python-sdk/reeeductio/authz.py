@@ -12,7 +12,8 @@ anything these reject means the server misbehaved. Where the backend
 documents a rule it doesn't actually enforce, these follow what it enforces.
 
 Known gaps compared to the server:
-- Tool use limits are counted by the server across all topics; not checked.
+- Tool use limits (counted by the server across every kind of write) and
+  tool expires_at are enforced by the server only; not checked (M4).
 - For data, the client can't see earlier versions of an entry, so it can't
   tell create from modify, or check must_be_owner on modify.
 """
@@ -355,7 +356,24 @@ def _is_role_grant_path(path: str) -> bool:
     return len(parts) >= 5 and parts[0] == "auth" and parts[1] == "users" and parts[3] == "roles"
 
 
-def _capability_grant_ok(view: StateView, space_id: str, path: str, cap: dict, granted_by: str) -> bool:
+def _trusted_tool_creator(view: StateView, space_id: str, tool_id: str, seen: frozenset[str]) -> str | None:
+    """
+    The sender of the tool's registration in force (auth/tools/{tool_id}), if
+    still trusted; None if there's none, it was removed, or tools form a cycle.
+    """
+    if tool_id in seen:
+        return None
+    entry = view.get(f"auth/tools/{tool_id}")
+    if entry is None or not entry.sender:
+        return None
+    if not is_trusted(view, space_id, entry.sender):
+        return None
+    return entry.sender
+
+
+def _capability_grant_ok(
+    view: StateView, space_id: str, path: str, cap: dict, granted_by: str, seen: frozenset[str] = frozenset()
+) -> bool:
     if not is_valid_capability(cap):
         return False
     if len(path.strip("/").split("/")) < 3:
@@ -363,14 +381,21 @@ def _capability_grant_ok(view: StateView, space_id: str, path: str, cap: dict, g
     if is_admin(space_id, granted_by):
         return True
     if _is_tool(granted_by):
-        return True  # Tools need only write permission on the path, checked separately
+        # A tool needs permission on the path (checked separately) and may only
+        # grant what its creator could grant now (AUDIT_2026_11 H6)
+        creator = _trusted_tool_creator(view, space_id, granted_by, seen)
+        if creator is None:
+            return False
+        return _capability_grant_ok(view, space_id, path, cap, creator, seen | {granted_by})
     granter_caps = _user_caps(view, space_id, granted_by)
     if not any(capability_grants(c, "create", "state/auth/users/{any}/rights/", granted_by) for c in granter_caps):
         return False
     return _has_superset(granter_caps, [cap])
 
 
-def _role_grant_ok(view: StateView, space_id: str, path: str, granted_by: str, at_time: int) -> bool:
+def _role_grant_ok(
+    view: StateView, space_id: str, path: str, granted_by: str, at_time: int, seen: frozenset[str] = frozenset()
+) -> bool:
     parts = path.strip("/").split("/")
     if len(parts) < 5:
         return False
@@ -378,7 +403,12 @@ def _role_grant_ok(view: StateView, space_id: str, path: str, granted_by: str, a
     if is_admin(space_id, granted_by):
         return True
     if _is_tool(granted_by):
-        return True  # Limited by permission on the role path, checked separately
+        # Limited by permission on the role path (checked separately) and by
+        # what its creator could grant now (H6); it needn't hold the role itself
+        creator = _trusted_tool_creator(view, space_id, granted_by, seen)
+        if creator is None:
+            return False
+        return _role_grant_ok(view, space_id, path, creator, at_time, seen | {granted_by})
     role_caps = _load_caps(view, f"auth/roles/{role_id}/rights/")
     if not role_caps:
         return True

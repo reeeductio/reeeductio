@@ -336,7 +336,7 @@ def test_registration_trust_is_cached_by_message(unique_space, unique_admin_keyp
 
     assert unique_space.authz.verify_chain_of_trust(space_id, user_id)
     entry = unique_space.state_store.get_state(space_id, f"auth/users/{user_id}")
-    assert unique_space.authz._registration_cache[(space_id, entry["message_hash"])] is True
+    assert unique_space.authz._registration_cache.get((space_id, entry["message_hash"])) is True
 
     # Same answer from the cache
     assert unique_space.authz.verify_chain_of_trust(space_id, user_id)

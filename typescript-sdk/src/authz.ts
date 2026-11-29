@@ -13,7 +13,8 @@
  * actually enforce, these follow what it enforces.
  *
  * Known gaps compared to the server:
- * - Tool use limits are counted by the server across all topics; not checked.
+ * - Tool use limits (counted by the server across every kind of write) and
+ *   tool expires_at are enforced by the server only; not checked (M4).
  * - For data, the client can't see earlier versions of an entry, so it can't
  *   tell create from modify, or check must_be_owner on modify.
  */
@@ -344,22 +345,60 @@ function isRoleGrantPath(path: string): boolean {
   return parts.length >= 5 && parts[0] === 'auth' && parts[1] === 'users' && parts[3] === 'roles';
 }
 
-function capabilityGrantOk(view: StateView, spaceId: string, path: string, cap: unknown, grantedBy: string): boolean {
+/**
+ * The sender of the tool's registration in force (auth/tools/{toolId}), if
+ * still trusted; null if there's none, it was removed, or tools form a cycle.
+ */
+function trustedToolCreator(view: StateView, spaceId: string, toolId: string, seen: ReadonlySet<string>): string | null {
+  if (seen.has(toolId)) return null;
+  const entry = view.get(`auth/tools/${toolId}`);
+  if (entry === null || !entry.sender) return null;
+  if (!isTrusted(view, spaceId, entry.sender)) return null;
+  return entry.sender;
+}
+
+function capabilityGrantOk(
+  view: StateView,
+  spaceId: string,
+  path: string,
+  cap: unknown,
+  grantedBy: string,
+  seen: ReadonlySet<string> = new Set(),
+): boolean {
   if (!isValidCapability(cap)) return false;
   if (strip(path).split('/').length < 3) return false;
   if (isAdmin(spaceId, grantedBy)) return true;
-  if (isTool(grantedBy)) return true; // Tools need only write permission on the path, checked separately
+  if (isTool(grantedBy)) {
+    // A tool needs permission on the path (checked separately) and may only
+    // grant what its creator could grant now (AUDIT_2026_11 H6)
+    const creator = trustedToolCreator(view, spaceId, grantedBy, seen);
+    if (creator === null) return false;
+    return capabilityGrantOk(view, spaceId, path, cap, creator, new Set([...seen, grantedBy]));
+  }
   const granterCaps = userCaps(view, spaceId, grantedBy);
   if (!granterCaps.some((c) => capabilityGrants(c, 'create', 'state/auth/users/{any}/rights/', grantedBy))) return false;
   return hasSuperset(granterCaps, [cap]);
 }
 
-function roleGrantOk(view: StateView, spaceId: string, path: string, grantedBy: string, atTime: number): boolean {
+function roleGrantOk(
+  view: StateView,
+  spaceId: string,
+  path: string,
+  grantedBy: string,
+  atTime: number,
+  seen: ReadonlySet<string> = new Set(),
+): boolean {
   const parts = strip(path).split('/');
   if (parts.length < 5) return false;
   const roleId = parts[4];
   if (isAdmin(spaceId, grantedBy)) return true;
-  if (isTool(grantedBy)) return true; // Limited by permission on the role path, checked separately
+  if (isTool(grantedBy)) {
+    // Limited by permission on the role path (checked separately) and by what
+    // its creator could grant now (H6); it needn't hold the role itself
+    const creator = trustedToolCreator(view, spaceId, grantedBy, seen);
+    if (creator === null) return false;
+    return roleGrantOk(view, spaceId, path, creator, atTime, new Set([...seen, grantedBy]));
+  }
   const rCaps = loadCaps(view, `auth/roles/${roleId}/rights/`);
   if (rCaps.length === 0) return true;
   const granterCaps = [...userCaps(view, spaceId, grantedBy), ...roleCaps(view, spaceId, grantedBy, atTime)];

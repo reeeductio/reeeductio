@@ -62,7 +62,7 @@ Another example is for "bot" accounts where I want to give limited access to som
 The big motivating example is letting users join the space from a text message.  This is *almost* like joining from a QR code.  In either case, we want to create some special key that can create new users in the room.  But we *do not* want the key itself to be usable as a user key.  We don't want it posting messages, and we definitely don't want it downloading and decrypting everything that's already in the room.  The naive version would be to include the symmetric root key in the invite / QR code.  But then if we are not careful, if the join key is a full user key, then anyone who learns the invite can connect to the space as the join key, download all of our messages (and our state) and decrypt everything, all without ever being detected.  So we definitely don't want that.  It seems the solution is to make the join key *not* a full regular user in the space.  So then a new user (either legitimate or a bad guy who saw the invite) must create a new user key in the space WHERE WE CAN SEE THEM, and only then can they download our data and use the symmetric root to decrypt it.  An incremental improvement above and beyond that would be to encrypt the symmetric root with a key-wrap key (KWK) and save it somewhere in the state.  We include the KWK in the invite instead of the root key.  Then the new users can connect, download the wrapped key, and unwrap with the KWK to recover the root secret.  It doesn't prevent a malicious chat platform from stealing all of our stuff, but it does prevent them from doing it without our notice.
 
 I think the critical factor for tools must be that a tool has different authorization requirements from those of a user.
-* A tool can create users and tools, and can grant rights.  Unlike a user, it is not required to have all of the powers that it itself is granting.  So for example we can have a tool that can create new users, and can grant them the "user" role even though it does not have that role itself.  It can only create users (and grant the role if we want to make it explicit).
+* A tool can create users and tools, and can grant rights.  Unlike a user, it is not required to have all of the powers that it itself is granting.  So for example we can have a tool that can create new users, and can grant them the "user" role even though it does not have that role itself.  It can only create users (and grant the role if we want to make it explicit).  But it can never grant more than its creator could grant directly (see [Grants made by tools](#grants-made-by-tools)).
 * A tool does not inherit any rights other than those it is explicitly granted in the state
 
 As an extra step, it would be cool if each tool could have a limited number of uses.  (Like in Minecraft, ha!) This requires the space to keep track of the use count for each tool, but oh well that's not *too* much extra work.  All we need is one more table in the database.
@@ -77,8 +77,8 @@ This is parallel to user storage:
 
 The key differences between tools and users are:
 1. **No ambient authority** - Tools ONLY have the capabilities explicitly granted in `auth/tools/{id}/rights/`. They cannot read messages, access user data, or perform any actions without explicit capabilities. However, tools CAN authenticate via challenge/verify to obtain JWT tokens for making API requests (e.g., security camera uploading photos).
-2. **Use-count limiting** - Tools can have a `use_limit` field that decrements with each use
-3. **Expiration** - Tools can have an `expires_at` timestamp for auto-revocation
+2. **Use-count limiting** - Tools can have a `use_limit` field: the number of writes the tool may ever make (see [Tool use limits](#tool-use-limits))
+3. **Expiration** - Tools can have an `expires_at` timestamp (ms) after which the server refuses their writes
 
 ### Tool Permission Model
 
@@ -130,16 +130,45 @@ This prevents attacks where a tool with permission to write `auth/users/U123/rol
 
 ### Tool Creation Requirements
 
-A tool can only be created if:
+A tool is created by writing its registration at `auth/tools/{tool_id}`, then its rights at `auth/tools/{tool_id}/rights/{cap_id}`. Each is an ordinary state write:
 
-1. Creator has `create` or `write` permission on `auth/tools/{tool_id}`
-2. **Creator has superset permission for each capability being granted to the tool**
-3. Tool definition is properly signed by creator
-4. Path-content consistency rules are satisfied (tool_id in data matches path)
+1. The registration needs `create` or `write` permission on `state/auth/tools/{tool_id}`, and the writer must be trusted (like every write).
+2. **Each right given to the tool goes through the grant check**: the writer must hold a superset of the capability (and the right to grant capabilities), exactly as when granting to a user.
+3. Every state write is signed by its writer.
 
-The critical security property is #2: you cannot create a tool more powerful than yourself. For example, if you only have the "user" role, you cannot create a tool with the capability `{"op": "create", "path": "auth/users/*/roles/admin"}` because you lack that capability yourself.
+The critical security property is #2: you cannot create a tool more powerful than yourself. For example, if you only have the "user" role, you cannot give a tool the capability `{"op": "create", "path": "state/auth/users/{any}/roles/admin"}` because you lack that capability yourself.
 
-This prevents privilege escalation through tool creation.
+(The `tool_id` path-content consistency rule above is documented but not yet enforced on write. There used to be a `verify_tool_creation` check for these rules, but it was never called and has been removed; rules 1 and 2 are enforced by the ordinary write checks.)
+
+### Grants made by tools
+
+A tool that grants a capability (`auth/users/{id}/rights/…`, `auth/tools/{id}/rights/…`, `auth/roles/{id}/rights/…`) or a role (`auth/users/{id}/roles/{role}`) is limited twice. The grant must be within both:
+
+1. **The tool's own rights.** It needs `create` (or `write`) permission on the grant's path. This is what limits an invitation tool to granting one role: `{"op": "create", "path": "state/auth/users/{any}/roles/user"}`. The tool doesn't need to hold the rights it grants.
+2. **Its creator's rights, as they stand at the time of the grant.** The grant must be one the creator could make directly, by the user rules above (the grant right plus a superset of what's granted). The creator is the sender of the tool's registration in force at `auth/tools/{tool_id}`, and must still be trusted. If the creator has since been removed, or has lost the right, the tool's grants fail. A tool created by another tool answers to that tool's creator, and so on up the chain; a cycle is rejected. Tools created by the space admin can grant anything their own rights allow.
+
+Without rule 2, a user with tool-creation and grant rights could create a tool, give it the grant right, and have it grant the user anything (AUDIT_2026_11 H6). The backend (`authorization.py`) and both SDKs' state replays (`authz.py`, `authz.ts`) apply the same rule.
+
+### Tool use limits
+
+A tool with `"use_limit": N` in its registration may make at most N successful writes, ever:
+
+- **What counts:** every write by the tool: a message post on any topic (including state writes, so a grant or a member creation is one use), a data write or delete, and a blob upload. Reads and logins don't count. A write that is rejected, or fails, doesn't count.
+- **Atomicity:** the use is counted after the write has been authorized and just before it is committed, with one atomic "increment if below limit" step (a conditional `UPDATE` on SQL, a transaction on Firestore), and given back if the commit fails. Parallel requests, on any number of server instances, can't exceed the limit.
+- **The counter** is created (at 0) when the tool's registration is created by an authorized write, only if no counter exists. Nothing resets it: deleting and re-creating the tool keeps its count.
+- **Malformed limits fail closed:** a `use_limit` that isn't a non-negative integer, or an `expires_at` that isn't a number, stops the tool writing.
+- **Expiry:** once `expires_at` (ms) has passed, the server refuses all the tool's writes. Reads and logins by an expired tool aren't blocked yet (AUDIT_2026_11 M4).
+
+The count lives on the server (it's operational metadata, not state), so clients can't check it; see M4.
+
+### Real-time stream (WebSocket)
+
+`/spaces/{space_id}/stream` sends a member each new message only if that member may read it through the REST API:
+
+- a message on topic `t` needs `read` on `topics/{t}/messages/`, the same check as `GET /topics/{t}/messages`;
+- a `state` message goes to any member, as `GET /topics/state/messages` allows (the stream additionally requires the member to still be registered).
+
+Tools follow the same rules, so a tool only receives topics it has a read capability for. Membership is checked when the socket connects (a removed member's still-valid JWT is refused), at each keep-alive, and at each broadcast; deleting `auth/users/{id}` or `auth/tools/{id}` closes that member's open sockets. Each broadcast is checked against current state, so revoking a right or a role, or a role expiring, takes effect from the next message. (Decisions are cached per member and topic only until the state chain head moves or a relevant role expiry passes.)
 
 ### Path Syntax
 

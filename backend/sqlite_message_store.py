@@ -13,6 +13,12 @@ from lru_cache import LRUCache
 class SqliteMessageStore(SqlMessageStore):
     """Store messages in SQLite database"""
 
+    # Each space's SQLite file belongs to one server process. Even so, only
+    # immutable facts (messages by hash) are cached; writes take the write lock
+    # up front (BEGIN IMMEDIATE), so the chain check stays atomic even if
+    # several processes do share a file.
+    single_process = True
+
     def __init__(self, db_path: str, cache_size: int = 1000):
         """
         Initialize SQLite message storage
@@ -24,8 +30,7 @@ class SqliteMessageStore(SqlMessageStore):
         super().__init__()
         self.db_path = db_path
 
-        # Initialize LRU cache for local SQLite storage
-        # Safe because SQLite is local to this process
+        # Cache of messages by hash (immutable, so safe in any deployment)
         self._cache = LRUCache(max_size=cache_size)
 
         self._init_db()
@@ -43,6 +48,10 @@ class SqliteMessageStore(SqlMessageStore):
             raise
         finally:
             conn.close()
+
+    def _begin_write(self, cursor) -> None:
+        """Take SQLite's write lock now rather than at the first write"""
+        cursor.execute("BEGIN IMMEDIATE")
 
     def _get_placeholder(self, position: int = 0) -> str:
         """SQLite uses ? for parameter placeholders"""
