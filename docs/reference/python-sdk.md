@@ -108,7 +108,7 @@ for msg in msgs:
 
 ### `get_messages(topic_id, from_timestamp=None, to_timestamp=None, limit=100) → list[Message]`
 
-Retrieve messages from a topic. Results are ordered by `server_timestamp` ascending.
+Retrieve messages from a topic. Results are ordered by `server_timestamp` ascending. They must form one chain with strictly increasing timestamps, or `ChainError` is raised. With a `local_store`, new messages must also extend the topic's cached head, so a server that forks or rolls back a cached topic is caught; messages are cached only after they're authorized. `get_messages('state')` is answered from the verified state (see `sync_state`).
 
 ```python
 msgs = space.get_messages('general', limit=50)

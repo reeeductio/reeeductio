@@ -6,14 +6,27 @@
  */
 
 import type { Message } from './types.js';
-import type { MessageStore, MessageStoreQuery } from './local_store.js';
+import { advancesHead } from './local_store.js';
+import type { ChainHead, MessageStore, MessageStoreQuery } from './local_store.js';
 
 /** IndexedDB database name */
 const DB_NAME = 'reeeductio-messages';
-/** Database version - increment when schema changes */
-const DB_VERSION = 1;
+/**
+ * Database version - increment when schema changes.
+ * Version 2 added the heads store and stopped overwriting messages (audit
+ * 2026-11 H4); messages cached by version 1 are discarded on upgrade, since a
+ * server could have rewritten them.
+ */
+const DB_VERSION = 2;
 /** Object store name for messages */
 const STORE_NAME = 'messages';
+/** Object store name for each topic's head (the fork anchor) */
+const HEADS_STORE = 'heads';
+
+/** A topic's head, keyed by space|topic. */
+interface StoredHead extends ChainHead {
+  _key: string;
+}
 
 /**
  * Stored message with space_id included for indexing.
@@ -38,14 +51,14 @@ interface StoredMessage extends Message {
  * const store = new IndexedDBMessageStore();
  * await store.open();
  *
- * // Store messages fetched from server
+ * // Store messages the client has verified (oldest first)
  * await store.putMessages(spaceId, messages);
  *
  * // Retrieve cached messages
  * const cached = await store.getMessages(spaceId, topicId, { limit: 100 });
  *
- * // Check latest timestamp for incremental sync
- * const lastTs = await store.getLatestTimestamp(spaceId, topicId);
+ * // The topic's head: the client's fork anchor
+ * const head = await store.getHead(spaceId, topicId);
  *
  * // Close when done (optional, but recommended)
  * store.close();
@@ -106,6 +119,14 @@ export class IndexedDBMessageStore implements MessageStore {
       request.onupgradeneeded = (event) => {
         const db = (event.target as IDBOpenDBRequest).result;
 
+        // Messages from version 1 may have been overwritten by the server
+        if (event.oldVersion < 2 && db.objectStoreNames.contains(STORE_NAME)) {
+          request.transaction?.objectStore(STORE_NAME).clear();
+        }
+        if (!db.objectStoreNames.contains(HEADS_STORE)) {
+          db.createObjectStore(HEADS_STORE, { keyPath: '_key' });
+        }
+
         // Create messages object store
         if (!db.objectStoreNames.contains(STORE_NAME)) {
           const store = db.createObjectStore(STORE_NAME, { keyPath: '_key' });
@@ -135,25 +156,12 @@ export class IndexedDBMessageStore implements MessageStore {
     return `${spaceId}|${topicId}|${messageHash}`;
   }
 
+  private headKey(spaceId: string, topicId: string): string {
+    return `${spaceId}|${topicId}`;
+  }
+
   async putMessage(spaceId: string, message: Message): Promise<void> {
-    const db = await this.ensureOpen();
-
-    const stored: StoredMessage = {
-      ...message,
-      _key: this.messageKey(spaceId, message.topic_id, message.message_hash),
-      _spaceId: spaceId,
-    };
-
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
-      const store = tx.objectStore(STORE_NAME);
-
-      const request = store.put(stored);
-      request.onerror = () => reject(new Error(`Failed to store message: ${request.error?.message}`));
-
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(new Error(`Transaction failed: ${tx.error?.message}`));
-    });
+    return this.putMessages(spaceId, [message]);
   }
 
   async putMessages(spaceId: string, messages: Message[]): Promise<void> {
@@ -162,20 +170,66 @@ export class IndexedDBMessageStore implements MessageStore {
     const db = await this.ensureOpen();
 
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const tx = db.transaction([STORE_NAME, HEADS_STORE], 'readwrite');
       const store = tx.objectStore(STORE_NAME);
+      const heads = tx.objectStore(HEADS_STORE);
+      const current = new Map<string, ChainHead | null>();
+      const fail = (what: string, error: DOMException | null) => reject(new Error(`${what}: ${error?.message}`));
 
-      for (const message of messages) {
-        const stored: StoredMessage = {
-          ...message,
-          _key: this.messageKey(spaceId, message.topic_id, message.message_hash),
-          _spaceId: spaceId,
+      // One message at a time, in order: never overwrite, then advance the head
+      const next = (i: number): void => {
+        if (i >= messages.length) return;
+        const message = messages[i];
+        const key = this.messageKey(spaceId, message.topic_id, message.message_hash);
+        const headKey = this.headKey(spaceId, message.topic_id);
+        const existing = store.get(key);
+        existing.onerror = () => fail('Failed to read message', existing.error);
+        existing.onsuccess = () => {
+          if (existing.result === undefined) {
+            const stored: StoredMessage = { ...message, _key: key, _spaceId: spaceId };
+            store.put(stored);
+          }
+          const withHead = (head: ChainHead | null) => {
+            if (advancesHead(head, message)) {
+              const newHead: StoredHead = {
+                _key: headKey,
+                message_hash: message.message_hash,
+                server_timestamp: message.server_timestamp,
+              };
+              heads.put(newHead);
+              current.set(headKey, newHead);
+            } else {
+              current.set(headKey, head);
+            }
+            next(i + 1);
+          };
+          if (current.has(headKey)) {
+            withHead(current.get(headKey) ?? null);
+          } else {
+            const read = heads.get(headKey);
+            read.onerror = () => fail('Failed to read head', read.error);
+            read.onsuccess = () => withHead((read.result as StoredHead | undefined) ?? null);
+          }
         };
-        store.put(stored);
-      }
+      };
+      next(0);
 
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(new Error(`Transaction failed: ${tx.error?.message}`));
+      tx.onerror = () => fail('Transaction failed', tx.error);
+    });
+  }
+
+  async getHead(spaceId: string, topicId: string): Promise<ChainHead | null> {
+    const db = await this.ensureOpen();
+
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(HEADS_STORE, 'readonly');
+      const request = tx.objectStore(HEADS_STORE).get(this.headKey(spaceId, topicId));
+      request.onsuccess = () => {
+        const stored = request.result as StoredHead | undefined;
+        resolve(stored ? { message_hash: stored.message_hash, server_timestamp: stored.server_timestamp } : null);
+      };
+      request.onerror = () => reject(new Error(`Failed to get head: ${request.error?.message}`));
     });
   }
 
@@ -362,11 +416,22 @@ export class IndexedDBMessageStore implements MessageStore {
     const db = await this.ensureOpen();
 
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const tx = db.transaction([STORE_NAME, HEADS_STORE], 'readwrite');
       const store = tx.objectStore(STORE_NAME);
       const index = store.index('space_topic_time');
 
       let deleted = 0;
+
+      // Deleting everything discards the heads too; deleting older messages keeps them
+      if (beforeTimestamp === undefined) {
+        const heads = tx.objectStore(HEADS_STORE);
+        if (topicId !== undefined) {
+          heads.delete(this.headKey(spaceId, topicId));
+        } else {
+          // Keys are `${spaceId}|${topicId}`; '}' sorts after '|'
+          heads.delete(IDBKeyRange.bound(`${spaceId}|`, `${spaceId}}`, false, true));
+        }
+      }
 
       // Build range based on filters
       let range: IDBKeyRange;
@@ -435,8 +500,9 @@ export class IndexedDBMessageStore implements MessageStore {
     const db = await this.ensureOpen();
 
     return new Promise((resolve, reject) => {
-      const tx = db.transaction(STORE_NAME, 'readwrite');
+      const tx = db.transaction([STORE_NAME, HEADS_STORE], 'readwrite');
       const store = tx.objectStore(STORE_NAME);
+      tx.objectStore(HEADS_STORE).clear();
       const request = store.clear();
 
       request.onerror = () => reject(new Error(`Failed to clear store: ${request.error?.message}`));

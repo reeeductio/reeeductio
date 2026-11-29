@@ -15,7 +15,7 @@ import httpx
 import pytest
 
 from reeeductio import ChainError, UnauthorizedWriteError
-from reeeductio import blobs
+from reeeductio import blobs, topic_cache
 from reeeductio.crypto import encrypt_aes_gcm
 from reeeductio.exceptions import BlobError
 from reeeductio.auth import AsyncAuthSession, AuthSession
@@ -419,7 +419,6 @@ class EvilServer(FakeServer):
         return super().handler(request)
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT_2026_11 H4: cache rows are overwritten and ordered by timestamp")
 @both_classes
 async def test_state_fork_detected_after_cached_timestamp_rewrite(owner, tmp_path, cls):
     server = EvilServer()
@@ -460,7 +459,6 @@ async def test_state_fork_detected_after_cached_timestamp_rewrite(owner, tmp_pat
 # --- M1: topic forks and cache poisoning ------------------------------------
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT_2026_11 M1: topic fork from genesis is merged")
 @both_classes
 async def test_topic_fork_from_genesis_rejected(owner, tmp_path, cls):
     server = FakeServer()
@@ -480,7 +478,6 @@ async def test_topic_fork_from_genesis_rejected(owner, tmp_path, cls):
         await call(space.get_messages("chat"))
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT_2026_11 M1: messages are cached before authorization")
 @both_classes
 async def test_unauthorized_messages_are_not_cached(owner, tmp_path, cls):
     server = FakeServer()
@@ -496,3 +493,497 @@ async def test_unauthorized_messages_are_not_cached(owner, tmp_path, cls):
     with pytest.raises(UnauthorizedWriteError):
         await call(space.get_messages("chat"))
     assert store.get_latest_timestamp(space_id, "chat") is None
+
+
+# --- H4 / M1: more cache-integrity tests ------------------------------------
+
+
+def _owner_space(owner, tmp_path, cls, server=None, db="l.db"):
+    """A space with one state message and a local store, plus its server."""
+    server = server or EvilServer()
+    state = StateChain(owner.to_space_id())
+    state.set_json("profiles/a", 1, owner)
+    server.routes["topics/state/messages"] = state
+    store = LocalMessageStore(tmp_path / db)
+    return server, state, store, make_space(server, owner, local_store=store, cls=cls)
+
+
+def _hashes(msgs):
+    return [m.message_hash for m in msgs]
+
+
+def _serve_by_hash(server, topic, *msgs):
+    for m in msgs:
+        server.routes[f"topics/{topic}/messages/{m.message_hash}"] = m
+
+
+def test_h4_store_never_overwrites_a_cached_row(owner, tmp_path):
+    sid = owner.to_space_id()
+    store = LocalMessageStore(tmp_path / "s.db")
+    m0, m1 = chain(sid, "chat", owner, 2)
+    store.put_messages(sid, [m0, m1])
+    store.put_message(sid, dataclasses.replace(m0, server_timestamp=10_000))
+    store.put_message(sid, dataclasses.replace(m1, server_timestamp=10_001))
+    assert store.get_message(sid, "chat", m0.message_hash).server_timestamp == m0.server_timestamp
+    assert store.get_message(sid, "chat", m1.message_hash).server_timestamp == m1.server_timestamp
+    assert store.get_head(sid, "chat") == (m1.message_hash, m1.server_timestamp)
+
+
+def test_h4_store_head_only_advances_along_the_chain(owner, tmp_path):
+    sid = owner.to_space_id()
+    store = LocalMessageStore(tmp_path / "s.db")
+    m0, m1, m2 = chain(sid, "chat", owner, 3)
+    other = make_msg(sid, "chat", "chat.text", None, b"other", owner, ts=99_999)
+    store.put_messages(sid, [m0, m1])
+    store.put_message(sid, other)  # newest by timestamp, but doesn't link to the head
+    store.put_message(sid, dataclasses.replace(m2, server_timestamp=m1.server_timestamp))  # links, not later
+    assert store.get_head(sid, "chat").message_hash == m1.message_hash
+
+
+def test_h4_old_cache_files_are_discarded(owner, tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE messages (message_hash TEXT PRIMARY KEY, space_id TEXT NOT NULL, topic_id TEXT NOT NULL, "
+        "type TEXT NOT NULL, prev_hash TEXT, data TEXT NOT NULL, sender TEXT NOT NULL, signature TEXT NOT NULL, "
+        "server_timestamp INTEGER NOT NULL)"
+    )
+    conn.execute("INSERT INTO messages VALUES ('M', 'S', 'state', 'p', NULL, '', 'U', 'sig', 1)")
+    conn.commit()
+    conn.close()
+    store = LocalMessageStore(path)
+    assert store.count_messages() == 0
+    # Reopening a current file keeps its rows
+    store.put_messages("S", chain(owner.to_space_id(), "chat", owner, 1))
+    assert LocalMessageStore(path).count_messages() == 1
+
+
+@both_classes
+async def test_h4_cached_timestamp_rewrite_through_topic_reads_is_rejected(owner, tmp_path, cls):
+    """The server re-sends a cached message with another timestamp: the row stays, and the read fails."""
+    server, _, store, space = _owner_space(owner, tmp_path, cls)
+    sid = owner.to_space_id()
+    msgs = chain(sid, "chat", owner, 2)
+    server.routes["topics/chat/messages"] = msgs
+    await call(space.get_messages("chat"))
+    server.routes["topics/chat/messages"] = [msgs[0], dataclasses.replace(msgs[1], server_timestamp=10_000)]
+    with pytest.raises(ChainError):
+        await call(space.get_messages("chat"))
+    assert store.get_message(sid, "chat", msgs[1].message_hash).server_timestamp == msgs[1].server_timestamp
+
+
+@both_classes
+async def test_h4_state_head_anchor_survives_a_restart(owner, tmp_path, cls):
+    server = FakeServer()
+    sid = owner.to_space_id()
+    state = StateChain(sid)
+    for p in ("a", "b", "c"):
+        state.set_json(f"profiles/{p}", 1, owner)
+    server.routes["topics/state/messages"] = state
+    path = tmp_path / "l.db"
+    replay = await call(make_space(server, owner, local_store=LocalMessageStore(path), cls=cls).sync_state())
+    assert LocalMessageStore(path).get_head(sid, "state") == (replay.head, replay.head_timestamp)
+
+    # Honest restart: the cached chain seeds the replay
+    restarted = make_space(server, owner, local_store=LocalMessageStore(path), cls=cls)
+    assert (await call(restarted.sync_state())).head == state.messages[-1].message_hash
+
+    # The server drops the last message, adding nothing: a restarted client still notices
+    rolled_back = StateChain(sid)
+    rolled_back.messages = state.messages[:-1]
+    server.routes["topics/state/messages"] = rolled_back
+    with pytest.raises(ChainError):
+        await call(make_space(server, owner, local_store=LocalMessageStore(path), cls=cls).sync_state())
+
+
+@both_classes
+async def test_h4_rollback_detected_in_a_warm_replay(owner, cls):
+    server = FakeServer()
+    state = StateChain(owner.to_space_id())
+    for p in ("a", "b"):
+        state.set_json(f"profiles/{p}", 1, owner)
+    server.routes["topics/state/messages"] = state
+    space = make_space(server, owner, cls=cls)
+    await call(space.sync_state())
+    await call(space.sync_state())  # nothing new is fine
+    state.messages.pop()
+    with pytest.raises(ChainError, match="already verified"):
+        await call(space.sync_state())
+
+
+@both_classes
+async def test_h4_cached_state_chain_rebuilt_by_prev_hash_when_timestamps_are_tampered(owner, tmp_path, cls):
+    import sqlite3
+
+    server = FakeServer()
+    sid = owner.to_space_id()
+    honest = StateChain(sid)
+    for p in ("a", "b", "c"):
+        honest.set_json(f"profiles/{p}", 1, owner)
+    server.routes["topics/state/messages"] = honest
+    path = tmp_path / "l.db"
+    await call(make_space(server, owner, local_store=LocalMessageStore(path), cls=cls).sync_state())
+
+    # Tamper with the file directly: genesis now sorts last
+    conn = sqlite3.connect(path)
+    conn.execute("UPDATE messages SET server_timestamp = 10000 WHERE message_hash = ?", (honest.messages[0].message_hash,))
+    conn.commit()
+    conn.close()
+
+    store = LocalMessageStore(path)
+    rebuilt = topic_cache.cached_chain(store, sid, "state")
+    assert _hashes(rebuilt) == _hashes(honest.messages)
+
+    # A fork from genesis is still caught after a restart
+    fork = StateChain(sid)
+    fork.messages.append(honest.messages[0])
+    fork.set_json("profiles/evil", 1, owner)
+    server.routes["topics/state/messages"] = fork
+    with pytest.raises(ChainError):
+        await call(make_space(server, owner, local_store=store, cls=cls).sync_state())
+
+
+@both_classes
+async def test_h4_state_reads_come_from_the_verified_replay(owner, tmp_path, cls):
+    server, state, store, space = _owner_space(owner, tmp_path, cls)
+    sid = owner.to_space_id()
+    state.set_json("profiles/b", 1, owner)
+    await call(space.sync_state())
+    stray = make_msg(sid, "state", "profiles/x", None, b"1", owner, ts=50_000)
+
+    def evil(request):
+        if request.url.path.endswith("/topics/state/messages") and request.url.params.get("limit") == "100":
+            return httpx.Response(200, json={"messages": [dataclasses.asdict(stray)]})
+        if request.url.path.endswith(f"/topics/state/messages/{stray.message_hash}"):
+            return httpx.Response(200, json=dataclasses.asdict(stray))
+
+    server.override = evil
+    assert _hashes(await call(space.get_messages("state"))) == _hashes(state.messages)
+    assert _hashes(await call(space.get_messages("state", from_timestamp=101, to_timestamp=101))) == [
+        state.messages[1].message_hash
+    ]
+    assert _hashes(await call(space.get_messages("state", from_timestamp=200, to_timestamp=0, limit=1))) == [
+        state.messages[-1].message_hash
+    ]
+    first = await call(space.get_message("state", state.messages[0].message_hash))
+    assert first == state.messages[0]
+    with pytest.raises(ChainError):
+        await call(space.get_message("state", stray.message_hash))
+    assert store.get_message(sid, "state", stray.message_hash) is None
+    assert store.get_head(sid, "state").message_hash == state.messages[-1].message_hash
+
+
+@both_classes
+async def test_h4_pruned_store_keeps_its_anchor(owner, tmp_path, cls):
+    server = FakeServer()
+    sid = owner.to_space_id()
+    seen = StateChain(sid)
+    for p in ("a", "b", "c"):
+        seen.set_json(f"profiles/{p}", 1, owner)
+    server.routes["topics/state/messages"] = seen
+    store = LocalMessageStore(tmp_path / "l.db")
+    await call(make_space(server, owner, local_store=store, cls=cls).sync_state())
+    store.delete_messages(sid, "state", before_timestamp=seen.messages[1].server_timestamp)
+    assert store.get_head(sid, "state").message_hash == seen.messages[-1].message_hash
+
+    rewritten = StateChain(sid)
+    rewritten.messages = seen.messages[:2]
+    rewritten.add("profiles/other", b"1", owner)
+    server.routes["topics/state/messages"] = rewritten
+    with pytest.raises(ChainError, match="seen earlier"):
+        await call(make_space(server, owner, local_store=store, cls=cls).sync_state())
+
+
+@both_classes
+async def test_m1_topic_fork_that_drops_the_cached_head_rejected(owner, tmp_path, cls):
+    server, _, store, space = _owner_space(owner, tmp_path, cls)
+    sid = owner.to_space_id()
+    honest = chain(sid, "chat", owner, 3, start_ts=1000)
+    server.routes["topics/chat/messages"] = honest
+    await call(space.get_messages("chat"))
+
+    # Only a new chain from genesis, with later timestamps
+    forked = chain(sid, "chat", owner, 2, start_ts=2000, msg_type="chat.other")
+    server.routes["topics/chat/messages"] = forked
+    with pytest.raises(ChainError):
+        await call(space.get_messages("chat"))
+    # A branch off an older cached message
+    branch = make_msg(sid, "chat", "chat.text", honest[0].message_hash, b"branch", owner, ts=3000)
+    server.routes["topics/chat/messages"] = honest + [branch]
+    with pytest.raises(ChainError):
+        await call(space.get_messages("chat"))
+    # The topic rolled back to an older message, with nothing new
+    server.routes["topics/chat/messages"] = honest[:2]
+    with pytest.raises(ChainError, match="no longer has"):
+        await call(space.get_messages("chat"))
+    for m in forked + [branch]:
+        assert store.get_message(sid, "chat", m.message_hash) is None
+    assert store.get_head(sid, "chat").message_hash == honest[-1].message_hash
+
+
+@both_classes
+async def test_m1_genesis_reserved_mid_chain_rejected_in_a_gap_fill(owner, tmp_path, cls):
+    """The new page links back through a gap that ends at a new genesis, not at the cached head."""
+    server, _, store, space = _owner_space(owner, tmp_path, cls)
+    sid = owner.to_space_id()
+    m0 = chain(sid, "chat", owner, 1)[0]
+    server.routes["topics/chat/messages"] = [m0]
+    await call(space.get_messages("chat"))
+    g0 = make_msg(sid, "chat", "chat.text", None, b"g0", owner, ts=2000)
+    g1 = make_msg(sid, "chat", "chat.text", g0.message_hash, b"g1", owner, ts=2001)
+    _serve_by_hash(server, "chat", g0)
+    server.routes["topics/chat/messages"] = [g1]  # doesn't echo the head either
+    with pytest.raises(ChainError, match="new chain"):
+        await call(space.get_messages("chat", from_timestamp=2001))
+    assert store.get_message(sid, "chat", g1.message_hash) is None
+
+
+@both_classes
+async def test_m1_chain_checked_when_nothing_is_cached(owner, tmp_path, cls):
+    server, _, store, space = _owner_space(owner, tmp_path, cls)
+    sid = owner.to_space_id()
+    a = chain(sid, "chat", owner, 2, start_ts=1000)
+    b = chain(sid, "chat", owner, 2, start_ts=2000, msg_type="other")
+    server.routes["topics/chat/messages"] = a + b  # two chains spliced together
+    with pytest.raises(ChainError):
+        await call(space.get_messages("chat"))
+    assert store.get_head(sid, "chat") is None
+    with pytest.raises(ChainError):
+        await call(space.get_messages("chat", use_cache=False))
+
+
+@pytest.mark.parametrize("path", ["list", "gap", "get_message", "below_tail"])
+@both_classes
+async def test_m1_unauthorized_messages_are_never_cached(owner, tmp_path, cls, path):
+    """A message signed by a key the server made up is rejected, and nothing from the read is cached."""
+    server, _, store, space = _owner_space(owner, tmp_path, cls)
+    sid = owner.to_space_id()
+    evil = generate_keypair()
+    honest = chain(sid, "chat", owner, 2, start_ts=1000)
+    if path == "below_tail":
+        older = make_msg(sid, "chat", "chat.text", None, b"old", evil, ts=500)
+        start = make_msg(sid, "chat", "chat.text", older.message_hash, b"s", owner, ts=1000)
+        server.routes["topics/chat/messages"] = [older, start]
+        await call(space.get_messages("chat", from_timestamp=1000))
+        with pytest.raises(UnauthorizedWriteError):
+            await call(space.get_messages("chat", from_timestamp=0, to_timestamp=600))
+        assert store.get_message(sid, "chat", older.message_hash) is None
+        return
+    server.routes["topics/chat/messages"] = honest
+    await call(space.get_messages("chat"))
+    bad = make_msg(sid, "chat", "chat.text", honest[-1].message_hash, b"bad", evil, ts=2000)
+    after = make_msg(sid, "chat", "chat.text", bad.message_hash, b"after", owner, ts=2001)
+    if path == "list":
+        server.routes["topics/chat/messages"] = honest + [bad, after]
+    elif path == "gap":
+        server.routes["topics/chat/messages"] = [after]
+        _serve_by_hash(server, "chat", bad)
+    else:
+        _serve_by_hash(server, "chat", bad)
+    with pytest.raises(UnauthorizedWriteError):
+        if path == "get_message":
+            await call(space.get_message("chat", bad.message_hash))
+        else:
+            await call(space.get_messages("chat", from_timestamp=2001 if path == "gap" else None))
+    for m in (bad, after):
+        assert store.get_message(sid, "chat", m.message_hash) is None
+    assert store.get_head(sid, "chat").message_hash == honest[-1].message_hash
+
+
+@pytest.mark.parametrize("where", ["uncached", "cached", "gap"])
+@both_classes
+async def test_m1_decreasing_timestamps_rejected(owner, tmp_path, cls, where):
+    server, _, store, space = _owner_space(owner, tmp_path, cls)
+    sid = owner.to_space_id()
+    m0 = make_msg(sid, "chat", "chat.text", None, b"0", owner, ts=1000)
+    if where == "uncached":
+        m1 = make_msg(sid, "chat", "chat.text", m0.message_hash, b"1", owner, ts=900)
+        server.routes["topics/chat/messages"] = [m0, m1]
+        with pytest.raises(ChainError):
+            await call(space.get_messages("chat", use_cache=False))
+        with pytest.raises(ChainError):
+            await call(space.get_messages("chat"))
+        return
+    server.routes["topics/chat/messages"] = [m0]
+    await call(space.get_messages("chat"))
+    if where == "cached":
+        m1 = make_msg(sid, "chat", "chat.text", m0.message_hash, b"1", owner, ts=999)
+        # Served whatever the range: m1 links to the head but is earlier
+        server.routes["topics/chat/messages"] = {"messages": [dataclasses.asdict(m) for m in (m0, m1)]}
+        with pytest.raises(ChainError):
+            await call(space.get_messages("chat"))
+    else:
+        m1 = make_msg(sid, "chat", "chat.text", m0.message_hash, b"1", owner, ts=3000)
+        m2 = make_msg(sid, "chat", "chat.text", m1.message_hash, b"2", owner, ts=2000)
+        server.routes["topics/chat/messages"] = [m2]
+        _serve_by_hash(server, "chat", m1)
+        with pytest.raises(ChainError, match="isn't later"):
+            await call(space.get_messages("chat", from_timestamp=2000))
+    assert store.get_head(sid, "chat").message_hash == m0.message_hash
+
+
+@both_classes
+async def test_m1_messages_outside_the_requested_range_rejected(owner, tmp_path, cls):
+    server, _, _, space = _owner_space(owner, tmp_path, cls)
+    msgs = chain(owner.to_space_id(), "chat", owner, 3, start_ts=1000)
+    server.routes["topics/chat/messages"] = {"messages": [dataclasses.asdict(m) for m in msgs]}  # ignores the range
+    with pytest.raises(ChainError, match="outside"):
+        await call(space.get_messages("chat", from_timestamp=1001, use_cache=False))
+
+
+@both_classes
+async def test_m1_honest_reads_and_restarts_still_work(owner, tmp_path, cls):
+    server, _, store, space = _owner_space(owner, tmp_path, cls)
+    sid = owner.to_space_id()
+    msgs = chain(sid, "chat", owner, 6, start_ts=1000)
+    server.routes["topics/chat/messages"] = msgs[:3]
+    assert _hashes(await call(space.get_messages("chat"))) == _hashes(msgs[:3])
+    assert _hashes(await call(space.get_messages("chat"))) == _hashes(msgs[:3])  # nothing new
+    server.routes["topics/chat/messages"] = msgs[:4]
+    assert _hashes(await call(space.get_messages("chat"))) == _hashes(msgs[:4])
+    # Cached range: no server needed
+    server.routes.pop("topics/chat/messages")
+    assert _hashes(await call(space.get_messages("chat", from_timestamp=1001, to_timestamp=1002))) == _hashes(msgs[1:3])
+
+    # Restart with the same store file; the server has two more, and the list skips one (filled by hash)
+    server.routes["topics/chat/messages"] = [msgs[5]]
+    _serve_by_hash(server, "chat", msgs[4])
+    restarted = make_space(server, owner, local_store=LocalMessageStore(tmp_path / "l.db"), cls=cls)
+    got = await call(restarted.get_messages("chat", from_timestamp=1005))
+    assert _hashes(got) == [msgs[5].message_hash]
+    assert store.get_head(sid, "chat").message_hash == msgs[5].message_hash
+    assert store.get_message(sid, "chat", msgs[4].message_hash) is not None
+
+
+@both_classes
+async def test_m1_history_below_the_cache(owner, tmp_path, cls):
+    """Older messages are cached only when they link to the oldest cached one."""
+    server, _, store, space = _owner_space(owner, tmp_path, cls)
+    sid = owner.to_space_id()
+    msgs = chain(sid, "chat", owner, 6, start_ts=1000)
+    server.routes["topics/chat/messages"] = msgs
+    await call(space.get_messages("chat", from_timestamp=1003))
+    # Not linked to the oldest cached message (m2 is missing): returned, not cached
+    assert _hashes(await call(space.get_messages("chat", from_timestamp=1000, to_timestamp=1001))) == _hashes(msgs[:2])
+    assert store.get_message(sid, "chat", msgs[0].message_hash) is None
+    # Linked: cached
+    assert _hashes(await call(space.get_messages("chat", from_timestamp=1002, to_timestamp=1002))) == _hashes(msgs[2:3])
+    assert store.get_message(sid, "chat", msgs[2].message_hash) is not None
+    assert store.get_head(sid, "chat").message_hash == msgs[-1].message_hash
+    # Inside the cached span there's nothing more to fetch
+    server.routes.pop("topics/chat/messages")
+    assert await call(space.get_messages("chat", from_timestamp=1004, to_timestamp=1004)) == [msgs[4]]
+
+
+@both_classes
+async def test_m1_get_message_caches_only_what_extends_the_chain(owner, tmp_path, cls):
+    server, _, store, space = _owner_space(owner, tmp_path, cls)
+    sid = owner.to_space_id()
+    m0, m1, m2 = chain(sid, "chat", owner, 3)
+    _serve_by_hash(server, "chat", m0, m1, m2)
+    await call(space.get_message("chat", m1.message_hash))  # nothing cached, not genesis
+    assert store.get_message(sid, "chat", m1.message_hash) is None
+    await call(space.get_message("chat", m0.message_hash))
+    await call(space.get_message("chat", m2.message_hash))  # doesn't link to m0
+    await call(space.get_message("chat", m1.message_hash))
+    assert store.get_head(sid, "chat").message_hash == m1.message_hash
+    assert store.get_message(sid, "chat", m2.message_hash) is None
+
+
+# --- streams ----------------------------------------------------------------
+
+
+def _fake_stream(monkeypatch, msgs):
+    from reeeductio.client import AsyncSpace
+
+    async def fake_stream(self, include_pings=False):
+        for m in msgs:
+            yield dataclasses.asdict(m)
+
+    monkeypatch.setattr(AsyncSpace, "stream", fake_stream)
+
+
+async def _drain(space):
+    got = []
+    try:
+        async for m in space.stream_messages():
+            got.append(m.message_hash)
+    except ReeeductioError as e:
+        return got, e
+    return got, None
+
+
+@pytest.mark.parametrize("with_store", [True, False], ids=["store", "no-store"])
+@pytest.mark.asyncio
+async def test_m1_stream_rejects_genesis_mid_chain(owner, tmp_path, monkeypatch, with_store):
+    from reeeductio.client import AsyncSpace
+
+    server, _, store, space = _owner_space(owner, tmp_path, AsyncSpace)
+    if not with_store:
+        space = make_space(server, owner, cls=AsyncSpace)
+    sid = owner.to_space_id()
+    m0, m1 = chain(sid, "chat", owner, 2)
+    fork = make_msg(sid, "chat", "chat.text", None, b"fork", owner, ts=5000)
+    if with_store:
+        server.routes["topics/chat/messages"] = [m0, m1]
+        await space.get_messages("chat")
+        _fake_stream(monkeypatch, [fork])
+    else:
+        _fake_stream(monkeypatch, [m0, m1, fork])
+    got, err = await _drain(space)
+    assert isinstance(err, ChainError)
+    assert got == ([] if with_store else _hashes([m0, m1]))
+    assert store.get_message(sid, "chat", fork.message_hash) is None
+
+
+@pytest.mark.asyncio
+async def test_m1_stream_rejects_decreasing_timestamps_and_unauthorized(owner, tmp_path, monkeypatch):
+    from reeeductio.client import AsyncSpace
+
+    server, _, store, space = _owner_space(owner, tmp_path, AsyncSpace)
+    sid = owner.to_space_id()
+    m0 = make_msg(sid, "chat", "chat.text", None, b"0", owner, ts=1000)
+    server.routes["topics/chat/messages"] = [m0]
+    await space.get_messages("chat")
+
+    early = make_msg(sid, "chat", "chat.text", m0.message_hash, b"early", owner, ts=999)
+    _fake_stream(monkeypatch, [early])
+    got, err = await _drain(space)
+    assert isinstance(err, ChainError) and got == []
+
+    bad = make_msg(sid, "chat", "chat.text", m0.message_hash, b"bad", generate_keypair(), ts=2000)
+    _fake_stream(monkeypatch, [bad])
+    got, err = await _drain(space)
+    assert isinstance(err, UnauthorizedWriteError) and got == []
+
+    # A gap message from an unauthorized sender: nothing is cached
+    after = make_msg(sid, "chat", "chat.text", bad.message_hash, b"after", owner, ts=2001)
+    _serve_by_hash(server, "chat", bad)
+    _fake_stream(monkeypatch, [after])
+    got, err = await _drain(space)
+    assert isinstance(err, UnauthorizedWriteError) and got == []
+    for m in (early, bad, after):
+        assert store.get_message(sid, "chat", m.message_hash) is None
+    assert store.get_head(sid, "chat").message_hash == m0.message_hash
+
+
+@pytest.mark.asyncio
+async def test_m1_stream_fills_gaps_and_caches_honest_messages(owner, tmp_path, monkeypatch):
+    from reeeductio.client import AsyncSpace
+
+    server, state, store, space = _owner_space(owner, tmp_path, AsyncSpace)
+    sid = owner.to_space_id()
+    m0, m1, m2, m3 = chain(sid, "chat", owner, 4)
+    server.routes["topics/chat/messages"] = [m0]
+    await space.get_messages("chat")
+    _serve_by_hash(server, "chat", m1)
+    state.set_json("profiles/b", 1, owner)
+    _fake_stream(monkeypatch, [m2, m2, m3, state.messages[-1]])
+    got, err = await _drain(space)
+    assert err is None
+    assert got == _hashes([m1, m2, m2, m3, state.messages[-1]])
+    assert store.get_head(sid, "chat").message_hash == m3.message_hash
+    # Streamed state isn't cached by the stream (sync_state caches it)
+    assert store.get_head(sid, "state").message_hash == state.messages[-1].message_hash

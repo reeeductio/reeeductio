@@ -12,7 +12,7 @@ import { InMemoryMessageStore } from '../local_store.js';
 import { StateReplay } from '../replay.js';
 import { checkPermission, isTrusted } from '../authz.js';
 import { computeBlobId, downloadBlob, checkPresignedUrl } from '../blobs.js';
-import { BlobError } from '../exceptions.js';
+import { BlobError, ChainError, UnauthorizedWriteError } from '../exceptions.js';
 import { generateKeyPair, toSpaceId, toUserId, toToolId, encodeBase64, encryptAesGcm } from '../crypto.js';
 import type { KeyPair, Message } from '../types.js';
 import { StateChain, selectMessages, makeSignedMessage } from './messageFixtures.js';
@@ -343,7 +343,7 @@ async function topicWorld() {
   const fetchFn = (async (input: RequestInfo | URL) => {
     const url = new URL(input.toString());
     const route = routeOf(url);
-    if (route === 'auth/challenge') return json(200, { challenge: 'x', expires_at: Date.now() + 60000 });
+    if (route === 'auth/challenge') return json(200, { challenge: encodeBase64(new Uint8Array(32).fill(1)), expires_at: Date.now() + 60000 });
     if (route === 'auth/verify') return json(200, { token: 't', expires_at: Date.now() + 3600000 });
     const topic = route.match(/^topics\/([^/]+)\/messages$/);
     if (topic) return json(200, { messages: selectMessages(topic[1] === 'state' ? state.messages : srv.chat, url.searchParams), has_more: false });
@@ -355,7 +355,7 @@ async function topicWorld() {
 }
 
 describe('M1 / M2: topic fork and rollback detection', () => {
-  it.fails('getMessages rejects a new chain from genesis after caching another', async () => {
+  it('getMessages rejects a new chain from genesis after caching another', async () => {
     const w = await topicWorld();
     const a1 = await makeSignedMessage(w.spaceId, 'chat', 't', null, 'A1', w.alice, { serverTimestamp: 5000 });
     const a2 = await makeSignedMessage(w.spaceId, 'chat', 't', a1.message_hash, 'A2', w.alice, { serverTimestamp: 5001 });
@@ -366,7 +366,7 @@ describe('M1 / M2: topic fork and rollback detection', () => {
     await expect(w.space.getMessages('chat')).rejects.toThrow();
   });
 
-  it.fails('a streamed genesis message is not stored after caching a chain', async () => {
+  it('a streamed genesis message is not stored after caching a chain', async () => {
     const w = await topicWorld();
     const a1 = await makeSignedMessage(w.spaceId, 'chat', 't', null, 'A1', w.alice, { serverTimestamp: 5000 });
     w.srv.chat = [a1];
@@ -380,6 +380,8 @@ describe('M1 / M2: topic fork and rollback detection', () => {
     expect(await w.store.getMessage(w.spaceId, 'chat', b1.message_hash)).toBeNull();
   });
 
+  // Still open (M2): with useCache: false nothing links a2 to the earlier a1, and its
+  // timestamp alone says Alice was a member. The full fix is M2's signed state_head anchor.
   it.fails("a removed member's message backdated before the removal is rejected", async () => {
     const w = await topicWorld();
     const a1 = await makeSignedMessage(w.spaceId, 'chat', 't', null, 'A1', w.alice, { serverTimestamp: 5000 });
@@ -399,5 +401,377 @@ describe('M1 / M2: topic fork and rollback detection', () => {
       return; // rejected: secure
     }
     expect(hashes).not.toContain(a2.message_hash);
+  });
+});
+
+// --- H4 / M1: cache integrity ----------------------------------------------
+
+/** A fake server with a state chain, topics, messages by hash, and an optional override. */
+class CacheServer {
+  topics = new Map<string, Message[]>();
+  byHash = new Map<string, Message>();
+  override: ((route: string, url: URL) => Response | undefined) | null = null;
+
+  constructor(readonly state: StateChain) {}
+
+  fetch = (async (input: RequestInfo | URL) => {
+    const url = new URL(input.toString());
+    const route = routeOf(url);
+    const overridden = this.override?.(route, url);
+    if (overridden) return overridden;
+    if (route === 'auth/challenge') return json(200, { challenge: encodeBase64(new Uint8Array(32).fill(1)), expires_at: Date.now() + 60000 });
+    if (route === 'auth/verify') return json(200, { token: 't', expires_at: Date.now() + 3600000 });
+    const one = route.match(/^topics\/([^/]+)\/messages\/(.+)$/);
+    if (one) {
+      const msg = this.byHash.get(one[2]);
+      return msg ? json(200, msg) : json(404, {});
+    }
+    const list = route.match(/^topics\/([^/]+)\/messages$/);
+    if (list) {
+      const msgs = list[1] === 'state' ? this.state.messages : this.topics.get(list[1]);
+      if (!msgs) return json(404, {});
+      return json(200, { messages: selectMessages(msgs, url.searchParams), has_more: false });
+    }
+    return json(404, {});
+  }) as typeof fetch;
+
+  serveByHash(...msgs: Message[]) {
+    for (const m of msgs) this.byHash.set(m.message_hash, m);
+  }
+}
+
+async function cacheWorld() {
+  const owner = await generateKeyPair();
+  const spaceId = toSpaceId(owner.publicKey);
+  const state = new StateChain(spaceId);
+  await state.setJson('profiles/a', 1, owner);
+  const server = new CacheServer(state);
+  const store = new InMemoryMessageStore();
+  const mk = (localStore: InMemoryMessageStore | undefined = store) =>
+    new Space({ spaceId, keyPair: owner, symmetricRoot: new Uint8Array(32), baseUrl: 'https://x', fetch: server.fetch, localStore });
+  return { owner, spaceId, state, server, store, mk, space: mk() };
+}
+
+async function chainOf(spaceId: string, keyPair: KeyPair, count: number, startTs = 1000, type = 'chat.text', topic = 'chat') {
+  const msgs: Message[] = [];
+  let prev: string | null = null;
+  for (let i = 0; i < count; i++) {
+    const m = await makeSignedMessage(spaceId, topic, type, prev, `m${i}-${type}`, keyPair, { serverTimestamp: startTs + i });
+    msgs.push(m);
+    prev = m.message_hash;
+  }
+  return msgs;
+}
+
+const hashes = (msgs: Message[]) => msgs.map((m) => m.message_hash);
+
+describe('H4: state fork detection survives cache tampering', () => {
+  it('a state fork is detected after the server re-serves genesis with a future timestamp', async () => {
+    const w = await cacheWorld();
+    await w.state.setJson('profiles/b', 1, w.owner);
+    await w.state.setJson('profiles/c', 1, w.owner);
+    await w.space.syncState();
+
+    const genesisFuture = { ...w.state.messages[0], server_timestamp: 10_000 };
+    w.server.override = (route, url) =>
+      route === 'topics/state/messages' && url.searchParams.get('limit') === '100'
+        ? json(200, { messages: [genesisFuture], has_more: false })
+        : undefined;
+    await w.space.getMessages('state', { from: 5000 }).catch(() => undefined);
+    w.server.override = null;
+
+    const honest = w.state.messages;
+    const fork = new StateChain(w.spaceId);
+    fork.messages = [honest[0]];
+    await fork.setJson('profiles/evil', 1, w.owner);
+    w.state.messages = fork.messages;
+    await expect(w.mk().syncState()).rejects.toThrow(ChainError);
+  });
+
+  it('the state head anchor survives a restart, and a rollback with nothing new is caught', async () => {
+    const w = await cacheWorld();
+    await w.state.setJson('profiles/b', 1, w.owner);
+    const replay = await w.space.syncState();
+    expect(await w.store.getHead(w.spaceId, 'state')).toEqual({ message_hash: replay.head, server_timestamp: replay.headTimestamp });
+    expect((await w.mk().syncState()).head).toBe(replay.head); // honest restart
+
+    w.state.messages = w.state.messages.slice(0, -1);
+    await expect(w.mk().syncState()).rejects.toThrow(/seen earlier|already verified/);
+  });
+
+  it('a rollback is caught in a warm replay', async () => {
+    const w = await cacheWorld();
+    const space = w.mk(undefined);
+    await w.state.setJson('profiles/b', 1, w.owner);
+    await space.syncState();
+    await space.syncState(); // nothing new is fine
+    w.state.messages.pop();
+    await expect(space.syncState()).rejects.toThrow(/already verified/);
+  });
+
+  it('the cached state chain is rebuilt by prev_hash, whatever the timestamps say', async () => {
+    const w = await cacheWorld();
+    await w.state.setJson('profiles/b', 1, w.owner);
+    await w.state.setJson('profiles/c', 1, w.owner);
+    await w.space.syncState();
+    const genesis = w.state.messages[0];
+
+    class Tampered extends InMemoryMessageStore {
+      async getMessages(spaceId: string, topicId: string, query?: Parameters<InMemoryMessageStore['getMessages']>[2]) {
+        const rows = await super.getMessages(spaceId, topicId, query);
+        return rows.map((m) => (m.message_hash === genesis.message_hash ? { ...m, server_timestamp: 10_000 } : m)).reverse();
+      }
+    }
+    const tampered = new Tampered();
+    await tampered.putMessages(w.spaceId, w.state.messages);
+    const { cachedChain } = await import('../topic_cache.js');
+    expect(hashes(await cachedChain(tampered, w.spaceId, 'state'))).toEqual(hashes(w.state.messages));
+
+    const fork = new StateChain(w.spaceId);
+    fork.messages = [genesis];
+    await fork.setJson('profiles/evil', 1, w.owner);
+    w.state.messages = fork.messages;
+    await expect(w.mk(tampered).syncState()).rejects.toThrow(ChainError);
+  });
+
+  it('state reads come from the verified replay and never cache server answers', async () => {
+    const w = await cacheWorld();
+    await w.state.setJson('profiles/b', 1, w.owner);
+    await w.space.syncState();
+    const stray = await makeSignedMessage(w.spaceId, 'state', 'profiles/x', null, '1', w.owner, { serverTimestamp: 50_000 });
+    w.server.override = (route, url) => {
+      if (route === 'topics/state/messages' && url.searchParams.get('limit') === '100') return json(200, { messages: [stray], has_more: false });
+      if (route === `topics/state/messages/${stray.message_hash}`) return json(200, stray);
+      return undefined;
+    };
+    expect(hashes((await w.space.getMessages('state')).messages)).toEqual(hashes(w.state.messages));
+    expect(hashes((await w.space.getMessages('state', { from: 101, to: 101 })).messages)).toEqual([w.state.messages[1].message_hash]);
+    expect(hashes((await w.space.getMessages('state', { from: 200, to: 0, limit: 1 })).messages)).toEqual([w.state.messages[1].message_hash]);
+    expect(await w.space.getMessage('state', w.state.messages[0].message_hash)).toEqual(w.state.messages[0]);
+    await expect(w.space.getMessage('state', stray.message_hash)).rejects.toThrow(ChainError);
+    expect(await w.store.getMessage(w.spaceId, 'state', stray.message_hash)).toBeNull();
+    expect((await w.store.getHead(w.spaceId, 'state'))!.message_hash).toBe(w.state.messages[1].message_hash);
+  });
+
+  it('a pruned store keeps its anchor', async () => {
+    const w = await cacheWorld();
+    await w.state.setJson('profiles/b', 1, w.owner);
+    await w.state.setJson('profiles/c', 1, w.owner);
+    await w.space.syncState();
+    const seen = [...w.state.messages];
+    await w.store.deleteMessages(w.spaceId, 'state', seen[1].server_timestamp);
+    w.state.messages = seen.slice(0, 2);
+    await w.state.add('profiles/other', '1', w.owner);
+    await expect(w.mk().syncState()).rejects.toThrow(/seen earlier/);
+  });
+});
+
+describe('M1: topic forks and cache poisoning', () => {
+  it('a fork that drops the cached head, a branch, and a rollback are all rejected', async () => {
+    const w = await cacheWorld();
+    const honest = await chainOf(w.spaceId, w.owner, 3);
+    w.server.topics.set('chat', honest);
+    await w.space.getMessages('chat');
+
+    const forked = await chainOf(w.spaceId, w.owner, 2, 2000, 'chat.other');
+    w.server.topics.set('chat', forked);
+    await expect(w.space.getMessages('chat')).rejects.toThrow(ChainError);
+    const branch = await makeSignedMessage(w.spaceId, 'chat', 'chat.text', honest[0].message_hash, 'branch', w.owner, { serverTimestamp: 3000 });
+    w.server.topics.set('chat', [...honest, branch]);
+    await expect(w.space.getMessages('chat')).rejects.toThrow(ChainError);
+    w.server.topics.set('chat', honest.slice(0, 2));
+    await expect(w.space.getMessages('chat')).rejects.toThrow(/no longer has/);
+    for (const m of [...forked, branch]) expect(await w.store.getMessage(w.spaceId, 'chat', m.message_hash)).toBeNull();
+    expect((await w.store.getHead(w.spaceId, 'chat'))!.message_hash).toBe(honest[2].message_hash);
+  });
+
+  it('a gap fill that ends at a new genesis is rejected', async () => {
+    const w = await cacheWorld();
+    const [m0] = await chainOf(w.spaceId, w.owner, 1);
+    w.server.topics.set('chat', [m0]);
+    await w.space.getMessages('chat');
+    const [g0, g1] = await chainOf(w.spaceId, w.owner, 2, 2000, 'chat.g');
+    w.server.serveByHash(g0);
+    w.server.topics.set('chat', [g1]);
+    await expect(w.space.getMessages('chat', { from: 2001 })).rejects.toThrow(/new chain/);
+    expect(await w.store.getMessage(w.spaceId, 'chat', g1.message_hash)).toBeNull();
+  });
+
+  it('the chain is checked when nothing is cached, with or without the store', async () => {
+    const w = await cacheWorld();
+    const a = await chainOf(w.spaceId, w.owner, 2, 1000);
+    const b = await chainOf(w.spaceId, w.owner, 2, 2000, 'other');
+    w.server.topics.set('chat', [...a, ...b]);
+    await expect(w.space.getMessages('chat')).rejects.toThrow(ChainError);
+    expect(await w.store.getHead(w.spaceId, 'chat')).toBeNull();
+    await expect(w.space.getMessages('chat', undefined, { useCache: false })).rejects.toThrow(ChainError);
+  });
+
+  for (const path of ['list', 'gap', 'getMessage', 'stream', 'belowTail'] as const) {
+    it(`an unauthorized message is never cached (${path})`, async () => {
+      const w = await cacheWorld();
+      const evil = await generateKeyPair();
+      if (path === 'belowTail') {
+        const older = await makeSignedMessage(w.spaceId, 'chat', 'chat.text', null, 'old', evil, { serverTimestamp: 500 });
+        const start = await makeSignedMessage(w.spaceId, 'chat', 'chat.text', older.message_hash, 's', w.owner, { serverTimestamp: 1000 });
+        w.server.topics.set('chat', [older, start]);
+        await w.space.getMessages('chat', { from: 1000 });
+        await expect(w.space.getMessages('chat', { from: 0, to: 600 })).rejects.toThrow(UnauthorizedWriteError);
+        expect(await w.store.getMessage(w.spaceId, 'chat', older.message_hash)).toBeNull();
+        return;
+      }
+      const honest = await chainOf(w.spaceId, w.owner, 2);
+      w.server.topics.set('chat', honest);
+      await w.space.getMessages('chat');
+      const bad = await makeSignedMessage(w.spaceId, 'chat', 'chat.text', honest[1].message_hash, 'bad', evil, { serverTimestamp: 2000 });
+      const after = await makeSignedMessage(w.spaceId, 'chat', 'chat.text', bad.message_hash, 'after', w.owner, { serverTimestamp: 2001 });
+      if (path === 'list') {
+        w.server.topics.set('chat', [...honest, bad, after]);
+        await expect(w.space.getMessages('chat')).rejects.toThrow(UnauthorizedWriteError);
+      } else if (path === 'gap') {
+        w.server.topics.set('chat', [after]);
+        w.server.serveByHash(bad);
+        await expect(w.space.getMessages('chat', { from: 2001 })).rejects.toThrow(UnauthorizedWriteError);
+      } else if (path === 'getMessage') {
+        w.server.serveByHash(bad);
+        await expect(w.space.getMessage('chat', bad.message_hash)).rejects.toThrow(UnauthorizedWriteError);
+      } else {
+        w.server.serveByHash(bad);
+        await expect(w.space.handleIncomingMessage(after)).rejects.toThrow(UnauthorizedWriteError);
+        await expect(w.space.handleIncomingMessage(bad)).rejects.toThrow(UnauthorizedWriteError);
+      }
+      for (const m of [bad, after]) expect(await w.store.getMessage(w.spaceId, 'chat', m.message_hash)).toBeNull();
+      expect((await w.store.getHead(w.spaceId, 'chat'))!.message_hash).toBe(honest[1].message_hash);
+    });
+  }
+
+  it('a poisoned state message from getMessages("state") no longer breaks syncState', async () => {
+    const w = await cacheWorld();
+    await w.space.syncState();
+    const evil = await generateKeyPair();
+    const poison = await makeSignedMessage(w.spaceId, 'state', 'profiles/x', null, '1', evil, { serverTimestamp: 9_999_999 });
+    w.server.override = (route, url) =>
+      route === 'topics/state/messages' && url.searchParams.get('limit') === '100'
+        ? json(200, { messages: [poison], has_more: false })
+        : undefined;
+    await w.space.getMessages('state');
+    w.server.override = null;
+    expect(await w.store.getMessage(w.spaceId, 'state', poison.message_hash)).toBeNull();
+    await w.mk().syncState();
+  });
+
+  for (const where of ['uncached', 'cached', 'gap', 'stream'] as const) {
+    it(`decreasing timestamps are rejected (${where})`, async () => {
+      const w = await cacheWorld();
+      const m0 = await makeSignedMessage(w.spaceId, 'chat', 'chat.text', null, '0', w.owner, { serverTimestamp: 1000 });
+      if (where === 'uncached') {
+        const m1 = await makeSignedMessage(w.spaceId, 'chat', 'chat.text', m0.message_hash, '1', w.owner, { serverTimestamp: 900 });
+        w.server.topics.set('chat', [m0, m1]);
+        await expect(w.space.getMessages('chat', undefined, { useCache: false })).rejects.toThrow(ChainError);
+        await expect(w.space.getMessages('chat')).rejects.toThrow(ChainError);
+        return;
+      }
+      w.server.topics.set('chat', [m0]);
+      await w.space.getMessages('chat');
+      if (where === 'cached') {
+        const m1 = await makeSignedMessage(w.spaceId, 'chat', 'chat.text', m0.message_hash, '1', w.owner, { serverTimestamp: 999 });
+        w.server.override = (route) => (route === 'topics/chat/messages' ? json(200, { messages: [m0, m1], has_more: false }) : undefined);
+        await expect(w.space.getMessages('chat')).rejects.toThrow(ChainError);
+      } else {
+        const m1 = await makeSignedMessage(w.spaceId, 'chat', 'chat.text', m0.message_hash, '1', w.owner, { serverTimestamp: 3000 });
+        const m2 = await makeSignedMessage(w.spaceId, 'chat', 'chat.text', m1.message_hash, '2', w.owner, { serverTimestamp: 2000 });
+        w.server.serveByHash(m1);
+        if (where === 'gap') {
+          w.server.topics.set('chat', [m2]);
+          await expect(w.space.getMessages('chat', { from: 2000 })).rejects.toThrow(/isn't later/);
+        } else {
+          const early = await makeSignedMessage(w.spaceId, 'chat', 'chat.text', m0.message_hash, 'e', w.owner, { serverTimestamp: 999 });
+          await expect(w.space.handleIncomingMessage(early)).rejects.toThrow(/isn't later/);
+          await expect(w.space.handleIncomingMessage(m2)).rejects.toThrow(/isn't later/);
+        }
+      }
+      expect((await w.store.getHead(w.spaceId, 'chat'))!.message_hash).toBe(m0.message_hash);
+    });
+  }
+
+  it('messages outside the requested range are rejected', async () => {
+    const w = await cacheWorld();
+    const msgs = await chainOf(w.spaceId, w.owner, 3);
+    w.server.override = (route) => (route === 'topics/chat/messages' ? json(200, { messages: msgs, has_more: false }) : undefined);
+    await expect(w.space.getMessages('chat', { from: 1001 }, { useCache: false })).rejects.toThrow(/outside/);
+  });
+
+  it('honest reads, gap fills and restarts still work', async () => {
+    const w = await cacheWorld();
+    const msgs = await chainOf(w.spaceId, w.owner, 6);
+    w.server.topics.set('chat', msgs.slice(0, 3));
+    expect(hashes((await w.space.getMessages('chat')).messages)).toEqual(hashes(msgs.slice(0, 3)));
+    expect(hashes((await w.space.getMessages('chat')).messages)).toEqual(hashes(msgs.slice(0, 3)));
+    w.server.topics.set('chat', msgs.slice(0, 4));
+    expect(hashes((await w.space.getMessages('chat')).messages)).toEqual(hashes(msgs.slice(0, 4)));
+    w.server.topics.delete('chat');
+    expect(hashes((await w.space.getMessages('chat', { from: 1001, to: 1002 })).messages)).toEqual(hashes(msgs.slice(1, 3)));
+
+    // A restarted client (same store): the list skips one, which is filled by hash
+    w.server.topics.set('chat', [msgs[5]]);
+    w.server.serveByHash(msgs[4]);
+    expect(hashes((await w.mk().getMessages('chat', { from: 1005 })).messages)).toEqual([msgs[5].message_hash]);
+    expect((await w.store.getHead(w.spaceId, 'chat'))!.message_hash).toBe(msgs[5].message_hash);
+    expect(await w.store.getMessage(w.spaceId, 'chat', msgs[4].message_hash)).not.toBeNull();
+  });
+
+  it('older history is cached only when it links to the oldest cached message', async () => {
+    const w = await cacheWorld();
+    const msgs = await chainOf(w.spaceId, w.owner, 6);
+    w.server.topics.set('chat', msgs);
+    await w.space.getMessages('chat', { from: 1003 });
+    expect(hashes((await w.space.getMessages('chat', { from: 1000, to: 1001 })).messages)).toEqual(hashes(msgs.slice(0, 2)));
+    expect(await w.store.getMessage(w.spaceId, 'chat', msgs[0].message_hash)).toBeNull();
+    expect(hashes((await w.space.getMessages('chat', { from: 1002, to: 1002 })).messages)).toEqual([msgs[2].message_hash]);
+    expect(await w.store.getMessage(w.spaceId, 'chat', msgs[2].message_hash)).not.toBeNull();
+    expect((await w.store.getHead(w.spaceId, 'chat'))!.message_hash).toBe(msgs[5].message_hash);
+  });
+
+  it('getMessage caches only what extends the cached chain', async () => {
+    const w = await cacheWorld();
+    const [m0, m1, m2] = await chainOf(w.spaceId, w.owner, 3);
+    w.server.serveByHash(m0, m1, m2);
+    await w.space.getMessage('chat', m1.message_hash); // nothing cached, not genesis
+    expect(await w.store.getMessage(w.spaceId, 'chat', m1.message_hash)).toBeNull();
+    await w.space.getMessage('chat', m0.message_hash);
+    await w.space.getMessage('chat', m2.message_hash); // doesn't link to m0
+    await w.space.getMessage('chat', m1.message_hash);
+    expect((await w.store.getHead(w.spaceId, 'chat'))!.message_hash).toBe(m1.message_hash);
+    expect(await w.store.getMessage(w.spaceId, 'chat', m2.message_hash)).toBeNull();
+  });
+
+  it('handleIncomingMessage rejects a genesis mid-chain without a local store too', async () => {
+    const w = await cacheWorld();
+    const space = w.mk(undefined);
+    const [m0, m1] = await chainOf(w.spaceId, w.owner, 2);
+    const fork = await makeSignedMessage(w.spaceId, 'chat', 'chat.text', null, 'fork', w.owner, { serverTimestamp: 5000 });
+    await space.handleIncomingMessage(m0);
+    await space.handleIncomingMessage(m1);
+    await space.handleIncomingMessage(m1); // a repeat is fine
+    await expect(space.handleIncomingMessage(fork)).rejects.toThrow(/new chain/);
+  });
+
+  it('handleIncomingMessage fills gaps and caches honest messages, but never state', async () => {
+    const w = await cacheWorld();
+    const [m0, m1, m2, m3] = await chainOf(w.spaceId, w.owner, 4);
+    w.server.topics.set('chat', [m0]);
+    await w.space.getMessages('chat');
+    w.server.serveByHash(m1);
+    await w.space.handleIncomingMessage(m2);
+    await w.space.handleIncomingMessage(m2);
+    await w.space.handleIncomingMessage(m3);
+    expect((await w.store.getHead(w.spaceId, 'chat'))!.message_hash).toBe(m3.message_hash);
+    expect(await w.store.getMessage(w.spaceId, 'chat', m1.message_hash)).not.toBeNull();
+
+    const s = await w.state.setJson('profiles/b', 1, w.owner);
+    await w.space.handleIncomingMessage(s);
+    const notInChain = await makeSignedMessage(w.spaceId, 'state', 'profiles/c', null, '1', w.owner, { serverTimestamp: 77_777 });
+    await expect(w.space.handleIncomingMessage(notInChain)).rejects.toThrow(ChainError);
+    expect(await w.store.getMessage(w.spaceId, 'state', notInChain.message_hash)).toBeNull();
   });
 });

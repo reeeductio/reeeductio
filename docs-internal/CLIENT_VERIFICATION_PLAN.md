@@ -19,7 +19,7 @@ The key fact behind the whole plan: **a valid signature proves nothing unless th
 
 A removed member working with a malicious server can still backdate data writes. See the known limit under step 3.
 
-For state and messages, the goal is **fork detection**, not fork prevention. A malicious server can always drop the end of a chain, and a member working with it can then append a different history. A client with a local store has a head it has already seen, so a chain that doesn't contain that head proves a fork or rollback. That is a hard failure. A brand-new client can't detect this. Closing that gap would need clients to compare heads with each other (for example signed checkpoints passed between them), which is future work.
+For state and messages, the goal is **fork detection**, not fork prevention. A malicious server can always drop the end of a chain, and a member working with it can then append a different history. A client with a local store has a head it has already seen, so a chain that doesn't contain that head proves a fork or rollback. That is a hard failure. The head is stored explicitly per topic and never chosen by timestamp; see "Local store: fork anchors" below. A brand-new client can't detect this. Closing that gap would need clients to compare heads with each other (for example signed checkpoints passed between them), which is future work.
 
 Rollback and omission are accepted for the data store. A server can serve an older signed value at the same path, or answer 404. Data is plain signed key-value storage. State exists for anything that needs client-checkable history.
 
@@ -141,6 +141,20 @@ This avoids comparing timestamps: `signed_at` is the writer's clock and state ti
 #### Known limit: ex-members working with a malicious server
 
 A removed member still holds their key. Working with a malicious server, they can write a data entry anchored to a `state_head` from before their removal, and readers will accept it. No scheme inside the data store can prevent this. The only real defense for encrypted data is to rotate the data key when a member is removed, so their new ciphertexts won't decrypt. Today the space's symmetric root never changes, so key rotation is future work. Until then, this limit is accepted.
+
+### Local store: fork anchors (audit H4 and M1) — done 2026-11
+
+The audit found that the local store could be used against the fork detection above: rows were overwritten (so a server could rewrite a cached `server_timestamp`, which no hash or signature covers), the "newest" cached message was picked by timestamp, topic reads accepted a new chain from genesis, and messages were cached before they were authorized. Both SDKs now follow these rules ([topic_cache.py](../python-sdk/reeeductio/topic_cache.py), [topic_cache.ts](../typescript-sdk/src/topic_cache.ts)):
+
+- **The store never overwrites a message.** The first verified copy of a hash is kept.
+- **Each topic has an explicit head**, the newest message of its cached chain, kept in its own row (`get_head` / `getHead`). It advances only along the chain (the new message's `prev_hash` is the head and its timestamp is later), survives restarts, and is kept when older messages are pruned. It is the fork anchor.
+- **State:** `sync_state` rebuilds the cached chain from the stored head by following `prev_hash`, and the head must be in the verified chain afterwards. Each fetch starts at the verified head's timestamp and the server must return the head first, so dropping or replacing it is caught even when nothing new was added. Only `sync_state` writes state to the store; `get_messages("state")` and `get_message("state", …)` are answered from the verified replay.
+- **Other topics:** new messages must extend the cached head, directly or through gap fills fetched by hash. A `prev_hash` of null, a link elsewhere, or a timestamp at or before the message linked to is a `ChainError`. The chain is checked on every read, cached or not.
+- **Timestamps strictly increase along every chain,** in the cache, gap fills and streams (part of audit M2).
+- **Authorize before caching,** on every path, and cache only what extends the cached chain.
+- **Streams** (Python `stream_messages`, TS `handleIncomingMessage`) follow the same rules against the cached head, or the last streamed message of the topic when there is no store.
+
+A brand-new client, or one reading with `use_cache=False`, still can't detect a fork: it has no head to compare with.
 
 ## Testing
 

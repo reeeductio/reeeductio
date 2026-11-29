@@ -6,7 +6,7 @@ A clean, modern SDK for end-to-end encrypted messaging with capability-based aut
 
 from .auth import AsyncAuthSession, AuthSession
 from .client import APPEND, AdminClient, AsyncAdminClient, AsyncSpace, Space
-from .local_store import LocalMessageStore
+from .local_store import ChainHead, LocalMessageStore
 from . import signatures
 from .crypto import (
     Ed25519KeyPair,
@@ -75,6 +75,7 @@ __all__ = [
     "AsyncAdminClient",
     # Local storage
     "LocalMessageStore",
+    "ChainHead",
     # Authentication
     "AuthSession",
     "AsyncAuthSession",

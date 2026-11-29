@@ -22,14 +22,45 @@ export interface MessageStoreQuery {
 }
 
 /**
+ * The newest message of a topic's cached chain: the client's fork anchor.
+ */
+export interface ChainHead {
+  message_hash: string;
+  server_timestamp: number;
+}
+
+/**
+ * Whether `message` moves a topic's head on: it links to the head with a
+ * later timestamp, or the topic has no head yet. Shared by the stores.
+ */
+export function advancesHead(head: ChainHead | null, message: Message): boolean {
+  return (
+    head === null ||
+    (message.prev_hash === head.message_hash && message.server_timestamp > head.server_timestamp)
+  );
+}
+
+/**
  * Abstract interface for local message storage.
  *
  * Implement this interface to provide custom persistence backends
  * (e.g., IndexedDB for browsers, SQLite for Node.js).
+ *
+ * The store holds messages the client has already verified. The client
+ * (`Space`) writes only messages that extend what it has cached, after
+ * checking them, so each topic's messages form one contiguous piece of its
+ * hash chain. Implementations must:
+ *
+ * - never overwrite a stored message: putting a hash that's already stored
+ *   keeps the stored copy (`server_timestamp` isn't covered by the hash or
+ *   signature, so a server could otherwise rewrite it);
+ * - keep a head per topic (see `getHead`), advanced by `putMessage(s)` only
+ *   as `advancesHead` says, never chosen by timestamp.
  */
 export interface MessageStore {
   /**
-   * Store a message in the local cache.
+   * Store a message in the local cache. A message already stored is left as
+   * it is; the topic's head advances to it if it links to the head.
    *
    * @param spaceId - Space the message belongs to
    * @param message - Message to store
@@ -37,12 +68,23 @@ export interface MessageStore {
   putMessage(spaceId: string, message: Message): Promise<void>;
 
   /**
-   * Store multiple messages in the local cache.
+   * Store multiple messages in the local cache, oldest first. Messages
+   * already stored are left as they are. Taken in order, each message that
+   * links to its topic's head (`advancesHead`) becomes the new head.
    *
    * @param spaceId - Space the messages belong to
    * @param messages - Messages to store
    */
   putMessages(spaceId: string, messages: Message[]): Promise<void>;
+
+  /**
+   * The head of a topic's cached chain: the newest message the client has
+   * verified. This is the client's fork anchor. It is kept when only older
+   * messages are deleted (`deleteMessages` with `beforeTimestamp`).
+   *
+   * @returns The head, or null if nothing is cached for the topic
+   */
+  getHead(spaceId: string, topicId: string): Promise<ChainHead | null>;
 
   /**
    * Get a specific message by hash.
@@ -73,7 +115,9 @@ export interface MessageStore {
   ): Promise<Message[]>;
 
   /**
-   * Get the most recent message in a topic.
+   * Get the cached message with the latest timestamp in a topic. The client
+   * doesn't use this: its fork anchor is `getHead`, which isn't chosen by
+   * timestamp.
    *
    * @param spaceId - Space identifier
    * @param topicId - Topic identifier
@@ -87,9 +131,7 @@ export interface MessageStore {
   ): Promise<Message | null>;
 
   /**
-   * Get the timestamp of the most recent cached message.
-   *
-   * Useful for fetching only newer messages from the server.
+   * Get the latest timestamp among a topic's cached messages.
    *
    * @param spaceId - Space identifier
    * @param topicId - Topic identifier
@@ -98,7 +140,9 @@ export interface MessageStore {
   getLatestTimestamp(spaceId: string, topicId: string): Promise<number | null>;
 
   /**
-   * Delete cached messages.
+   * Delete cached messages. Deleting only older messages (`beforeTimestamp`)
+   * keeps each topic's head, so fork detection still works; deleting without
+   * it discards the heads too.
    *
    * @param spaceId - Space identifier
    * @param topicId - Optional topic filter (delete all topics if undefined)
@@ -112,7 +156,7 @@ export interface MessageStore {
   ): Promise<number>;
 
   /**
-   * Delete all cached messages.
+   * Delete all cached messages and heads.
    */
   clear(): Promise<void>;
 
@@ -146,30 +190,42 @@ function messageKey(spaceId: string, topicId: string, messageHash: string): stri
  * ```typescript
  * const store = new InMemoryMessageStore();
  *
- * // Store messages fetched from server
+ * // Store messages the client has verified (oldest first)
  * await store.putMessages(spaceId, messages);
  *
  * // Retrieve cached messages
  * const cached = await store.getMessages(spaceId, topicId, { limit: 100 });
  *
- * // Check latest timestamp for incremental sync
- * const lastTs = await store.getLatestTimestamp(spaceId, topicId);
+ * // The topic's head: the client's fork anchor
+ * const head = await store.getHead(spaceId, topicId);
  * ```
  */
 export class InMemoryMessageStore implements MessageStore {
   /** Messages indexed by composite key */
   private messages = new Map<string, Message & { _spaceId: string }>();
+  /** Head of each topic's cached chain, keyed by space|topic */
+  private heads = new Map<string, ChainHead>();
 
   async putMessage(spaceId: string, message: Message): Promise<void> {
-    const key = messageKey(spaceId, message.topic_id, message.message_hash);
-    this.messages.set(key, { ...message, _spaceId: spaceId });
+    await this.putMessages(spaceId, [message]);
   }
 
   async putMessages(spaceId: string, messages: Message[]): Promise<void> {
     for (const message of messages) {
       const key = messageKey(spaceId, message.topic_id, message.message_hash);
-      this.messages.set(key, { ...message, _spaceId: spaceId });
+      if (!this.messages.has(key)) {
+        this.messages.set(key, { ...message, _spaceId: spaceId });
+      }
+      const headKey = `${spaceId}|${message.topic_id}`;
+      if (advancesHead(this.heads.get(headKey) ?? null, message)) {
+        this.heads.set(headKey, { message_hash: message.message_hash, server_timestamp: message.server_timestamp });
+      }
     }
+  }
+
+  async getHead(spaceId: string, topicId: string): Promise<ChainHead | null> {
+    const head = this.heads.get(`${spaceId}|${topicId}`);
+    return head ? { ...head } : null;
   }
 
   async getMessage(
@@ -275,6 +331,15 @@ export class InMemoryMessageStore implements MessageStore {
   ): Promise<number> {
     let deleted = 0;
 
+    if (beforeTimestamp === undefined) {
+      for (const key of [...this.heads.keys()]) {
+        const cut = key.indexOf('|');
+        const headSpace = key.slice(0, cut);
+        const headTopic = key.slice(cut + 1);
+        if (headSpace === spaceId && (topicId === undefined || headTopic === topicId)) this.heads.delete(key);
+      }
+    }
+
     for (const [key, stored] of this.messages.entries()) {
       if (stored._spaceId !== spaceId) continue;
       if (topicId !== undefined && stored.topic_id !== topicId) continue;
@@ -289,6 +354,7 @@ export class InMemoryMessageStore implements MessageStore {
 
   async clear(): Promise<void> {
     this.messages.clear();
+    this.heads.clear();
   }
 
   async countMessages(spaceId?: string): Promise<number> {

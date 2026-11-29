@@ -23,9 +23,9 @@ import {
   getMessages,
   getMessage,
   verifyMessage,
-  validateMessageChainWithAnchor,
 } from './messages.js';
-import type { MessageStore } from './local_store.js';
+import type { ChainHead, MessageStore } from './local_store.js';
+import * as topicCache from './topic_cache.js';
 import { ChainError, ChainConflictError, ValidationError, NotFoundError } from './exceptions.js';
 import { StateReplay, authorizeMessage, authorizeDataEntry } from './replay.js';
 import { setState, getStateHistory } from './state.js';
@@ -118,6 +118,8 @@ export class Space {
   private stateReplay: StateReplay | null = null;
   /** Serializes syncState calls so concurrent reads share one replay */
   private stateSync: Promise<StateReplay> | null = null;
+  /** Last message handleIncomingMessage accepted per topic, for topics with no cached head */
+  private streamHeads = new Map<string, ChainHead>();
 
   constructor(options: {
     spaceId: string;
@@ -223,6 +225,14 @@ export class Space {
    * whose chain no longer extends what this client has already seen is
    * caught here (fork or rollback).
    *
+   * Fork anchor: the local store's head for the state topic, the newest state
+   * message this client has verified. The cached chain is rebuilt from it by
+   * following prev_hash, never by timestamp. Each fetch starts at the verified
+   * head's timestamp, and the server must send the head back first, so a chain
+   * that dropped or replaced it is caught even when nothing new has been
+   * added. Only this method writes the state topic to the local store, after
+   * the whole sync has been checked.
+   *
    * @returns The verified state replay
    * @throws ChainError if the chain forks, rolls back or fails hash checks
    * @throws SignatureError if a state message's signature is invalid
@@ -243,19 +253,15 @@ export class Space {
 
   private async _syncState(): Promise<StateReplay> {
     const PAGE = 1000;
-    // The newest state message this client has stored, before anything new is added
-    const cachedHead = this.localStore ? await this.localStore.getLatestMessage(this.spaceId, 'state') : null;
+    const store = this.localStore;
+    // The newest state message this client has verified, before anything new is added
+    const anchor = store ? await store.getHead(this.spaceId, 'state') : null;
     let replay = this.stateReplay;
     if (replay === null) {
       replay = new StateReplay(this.spaceId);
-      if (this.localStore) {
-        const cached = await this.localStore.getMessages(this.spaceId, 'state', {
-          fromTimestamp: 0,
-          limit: Number.MAX_SAFE_INTEGER,
-        });
-        cached.sort((a, b) => a.server_timestamp - b.server_timestamp);
-        for (const msg of cached) {
-          if (msg.prev_hash !== replay.head) break; // A gap in the cache; fetch the rest from the server
+      if (store) {
+        // Empty if the cache doesn't reach back to the start; then the server replays it all
+        for (const msg of await topicCache.cachedChain(store, this.spaceId, 'state')) {
           await replay.apply(msg);
         }
       }
@@ -263,30 +269,47 @@ export class Space {
     }
     for (;;) {
       const headTs = replay.headTimestamp;
-      const response = await this._fetchMessagesFromServer('state', {
-        from: headTs !== null ? headTs + 1 : 0,
-        limit: PAGE,
-      });
-      const batch = [...response.messages].sort((a, b) => a.server_timestamp - b.server_timestamp);
-      for (const msg of batch) {
+      const response = await this._fetchMessagesFromServer('state', { from: headTs ?? 0, limit: PAGE });
+      for (const msg of this.newStateMessages(replay, response.messages)) {
         await replay.apply(msg);
       }
-      if (batch.length > 0 && this.localStore) {
-        await this.localStore.putMessages(this.spaceId, batch);
-      }
-      if (batch.length < PAGE) {
-        this.checkCachedStateHead(replay, cachedHead);
-        return replay;
-      }
+      if (response.messages.length < PAGE) break;
     }
+    this.checkCachedStateHead(replay, anchor);
+    if (store) {
+      // Cache the verified messages after the anchor; the store's head follows them
+      const start = anchor ? replay.positionOf(anchor.message_hash) + 1 : 0;
+      await store.putMessages(this.spaceId, replay.messages.slice(start));
+    }
+    return replay;
   }
 
   /**
-   * The newest state message this client had stored must be in the verified
+   * A page fetched from the verified head's timestamp, minus the head itself.
+   * The server must send the head back first: if it doesn't, the head isn't
+   * in its chain any more.
+   */
+  private newStateMessages(replay: StateReplay, page: Message[]): Message[] {
+    const batch = [...page].sort((a, b) => a.server_timestamp - b.server_timestamp);
+    if (replay.head === null) return batch;
+    if (batch.length === 0 || batch[0].message_hash !== replay.head) {
+      throw new ChainError(
+        `State message ${replay.head}, already verified, isn't in the server's state chain: ` +
+          'the chain has forked or been rolled back'
+      );
+    }
+    if (batch[0].server_timestamp !== replay.headTimestamp) {
+      throw new ChainError(`The server changed the timestamp of state message ${replay.head}`);
+    }
+    return batch.slice(1);
+  }
+
+  /**
+   * The newest state message this client had verified must be in the verified
    * chain. Catches a server that dropped or rewrote the end of the chain, even
    * when the local store has gaps and the replay had to start from the server.
    */
-  private checkCachedStateHead(replay: StateReplay, cached: Message | null): void {
+  private checkCachedStateHead(replay: StateReplay, cached: ChainHead | null): void {
     if (cached && !replay.contains(cached.message_hash)) {
       throw new ChainError(
         `State message ${cached.message_hash}, seen earlier, isn't in the server's state chain: ` +
@@ -444,15 +467,22 @@ export class Space {
   // ============================================================
 
   /**
-   * Get messages from a topic.
+   * Get messages from a topic, verified and authorized.
    *
-   * When a localStore is configured and useCache is true, this method:
-   * 1. Checks if cached data might be stale (to > latest cached)
-   * 2. Fetches newer messages from server if needed
-   * 3. Validates message hashes and chain integrity
-   * 4. Fetches gap-filling messages if there's a gap between cached and new
-   * 5. Merges server results with cached data
-   * 6. Caches any new messages
+   * Each message's hash and signature are checked, and its sender must have
+   * been allowed to post to the topic as of its timestamp, according to the
+   * verified state (see syncState). Messages must form one chain, with
+   * strictly increasing timestamps, inside the requested range.
+   *
+   * With a local store, new messages must extend the cached head (see
+   * `readCached` in topic_cache.ts): a server that forks or rolls back a topic
+   * this client has cached is caught with a ChainError. Messages are cached
+   * only after they've been authorized, and only if they extend the cached
+   * chain. Reverse ranges (from > to) and `validateChain: false` bypass the
+   * cache.
+   *
+   * The state topic is served from the verified state replay, never from the
+   * server's answer or the cache.
    *
    * @param topicId - Topic identifier
    * @param query - Optional query parameters
@@ -472,137 +502,71 @@ export class Space {
       validateChain?: boolean;
     }
   ): Promise<MessagesResponse> {
-    const response = await this._getMessagesUnauthorized(topicId, query, options);
-    if (response.messages.length > 0) {
-      const replay = await this.syncState();
-      for (const msg of response.messages) authorizeMessage(replay, msg);
-    }
-    return response;
-  }
-
-  /** getMessages without checking senders against verified state. */
-  private async _getMessagesUnauthorized(
-    topicId: string,
-    query?: MessageQuery,
-    options?: {
-      /** Whether to use local cache (default true) */
-      useCache?: boolean;
-      /**
-       * Whether to check that messages link into a chain (default true).
-       * Each message's hash and signature are verified either way.
-       */
-      validateChain?: boolean;
-    }
-  ): Promise<MessagesResponse> {
     const useCache = options?.useCache ?? true;
     const validateChain = options?.validateChain ?? true;
-
-    if (!useCache || !this.localStore) {
-      const serverMessages = await this._fetchMessagesFromServer(topicId, query);
-      if (validateChain && serverMessages.messages.length > 0) {
-        this._validateAndVerifyMessages(serverMessages.messages);
-      }
-      return serverMessages;
-    }
-
-    // Get cached messages and latest cached timestamp
-    const fromTimestamp = query?.from;
-    const toTimestamp = query?.to;
+    const from = query?.from;
+    const to = query?.to;
     const limit = query?.limit ?? 100;
 
-    const cached = await this.localStore.getMessages(this.spaceId, topicId, {
-      fromTimestamp,
-      toTimestamp,
-      limit,
+    if (topicId === 'state') {
+      const all = (await this.syncState()).messagesInRange(from, to, Number.MAX_SAFE_INTEGER);
+      return { messages: all.slice(0, limit), has_more: all.length > limit };
+    }
+
+    const store = this.localStore;
+    if (!useCache || !store || !validateChain || topicCache.isReverse(from, to)) {
+      const response = await this._fetchMessagesFromServer(topicId, query);
+      const msgs = validateChain ? topicCache.checkChain(response.messages, topicId, from, to) : response.messages;
+      await this.authorizeMessages(msgs);
+      return { messages: msgs, has_more: response.has_more };
+    }
+
+    let hasMore = false;
+    const fetcher = this.topicFetcher(topicId, (more) => {
+      hasMore = hasMore || more;
     });
-    const latestCachedTs = await this.localStore.getLatestTimestamp(this.spaceId, topicId);
+    const read = await topicCache.readCached(store, this.spaceId, topicId, from, to, limit, fetcher);
+    // Authorize before caching, so nothing unauthorized is ever stored
+    await this.authorizeMessages([...read.messages, ...read.toCache]);
+    await store.putMessages(this.spaceId, read.toCache);
+    return { messages: read.messages, has_more: hasMore || read.messages.length >= limit };
+  }
 
-    // Determine if we need to fetch from server
-    const needServerFetch =
-      toTimestamp === undefined ||
-      latestCachedTs === null ||
-      toTimestamp > latestCachedTs;
+  /** Check each message's sender against the verified state. */
+  private async authorizeMessages(msgs: Message[]): Promise<void> {
+    if (msgs.length === 0) return;
+    const replay = await this.syncState();
+    for (const msg of msgs) authorizeMessage(replay, msg);
+  }
 
-    if (!needServerFetch && cached.length > 0) {
-      return { messages: cached, has_more: cached.length >= limit };
-    }
-
-    // Fetch from server - either everything or just newer messages
-    let serverFrom = fromTimestamp;
-    if (latestCachedTs !== null && cached.length > 0) {
-      serverFrom = latestCachedTs + 1;
-    }
-
-    const serverQuery: MessageQuery = { limit };
-    if (serverFrom !== undefined) serverQuery.from = serverFrom;
-    if (toTimestamp !== undefined) serverQuery.to = toTimestamp;
-
-    const serverResponse = await this._fetchMessagesFromServer(topicId, serverQuery);
-    const serverMessages = serverResponse.messages;
-
-    if (serverMessages.length === 0) {
-      return { messages: cached, has_more: cached.length >= limit };
-    }
-
-    // Each message's hash and signature were verified when fetched
-
-    // Check for gap between cached and new messages
-    if (validateChain && cached.length > 0) {
-      serverMessages.sort((a, b) => a.server_timestamp - b.server_timestamp);
-      const oldestNew = serverMessages[0];
-      const latestCached = cached.reduce((a, b) =>
-        a.server_timestamp > b.server_timestamp ? a : b
-      );
-
-      if (oldestNew.prev_hash !== null && oldestNew.prev_hash !== latestCached.message_hash) {
-        // Gap detected - fetch missing messages
-        const gapMessages = await this._fetchGapMessages(
-          topicId,
-          latestCached.message_hash,
-          oldestNew.prev_hash
-        );
-        if (gapMessages.length > 0) {
-          serverMessages.unshift(...gapMessages);
-        }
-      }
-    }
-
-    // Validate chain integrity if we have both cached and new messages
-    if (validateChain && cached.length > 0 && serverMessages.length > 0) {
-      const latestCached = cached.reduce((a, b) =>
-        a.server_timestamp > b.server_timestamp ? a : b
-      );
-      if (!validateMessageChainWithAnchor(this.spaceId, serverMessages, latestCached.message_hash)) {
-        // Check if chain starts from beginning (prev_hash is null)
-        serverMessages.sort((a, b) => a.server_timestamp - b.server_timestamp);
-        if (serverMessages[0].prev_hash !== null) {
-          throw new ChainError("Chain validation failed: new messages don't link to cached chain");
-        }
-      }
-    }
-
-    // Cache new messages (they've been validated)
-    await this.localStore.putMessages(this.spaceId, serverMessages);
-
-    // Merge cached and server messages, deduplicate by hash
-    const seenHashes = new Set<string>();
-    const merged: Message[] = [];
-    for (const msg of [...cached, ...serverMessages]) {
-      if (!seenHashes.has(msg.message_hash)) {
-        seenHashes.add(msg.message_hash);
-        merged.push(msg);
-      }
-    }
-    merged.sort((a, b) => a.server_timestamp - b.server_timestamp);
-
+  /** Fetches one topic's messages for topic_cache: verified, not yet authorized. */
+  private topicFetcher(topicId: string, onPage?: (hasMore: boolean) => void): topicCache.TopicFetcher {
     return {
-      messages: merged.slice(0, limit),
-      has_more: merged.length > limit || serverResponse.has_more,
+      list: async (q) => {
+        const response = await this._fetchMessagesFromServer(topicId, q);
+        onPage?.(response.has_more);
+        return response.messages;
+      },
+      get: async (messageHash) => {
+        try {
+          const token = await this.auth.getToken();
+          return await getMessage(this.fetchFn, this.baseUrl, token, this.spaceId, topicId, messageHash);
+        } catch (e) {
+          // A message that fails verification is an error, not a missing message
+          // (ValidationError covers SignatureError and the field type checks)
+          if (e instanceof ChainError || e instanceof ValidationError) throw e;
+          return null;
+        }
+      },
     };
   }
 
   /**
    * Get a specific message by hash.
+   *
+   * A state message comes from the verified state replay. Any other message
+   * is checked against the verified state, and cached only if it extends the
+   * cached chain.
    *
    * @param topicId - Topic identifier
    * @param messageHash - Typed message identifier
@@ -614,25 +578,29 @@ export class Space {
     messageHash: string,
     options?: { useCache?: boolean }
   ): Promise<Message> {
-    const useCache = options?.useCache ?? true;
+    if (topicId === 'state') {
+      const verified = (await this.syncState()).getMessage(messageHash);
+      if (verified) return verified;
+    }
+    const store = (options?.useCache ?? true) && topicId !== 'state' ? this.localStore : null;
 
     // Check local cache first
-    if (useCache && this.localStore) {
-      const cached = await this.localStore.getMessage(this.spaceId, topicId, messageHash);
+    if (store) {
+      const cached = await store.getMessage(this.spaceId, topicId, messageHash);
       if (cached) {
         authorizeMessage(await this.syncState(), cached);
         return cached;
       }
     }
 
-    // Fetch from server
+    // Fetch from server (verified), then check the sender
     const token = await this.auth.getToken();
     const message = await getMessage(this.fetchFn, this.baseUrl, token, this.spaceId, topicId, messageHash);
     authorizeMessage(await this.syncState(), message);
 
-    // Cache the message
-    if (useCache && this.localStore) {
-      await this.localStore.putMessage(this.spaceId, message);
+    // Cache it, now that it's verified and authorized, if it extends the cached chain
+    if (store && (await topicCache.extendsCache(store, this.spaceId, message))) {
+      await store.putMessage(this.spaceId, message);
     }
 
     return message;
@@ -647,54 +615,6 @@ export class Space {
   ): Promise<MessagesResponse> {
     const token = await this.auth.getToken();
     return getMessages(this.fetchFn, this.baseUrl, token, this.spaceId, topicId, query);
-  }
-
-  /**
-   * Validate the chain for messages fetched without the cache.
-   * Each message's hash and signature were already verified when fetched.
-   */
-  private _validateAndVerifyMessages(messages: Message[]): void {
-
-    // Validate chain links back to start or is internally consistent
-    messages.sort((a, b) => a.server_timestamp - b.server_timestamp);
-    if (messages.length > 0) {
-      const anchor = messages[0].prev_hash;
-      if (!validateMessageChainWithAnchor(this.spaceId, messages, anchor)) {
-        throw new ChainError("Chain validation failed: messages don't form valid chain");
-      }
-    }
-  }
-
-  /**
-   * Fetch messages to fill gap between cached head and new messages.
-   */
-  private async _fetchGapMessages(
-    topicId: string,
-    cachedHeadHash: string,
-    targetPrevHash: string,
-    maxIterations = 10
-  ): Promise<Message[]> {
-    const gapMessages: Message[] = [];
-    let currentHash: string | null = targetPrevHash;
-
-    for (let i = 0; i < maxIterations; i++) {
-      if (currentHash === null || currentHash === cachedHeadHash) {
-        break;
-      }
-
-      try {
-        const msg = await this.getMessage(topicId, currentHash, { useCache: false });
-        gapMessages.unshift(msg); // Prepend to maintain order
-        currentHash = msg.prev_hash;
-      } catch (e) {
-        // A message that fails verification is an error, not a missing message
-        // (ValidationError covers SignatureError and the field type checks)
-        if (e instanceof ChainError || e instanceof ValidationError) throw e;
-        break;
-      }
-    }
-
-    return gapMessages;
   }
 
   /**
@@ -730,11 +650,8 @@ export class Space {
       );
     });
 
-    // Cache the posted message locally so subsequent prev_hash lookups are fresh
-    if (this.localStore) {
-      await this.localStore.putMessage(this.spaceId, message);
-    }
-
+    // Not cached here: the next getMessages picks it up, checked like any other
+    // message (appends fetch the head from the server, never the cache)
     return message;
   }
 
@@ -985,74 +902,53 @@ export class Space {
    * Process an incoming WebSocket message and store it in the local cache.
    *
    * Call this from your WebSocket `onmessage` handler after parsing the
-   * message JSON. This keeps the local store in sync so that operations
-   * like `postMessage` (which looks up the latest `prev_hash`) use
-   * up-to-date chain state.
-   *
-   * If the message's `prev_hash` doesn't match the latest cached message,
-   * missing messages are fetched from the server to fill the gap before
-   * storing the new message.
-   *
-   * @param message - Parsed Message object from the WebSocket stream
-   * Call this for every message received from the stream: it is where
+   * message JSON, for every message received from the stream: it is where
    * streamed messages are verified, whether or not a local store is set.
    *
-   * @throws ChainError if the message hash doesn't verify or the chain
-   *   cannot be connected after gap filling
+   * The message's hash and signature are verified, and its sender is checked
+   * against the verified state. It must also extend its topic's chain: the
+   * cached head if the topic is in the local store, otherwise the last
+   * message this method accepted for the topic. If its `prev_hash` doesn't
+   * match, the missing messages are fetched from the server to fill the gap
+   * (and cached with it). A message that starts a new chain, links elsewhere
+   * or isn't later than the one it links to is rejected. State messages must
+   * be in the verified state chain, and are never cached here.
+   *
+   * @param message - Parsed Message object from the WebSocket stream
+   *
+   * @throws ChainError if the message hash doesn't verify, or it doesn't
+   *   extend its topic's chain
    * @throws SignatureError if the message's signature is invalid
+   * @throws UnauthorizedWriteError if the sender wasn't allowed to post it
    */
   async handleIncomingMessage(message: Message): Promise<void> {
     // Verify the message's hash and signature, then its sender's permission
     await verifyMessage(this.spaceId, message);
-    authorizeMessage(await this.syncState(), message);
-
-    if (!this.localStore) {
+    const replay = await this.syncState();
+    if (message.topic_id === 'state') {
+      authorizeMessage(replay, message);
       return;
     }
 
-    // Check if we already have this message
-    const existing = await this.localStore.getMessage(
-      this.spaceId, message.topic_id, message.message_hash
+    const step = await topicCache.streamStep(
+      this.localStore,
+      this.spaceId,
+      this.streamHeads,
+      message,
+      this.topicFetcher(message.topic_id)
     );
-    if (existing) {
-      return;
+    for (const msg of step.messages) authorizeMessage(replay, msg);
+    if (step.cacheable && this.localStore) {
+      await this.localStore.putMessages(this.spaceId, step.messages);
     }
-
-    // Check chain continuity: does the new message link to our latest?
-    const latestCached = await this.localStore.getLatestMessage(
-      this.spaceId, message.topic_id
-    );
-
-    if (latestCached && message.prev_hash !== null &&
-        message.prev_hash !== latestCached.message_hash) {
-      // Gap detected — fetch missing messages from the server
-      const gapMessages = await this._fetchGapMessages(
-        message.topic_id,
-        latestCached.message_hash,
-        message.prev_hash
-      );
-
-      if (gapMessages.length > 0) {
-        // Verify the gap connects to our cached chain
-        const earliestGap = gapMessages[0];
-        if (earliestGap.prev_hash !== latestCached.message_hash) {
-          throw new ChainError(
-            `Chain gap could not be filled: earliest fetched message's prev_hash ` +
-            `(${earliestGap.prev_hash}) does not match cached head (${latestCached.message_hash})`
-          );
-        }
-
-        await this.localStore.putMessages(this.spaceId, gapMessages);
-      } else {
-        // No gap messages found but prev_hash doesn't match — broken chain
-        throw new ChainError(
-          `Chain discontinuity: message prev_hash (${message.prev_hash}) ` +
-          `does not match cached head (${latestCached.message_hash}) and no gap messages found`
-        );
-      }
+    const last = step.messages[step.messages.length - 1];
+    const seen = this.streamHeads.get(message.topic_id);
+    if (!seen || last.server_timestamp > seen.server_timestamp) {
+      this.streamHeads.set(message.topic_id, {
+        message_hash: last.message_hash,
+        server_timestamp: last.server_timestamp,
+      });
     }
-
-    await this.localStore.putMessage(this.spaceId, message);
   }
 
   // ============================================================

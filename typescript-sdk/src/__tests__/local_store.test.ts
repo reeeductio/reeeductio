@@ -74,15 +74,60 @@ function testMessageStore(name: string, createStore: () => Promise<MessageStore>
         expect(result).toBeNull();
       });
 
-      it('should overwrite existing message with same hash', async () => {
+      it('never overwrites a stored message (audit H4)', async () => {
         const msg = createMessage();
         await store.putMessage(spaceId, msg);
 
-        const updatedMsg = { ...msg, data: 'bmV3IGRhdGE=' };
-        await store.putMessage(spaceId, updatedMsg);
+        await store.putMessage(spaceId, { ...msg, data: 'bmV3IGRhdGE=', server_timestamp: msg.server_timestamp + 10_000 });
 
         const retrieved = await store.getMessage(spaceId, msg.topic_id, msg.message_hash);
-        expect(retrieved!.data).toBe('bmV3IGRhdGE=');
+        expect(retrieved!.data).toBe(msg.data);
+        expect(retrieved!.server_timestamp).toBe(msg.server_timestamp);
+      });
+    });
+
+    describe('getHead (audit H4)', () => {
+      it('follows the chain, not the timestamps', async () => {
+        const [m0, m1, m2] = createMessageChain(3);
+        expect(await store.getHead(spaceId, 'test-topic')).toBeNull();
+        await store.putMessages(spaceId, [m0, m1]);
+        expect(await store.getHead(spaceId, 'test-topic')).toEqual({
+          message_hash: m1.message_hash,
+          server_timestamp: m1.server_timestamp,
+        });
+        // Newest by timestamp, but doesn't link to the head
+        await store.putMessage(spaceId, createMessage({ server_timestamp: m2.server_timestamp + 99_999 }));
+        // Links to the head, but isn't later
+        await store.putMessage(spaceId, { ...m2, server_timestamp: m1.server_timestamp });
+        expect((await store.getHead(spaceId, 'test-topic'))!.message_hash).toBe(m1.message_hash);
+        // A rewritten copy of the head doesn't move it either
+        await store.putMessage(spaceId, { ...m1, server_timestamp: m1.server_timestamp + 5 });
+        expect((await store.getHead(spaceId, 'test-topic'))!.server_timestamp).toBe(m1.server_timestamp);
+      });
+
+      it('is kept when older messages are deleted, and dropped with everything', async () => {
+        const msgs = createMessageChain(3);
+        await store.putMessages(spaceId, msgs);
+        await store.deleteMessages(spaceId, 'test-topic', msgs[2].server_timestamp + 1);
+        expect(await store.countMessages(spaceId)).toBe(0);
+        expect((await store.getHead(spaceId, 'test-topic'))!.message_hash).toBe(msgs[2].message_hash);
+        await store.deleteMessages(spaceId, 'test-topic');
+        expect(await store.getHead(spaceId, 'test-topic')).toBeNull();
+
+        await store.putMessages(spaceId, createMessageChain(1, 'other'));
+        await store.deleteMessages(spaceId);
+        expect(await store.getHead(spaceId, 'other')).toBeNull();
+
+        await store.putMessages(spaceId, createMessageChain(1, 'other'));
+        await store.clear();
+        expect(await store.getHead(spaceId, 'other')).toBeNull();
+      });
+
+      it('is per space and topic', async () => {
+        const [a] = createMessageChain(1, 'a');
+        await store.putMessage(spaceId, a);
+        expect(await store.getHead(spaceId, 'b')).toBeNull();
+        expect(await store.getHead('S' + 'b'.repeat(43), 'a')).toBeNull();
       });
     });
 
@@ -447,6 +492,44 @@ describe('IndexedDBMessageStore specific', () => {
     expect(retrieved!.message_hash).toBe(msg.message_hash);
 
     await store2.deleteDatabase();
+  });
+
+  it('keeps the head across store instances (a restart)', async () => {
+    const dbName = 'test-head-persistence';
+    const store1 = new IndexedDBMessageStore(dbName);
+    const msgs = createMessageChain(2);
+    await store1.putMessages(spaceId, msgs);
+    store1.close();
+
+    const store2 = new IndexedDBMessageStore(dbName);
+    expect((await store2.getHead(spaceId, 'test-topic'))!.message_hash).toBe(msgs[1].message_hash);
+    await store2.deleteDatabase();
+  });
+
+  it('discards messages cached by schema version 1 (audit H4)', async () => {
+    const dbName = 'test-v1-upgrade';
+    await new Promise<void>((resolve, reject) => {
+      const request = indexedDB.open(dbName, 1);
+      request.onupgradeneeded = () => {
+        const v1 = request.result.createObjectStore('messages', { keyPath: '_key' });
+        v1.createIndex('space_topic_time', ['_spaceId', 'topic_id', 'server_timestamp']);
+        v1.createIndex('space_topic_type', ['_spaceId', 'topic_id', 'type']);
+        v1.createIndex('space', '_spaceId');
+        const msg = createMessage();
+        v1.put({ ...msg, _key: `${spaceId}|${msg.topic_id}|${msg.message_hash}`, _spaceId: spaceId });
+      };
+      request.onsuccess = () => {
+        request.result.close();
+        resolve();
+      };
+      request.onerror = () => reject(request.error);
+    });
+
+    const upgraded = new IndexedDBMessageStore(dbName);
+    expect(await upgraded.countMessages()).toBe(0);
+    await upgraded.putMessages(spaceId, createMessageChain(1));
+    expect(await upgraded.countMessages()).toBe(1);
+    await upgraded.deleteDatabase();
   });
 
   it('should delete database completely', async () => {

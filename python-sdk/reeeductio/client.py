@@ -22,7 +22,7 @@ import httpx
 import websockets
 from websockets.asyncio.client import ClientConnection
 
-from . import blobs, kvdata, messages, state
+from . import blobs, kvdata, messages, state, topic_cache
 from .auth import AsyncAuthSession, AuthSession
 from .crypto import (
     Ed25519KeyPair,
@@ -34,8 +34,8 @@ from .crypto import (
     message_aad,
 )
 from .exceptions import AuthenticationError, ChainConflictError, ChainError, NotFoundError, StreamError
-from .messages import validate_message_chain_with_anchor, verify_message
-from .local_store import LocalMessageStore
+from .messages import verify_message
+from .local_store import ChainHead, LocalMessageStore
 from .replay import StateReplay, authorize_data_entry, authorize_message
 from .models import BlobCreated, EncryptedBlobCreated, DataEntry, Message, MessageCreated
 
@@ -260,6 +260,14 @@ class Space:
         messages. A server whose chain no longer extends what this client has
         already seen is caught here (fork or rollback).
 
+        Fork anchor: the local store's head row for the state topic, the
+        newest state message this client has verified. The cached chain is
+        rebuilt from it by following prev_hash, never by timestamp. Each fetch
+        starts at the verified head's timestamp, and the server must send the
+        head back first, so a chain that dropped or replaced it is caught even
+        when nothing new has been added. Only this method writes the state
+        topic to the local store, after the whole sync has been checked.
+
         Returns:
             The verified state replay
 
@@ -268,34 +276,61 @@ class Space:
             SignatureError: If a state message's signature is invalid
             UnauthorizedWriteError: If a state change wasn't allowed
         """
-        # The newest state message this client has stored, before anything new is added
-        cached_head = (
-            self._local_store.get_latest_message(self.space_id, "state") if self._local_store is not None else None
-        )
+        store = self._local_store
+        # The newest state message this client has verified, before anything new is added
+        anchor = store.get_head(self.space_id, "state") if store is not None else None
         replay = self._state_replay
         if replay is None:
             replay = StateReplay(self.space_id)
-            if self._local_store is not None:
-                for msg in self._local_store.get_messages(self.space_id, "state", 0, None, limit=2**31 - 1):
-                    if msg.prev_hash != replay.head:
-                        break  # A gap in the cache; fetch the rest from the server
+            if store is not None:
+                # Empty if the cache doesn't reach back to the start; then the server replays it all
+                for msg in topic_cache.cached_chain(store, self.space_id, "state"):
                     replay.apply(msg)
             self._state_replay = replay
         while True:
-            start = replay.head_timestamp + 1 if replay.head_timestamp is not None else 0
-            batch = self._fetch_messages_from_server("state", start, None, self._STATE_PAGE)
-            batch.sort(key=lambda m: m.server_timestamp)
-            for msg in batch:
+            head_ts = replay.head_timestamp
+            batch = self._fetch_messages_from_server("state", head_ts if head_ts is not None else 0, None, self._STATE_PAGE)
+            for msg in self._new_state_messages(replay, batch):
                 replay.apply(msg)
-            if batch and self._local_store is not None:
-                self._local_store.put_messages(self.space_id, batch)
             if len(batch) < self._STATE_PAGE:
-                self._check_cached_state_head(replay, cached_head)
-                return replay
+                break
+        self._check_cached_state_head(replay, anchor)
+        if store is not None:
+            self._store_state(replay, anchor)
+        return replay
 
-    def _check_cached_state_head(self, replay: StateReplay, cached: Message | None) -> None:
+    def _new_state_messages(self, replay: StateReplay, batch: list[Message]) -> list[Message]:
         """
-        The newest state message this client had stored must be in the verified chain.
+        A page fetched from the verified head's timestamp, minus the head itself.
+
+        The server must send the head back first: if it doesn't, the head
+        isn't in its chain any more.
+        """
+        batch = sorted(batch, key=lambda m: m.server_timestamp)
+        if replay.head is None:
+            return batch
+        if not batch or batch[0].message_hash != replay.head:
+            raise ChainError(
+                f"State message {replay.head}, already verified, isn't in the server's state chain: "
+                "the chain has forked or been rolled back"
+            )
+        if batch[0].server_timestamp != replay.head_timestamp:
+            raise ChainError(f"The server changed the timestamp of state message {replay.head}")
+        return batch[1:]
+
+    def _store_state(self, replay: StateReplay, anchor: ChainHead | None) -> None:
+        """Cache the verified state messages after the anchor; the store's head follows them."""
+        assert self._local_store is not None
+        start = 0
+        if anchor is not None:
+            anchored = replay.view_at_head(anchor.message_hash)
+            assert anchored is not None  # checked by _check_cached_state_head
+            start = anchored.position + 1
+        self._local_store.put_messages(self.space_id, replay.messages[start:])
+
+    def _check_cached_state_head(self, replay: StateReplay, cached: ChainHead | None) -> None:
+        """
+        The newest state message this client had verified must be in the verified chain.
 
         Catches a server that dropped or rewrote the end of the chain, even when
         the local store has gaps and the replay had to start from the server.
@@ -523,8 +558,18 @@ class Space:
 
         Each message's hash and signature are checked, and its sender must
         have been allowed to post to the topic as of its timestamp, according
-        to the verified state (see sync_state). State messages must be part of
-        the verified state chain.
+        to the verified state (see sync_state). Messages must form one chain,
+        with strictly increasing timestamps, inside the requested range.
+
+        With a local store, new messages must extend the cached head (see
+        topic_cache.read_cached): a server that forks or rolls back a topic
+        this client has cached raises ChainError. Messages are cached only
+        after they've been authorized, and only if they extend the cached
+        chain. Reverse ranges (from_timestamp > to_timestamp) and
+        validate_chain=False bypass the cache.
+
+        The state topic is served from the verified state replay, never from
+        the server's answer or the cache.
 
         Args:
             topic_id: Topic identifier
@@ -539,185 +584,46 @@ class Space:
             SignatureError: If a message's signature is invalid
             UnauthorizedWriteError: If a message's sender wasn't allowed to post it
         """
-        msgs = self._get_messages_unauthorized(
-            topic_id, from_timestamp, to_timestamp, limit, use_cache, validate_chain
+        if topic_id == "state":
+            return self.sync_state().messages_in_range(from_timestamp, to_timestamp, limit)
+        store = self._local_store
+        if not use_cache or store is None or not validate_chain or topic_cache.is_reverse(from_timestamp, to_timestamp):
+            msgs = self._fetch_messages_from_server(topic_id, from_timestamp, to_timestamp, limit)
+            if validate_chain:
+                msgs = topic_cache.check_chain(msgs, topic_id, from_timestamp, to_timestamp)
+            self._authorize_messages(msgs)
+            return msgs
+
+        read = self._run_plan(
+            topic_id, topic_cache.read_cached(store, self.space_id, topic_id, from_timestamp, to_timestamp, limit)
         )
+        # Authorize before caching, so nothing unauthorized is ever stored
+        self._authorize_messages(read.messages + read.to_cache)
+        store.put_messages(self.space_id, read.to_cache)
+        return read.messages
+
+    def _authorize_messages(self, msgs: list[Message]) -> None:
+        """Check each message's sender against the verified state."""
         if msgs:
             replay = self.sync_state()
             for msg in msgs:
                 authorize_message(replay, msg)
-        return msgs
 
-    def _get_messages_unauthorized(
-        self,
-        topic_id: str,
-        from_timestamp: int | None = None,
-        to_timestamp: int | None = None,
-        limit: int = 100,
-        use_cache: bool = True,
-        validate_chain: bool = True,
-    ) -> list[Message]:
-        """
-        Get messages from a topic.
+    def _run_plan(self, topic_id: str, plan: topic_cache.Plan[_T]) -> _T:
+        """Run a topic_cache plan, answering its requests from the server."""
+        try:
+            request = next(plan)
+            while True:
+                request = plan.send(self._answer_request(topic_id, request))
+        except StopIteration as done:
+            return done.value
 
-        When a local_store is configured and use_cache is True, this method:
-        1. Checks if cached data might be stale (to_timestamp > latest cached)
-        2. Fetches newer messages from server if needed
-        3. Validates message hashes and chain integrity
-        4. Fetches gap-filling messages if there's a gap between cached and new
-        5. Merges server results with cached data
-        6. Caches any new messages
-
-        Args:
-            topic_id: Topic identifier
-            from_timestamp: Optional start timestamp (milliseconds)
-            to_timestamp: Optional end timestamp (milliseconds)
-            limit: Maximum number of messages to return
-            use_cache: Whether to use local cache (default True)
-            validate_chain: Whether to check that messages link into a chain (default True).
-                Each message's hash and signature are verified either way
-
-        Returns:
-            List of messages
-
-        Raises:
-            ChainError: If chain validation fails, or a message's hash or topic is wrong
-            SignatureError: If a message's signature is invalid
-        """
-        if not use_cache or self._local_store is None:
-            server_messages = self._fetch_messages_from_server(
-                topic_id, from_timestamp, to_timestamp, limit
+    def _answer_request(self, topic_id: str, request: topic_cache.Request) -> topic_cache.Reply:
+        if isinstance(request, topic_cache.ListRequest):
+            return self._fetch_messages_from_server(
+                topic_id, request.from_timestamp, request.to_timestamp, request.limit
             )
-            if validate_chain and server_messages:
-                self._validate_and_verify_messages(topic_id, server_messages)
-            return server_messages
-
-        # Get cached messages and latest cached timestamp
-        cached = self._local_store.get_messages(
-            self.space_id, topic_id, from_timestamp, to_timestamp, limit
-        )
-        latest_cached_ts = self._local_store.get_latest_timestamp(self.space_id, topic_id)
-
-        # Determine if we need to fetch from server
-        need_server_fetch = (
-            to_timestamp is None
-            or latest_cached_ts is None
-            or to_timestamp > latest_cached_ts
-        )
-
-        if not need_server_fetch and cached:
-            return cached
-
-        # Fetch from server - either everything or just newer messages
-        server_from = from_timestamp
-        if latest_cached_ts is not None and cached:
-            server_from = latest_cached_ts + 1
-
-        server_messages = self._fetch_messages_from_server(
-            topic_id, server_from, to_timestamp, limit
-        )
-
-        if not server_messages:
-            return cached
-
-        # Each message's hash and signature were verified when fetched
-        # Check for gap between cached and new messages
-        # The oldest new message's prev_hash should either:
-        # 1. Be None (start of topic)
-        # 2. Match the latest cached message's hash
-        # 3. Otherwise, we have a gap that needs filling
-        if validate_chain and cached:
-            server_messages.sort(key=lambda m: m.server_timestamp)
-            oldest_new = server_messages[0]
-            latest_cached = max(cached, key=lambda m: m.server_timestamp)
-
-            if oldest_new.prev_hash is not None and oldest_new.prev_hash != latest_cached.message_hash:
-                # Gap detected - fetch missing messages
-                gap_messages = self._fetch_gap_messages(
-                    topic_id, latest_cached.message_hash, oldest_new.prev_hash
-                )
-                if gap_messages:
-                    server_messages = gap_messages + server_messages
-
-        # Validate chain integrity if we have both cached and new messages
-        if validate_chain and cached and server_messages:
-            latest_cached = max(cached, key=lambda m: m.server_timestamp)
-            if not validate_message_chain_with_anchor(
-                self.space_id, server_messages, latest_cached.message_hash
-            ):
-                # Check if chain starts from beginning (prev_hash is None)
-                server_messages.sort(key=lambda m: m.server_timestamp)
-                if server_messages[0].prev_hash is not None:
-                    raise ChainError(
-                        f"Chain validation failed: new messages don't link to cached chain"
-                    )
-
-        # Cache new messages (they've been validated)
-        self._local_store.put_messages(self.space_id, server_messages)
-
-        # Merge cached and server messages, deduplicate by hash
-        seen_hashes = set()
-        merged = []
-        for msg in cached + server_messages:
-            if msg.message_hash not in seen_hashes:
-                seen_hashes.add(msg.message_hash)
-                merged.append(msg)
-        merged.sort(key=lambda m: m.server_timestamp)
-        return merged[:limit]
-
-    def _validate_and_verify_messages(
-        self, topic_id: str, messages_list: list[Message]
-    ) -> None:
-        """Validate the chain for messages fetched without the cache.
-
-        Each message's hash and signature were already verified when fetched.
-        """
-
-        # Validate chain links back to start or is internally consistent
-        messages_list.sort(key=lambda m: m.server_timestamp)
-        if messages_list:
-            # First message should link to something we trust or be the start
-            anchor = messages_list[0].prev_hash
-            if not validate_message_chain_with_anchor(self.space_id, messages_list, anchor):
-                raise ChainError("Chain validation failed: messages don't form valid chain")
-
-    def _fetch_gap_messages(
-        self,
-        topic_id: str,
-        cached_head_hash: str,
-        target_prev_hash: str,
-        max_iterations: int = 10,
-    ) -> list[Message]:
-        """
-        Fetch messages to fill gap between cached head and new messages.
-
-        Walks backwards from target_prev_hash until we reach cached_head_hash
-        or the start of the topic.
-
-        Args:
-            topic_id: Topic identifier
-            cached_head_hash: Hash of our latest cached message
-            target_prev_hash: prev_hash of the oldest new message
-            max_iterations: Maximum fetch iterations to prevent infinite loops
-
-        Returns:
-            List of gap-filling messages in chronological order
-        """
-        gap_messages = []
-        current_hash = target_prev_hash
-
-        for _ in range(max_iterations):
-            if current_hash is None or current_hash == cached_head_hash:
-                break
-
-            # Fetch the message by hash. Verification errors propagate.
-            msg = self._fetch_message_by_hash(topic_id, current_hash)
-            if msg is None:
-                break
-            gap_messages.insert(0, msg)  # Prepend to maintain order
-            current_hash = msg.prev_hash
-
-        return gap_messages
+        return self._fetch_message_by_hash(topic_id, request.message_hash)
 
     def _fetch_message_by_hash(self, topic_id: str, message_hash: str) -> Message | None:
         """Fetch and verify a single message by hash. Returns None if the server has no such message."""
@@ -746,6 +652,10 @@ class Space:
         """
         Get a specific message by hash.
 
+        A state message comes from the verified state replay. Any other
+        message is checked against the verified state, and cached only if it
+        extends the cached chain (see topic_cache.extends_cache).
+
         Args:
             topic_id: Topic identifier
             message_hash: Typed message identifier (44-char base64)
@@ -756,14 +666,21 @@ class Space:
 
         Raises:
             NotFoundError: If message not found
-            ChainError: If the server's message isn't the one asked for, or its hash is wrong
+            ChainError: If the server's message isn't the one asked for, or its hash is wrong,
+                or a state message isn't in the verified state chain
             SignatureError: If the message's signature is invalid
             UnauthorizedWriteError: If the message's sender wasn't allowed to post it
             ValidationError: If the request fails
         """
-        # Check local cache first
-        if use_cache and self._local_store is not None:
-            cached = self._local_store.get_message(self.space_id, topic_id, message_hash)
+        if topic_id == "state":
+            replay = self.sync_state()
+            verified = replay.get_message(message_hash)
+            if verified is not None:
+                return verified
+
+        store = self._local_store if use_cache and topic_id != "state" else None
+        if store is not None:
+            cached = store.get_message(self.space_id, topic_id, message_hash)
             if cached is not None:
                 authorize_message(self.sync_state(), cached)
                 return cached
@@ -773,9 +690,9 @@ class Space:
         assert message is not None
         authorize_message(self.sync_state(), message)
 
-        # Cache the message, now that it's verified
-        if use_cache and self._local_store is not None:
-            self._local_store.put_message(self.space_id, message)
+        # Cache the message, now that it's verified and authorized, if it extends the cached chain
+        if store is not None and topic_cache.extends_cache(store, self.space_id, message):
+            store.put_message(self.space_id, message)
 
         return message
 
@@ -2395,8 +2312,14 @@ class AsyncSpace:
         Like stream(), but returns parsed Message model instances.
         Only yields actual messages (not pings or other control messages).
 
-        Each message's hash and signature are verified before it is yielded.
-        A message that fails verification ends the stream with an error.
+        Each message's hash and signature are verified, and its sender is
+        checked against the verified state, before it is yielded. A message
+        must also extend its topic's chain: the cached head if the topic is
+        in the local store, otherwise the last message this stream yielded
+        for the topic. A gap is filled by hash, and the missed messages are
+        yielded first. Messages that extend the cached chain are cached
+        (state messages never are; sync_state does that). A message that
+        fails any check ends the stream with an error.
 
         Yields:
             Message objects
@@ -2404,20 +2327,42 @@ class AsyncSpace:
         Raises:
             StreamError: If connection fails or is lost
             AuthenticationError: If authentication fails
-            ChainError: If a message's hash is wrong
+            ChainError: If a message's hash is wrong, or it doesn't extend its topic's chain
             SignatureError: If a message's signature is invalid
+            UnauthorizedWriteError: If a message's sender wasn't allowed to post it
 
         Example:
             async for msg in space.stream_messages():
                 print(f"Message {msg.message_hash} from {msg.sender}")
         """
+        # The last message yielded per topic, for topics with no cached head
+        heads: dict[str, ChainHead] = {}
         async for data in self.stream(include_pings=False):
             # Only yield if it looks like a message (has message_hash)
-            if "message_hash" in data:
-                msg = Message(**data)
-                verify_message(self.space_id, msg)
-                authorize_message(await self.sync_state(), msg)
+            if "message_hash" not in data:
+                continue
+            msg = Message(**data)
+            verify_message(self.space_id, msg)
+            replay = await self.sync_state()
+            if msg.topic_id == "state":
+                # Must be in the verified chain, which sync_state has just checked
+                authorize_message(replay, msg)
                 yield msg
+                continue
+
+            step = await self._run_plan(
+                msg.topic_id, topic_cache.stream_step(self._local_store, self.space_id, heads, msg)
+            )
+            for m in step.messages:
+                authorize_message(replay, m)
+            if step.cacheable and self._local_store is not None:
+                self._local_store.put_messages(self.space_id, step.messages)
+            last = step.messages[-1]
+            seen = heads.get(msg.topic_id)
+            if seen is None or last.server_timestamp > seen.server_timestamp:
+                heads[msg.topic_id] = ChainHead(last.message_hash, last.server_timestamp)
+            for m in step.messages:
+                yield m
 
     # ============================================================
     # Async Message Operations
@@ -2432,170 +2377,47 @@ class AsyncSpace:
         use_cache: bool = True,
         validate_chain: bool = True,
     ) -> list[Message]:
-        """Async version of Space.get_messages: messages verified and authorized against verified state."""
-        msgs = await self._get_messages_unauthorized(
-            topic_id, from_timestamp, to_timestamp, limit, use_cache, validate_chain
+        """Async version of Space.get_messages: messages verified, chain-checked and authorized."""
+        if topic_id == "state":
+            return (await self.sync_state()).messages_in_range(from_timestamp, to_timestamp, limit)
+        store = self._local_store
+        if not use_cache or store is None or not validate_chain or topic_cache.is_reverse(from_timestamp, to_timestamp):
+            msgs = await self._fetch_messages_from_server(topic_id, from_timestamp, to_timestamp, limit)
+            if validate_chain:
+                msgs = topic_cache.check_chain(msgs, topic_id, from_timestamp, to_timestamp)
+            await self._authorize_messages(msgs)
+            return msgs
+
+        read = await self._run_plan(
+            topic_id, topic_cache.read_cached(store, self.space_id, topic_id, from_timestamp, to_timestamp, limit)
         )
+        # Authorize before caching, so nothing unauthorized is ever stored
+        await self._authorize_messages(read.messages + read.to_cache)
+        store.put_messages(self.space_id, read.to_cache)
+        return read.messages
+
+    async def _authorize_messages(self, msgs: list[Message]) -> None:
+        """Check each message's sender against the verified state."""
         if msgs:
             replay = await self.sync_state()
             for msg in msgs:
                 authorize_message(replay, msg)
-        return msgs
 
-    async def _get_messages_unauthorized(
-        self,
-        topic_id: str,
-        from_timestamp: int | None = None,
-        to_timestamp: int | None = None,
-        limit: int = 100,
-        use_cache: bool = True,
-        validate_chain: bool = True,
-    ) -> list[Message]:
-        """
-        Get messages from a topic.
+    async def _run_plan(self, topic_id: str, plan: topic_cache.Plan[_T]) -> _T:
+        """Run a topic_cache plan, answering its requests from the server."""
+        try:
+            request = next(plan)
+            while True:
+                request = plan.send(await self._answer_request(topic_id, request))
+        except StopIteration as done:
+            return done.value
 
-        When a local_store is configured and use_cache is True, this method:
-        1. Checks if cached data might be stale (to_timestamp > latest cached)
-        2. Fetches newer messages from server if needed
-        3. Validates message hashes and chain integrity
-        4. Fetches gap-filling messages if there's a gap between cached and new
-        5. Merges server results with cached data
-        6. Caches any new messages
-
-        Args:
-            topic_id: Topic identifier
-            from_timestamp: Optional start timestamp (milliseconds)
-            to_timestamp: Optional end timestamp (milliseconds)
-            limit: Maximum number of messages to return
-            use_cache: Whether to use local cache (default True)
-            validate_chain: Whether to check that messages link into a chain (default True).
-                Each message's hash and signature are verified either way
-
-        Returns:
-            List of messages
-
-        Raises:
-            ChainError: If chain validation fails, or a message's hash or topic is wrong
-            SignatureError: If a message's signature is invalid
-        """
-        if not use_cache or self._local_store is None:
-            server_messages = await self._fetch_messages_from_server(
-                topic_id, from_timestamp, to_timestamp, limit
+    async def _answer_request(self, topic_id: str, request: topic_cache.Request) -> topic_cache.Reply:
+        if isinstance(request, topic_cache.ListRequest):
+            return await self._fetch_messages_from_server(
+                topic_id, request.from_timestamp, request.to_timestamp, request.limit
             )
-            if validate_chain and server_messages:
-                self._validate_and_verify_messages(topic_id, server_messages)
-            return server_messages
-
-        # Get cached messages and latest cached timestamp
-        cached = self._local_store.get_messages(
-            self.space_id, topic_id, from_timestamp, to_timestamp, limit
-        )
-        latest_cached_ts = self._local_store.get_latest_timestamp(self.space_id, topic_id)
-
-        # Determine if we need to fetch from server
-        need_server_fetch = (
-            to_timestamp is None
-            or latest_cached_ts is None
-            or to_timestamp > latest_cached_ts
-        )
-
-        if not need_server_fetch and cached:
-            return cached
-
-        # Fetch from server - either everything or just newer messages
-        server_from = from_timestamp
-        if latest_cached_ts is not None and cached:
-            server_from = latest_cached_ts + 1
-
-        server_messages = await self._fetch_messages_from_server(
-            topic_id, server_from, to_timestamp, limit
-        )
-
-        if not server_messages:
-            return cached
-
-        # Each message's hash and signature were verified when fetched
-        # Check for gap between cached and new messages
-        if validate_chain and cached:
-            server_messages.sort(key=lambda m: m.server_timestamp)
-            oldest_new = server_messages[0]
-            latest_cached = max(cached, key=lambda m: m.server_timestamp)
-
-            if oldest_new.prev_hash is not None and oldest_new.prev_hash != latest_cached.message_hash:
-                # Gap detected - fetch missing messages
-                gap_messages = await self._fetch_gap_messages(
-                    topic_id, latest_cached.message_hash, oldest_new.prev_hash
-                )
-                if gap_messages:
-                    server_messages = gap_messages + server_messages
-
-        # Validate chain integrity if we have both cached and new messages
-        if validate_chain and cached and server_messages:
-            latest_cached = max(cached, key=lambda m: m.server_timestamp)
-            if not validate_message_chain_with_anchor(
-                self.space_id, server_messages, latest_cached.message_hash
-            ):
-                server_messages.sort(key=lambda m: m.server_timestamp)
-                if server_messages[0].prev_hash is not None:
-                    raise ChainError(
-                        f"Chain validation failed: new messages don't link to cached chain"
-                    )
-
-        # Cache new messages (they've been validated)
-        self._local_store.put_messages(self.space_id, server_messages)
-
-        # Merge cached and server messages, deduplicate by hash
-        seen_hashes = set()
-        merged = []
-        for msg in cached + server_messages:
-            if msg.message_hash not in seen_hashes:
-                seen_hashes.add(msg.message_hash)
-                merged.append(msg)
-        merged.sort(key=lambda m: m.server_timestamp)
-        return merged[:limit]
-
-    def _validate_and_verify_messages(
-        self, topic_id: str, messages_list: list[Message]
-    ) -> None:
-        """Validate the chain for messages fetched without the cache.
-
-        Each message's hash and signature were already verified when fetched.
-        """
-
-        messages_list.sort(key=lambda m: m.server_timestamp)
-        if messages_list:
-            anchor = messages_list[0].prev_hash
-            if not validate_message_chain_with_anchor(self.space_id, messages_list, anchor):
-                raise ChainError("Chain validation failed: messages don't form valid chain")
-
-    async def _fetch_gap_messages(
-        self,
-        topic_id: str,
-        cached_head_hash: str,
-        target_prev_hash: str,
-        max_iterations: int = 10,
-    ) -> list[Message]:
-        """
-        Fetch messages to fill gap between cached head and new messages.
-
-        Walks backwards from target_prev_hash until we reach cached_head_hash
-        or the start of the topic.
-        """
-        gap_messages = []
-        current_hash = target_prev_hash
-
-        for _ in range(max_iterations):
-            if current_hash is None or current_hash == cached_head_hash:
-                break
-
-            # Verification errors propagate
-            msg = await self._fetch_message_by_hash(topic_id, current_hash)
-            if msg is None:
-                break
-            gap_messages.insert(0, msg)
-            current_hash = msg.prev_hash
-
-        return gap_messages
+        return await self._fetch_message_by_hash(topic_id, request.message_hash)
 
     async def _fetch_message_by_hash(self, topic_id: str, message_hash: str) -> Message | None:
         """Fetch and verify a single message by hash. Returns None if the server has no such message."""
@@ -2624,9 +2446,15 @@ class AsyncSpace:
 
     async def get_message(self, topic_id: str, message_hash: str, use_cache: bool = True) -> Message:
         """Async version of Space.get_message: one message, verified and authorized against verified state."""
-        # Check local cache first
-        if use_cache and self._local_store is not None:
-            cached = self._local_store.get_message(self.space_id, topic_id, message_hash)
+        if topic_id == "state":
+            replay = await self.sync_state()
+            verified = replay.get_message(message_hash)
+            if verified is not None:
+                return verified
+
+        store = self._local_store if use_cache and topic_id != "state" else None
+        if store is not None:
+            cached = store.get_message(self.space_id, topic_id, message_hash)
             if cached is not None:
                 authorize_message(await self.sync_state(), cached)
                 return cached
@@ -2637,9 +2465,9 @@ class AsyncSpace:
         assert message is not None
         authorize_message(await self.sync_state(), message)
 
-        # Cache the message, now that it's verified
-        if use_cache and self._local_store is not None:
-            self._local_store.put_message(self.space_id, message)
+        # Cache the message, now that it's verified and authorized, if it extends the cached chain
+        if store is not None and topic_cache.extends_cache(store, self.space_id, message):
+            store.put_message(self.space_id, message)
 
         return message
 
@@ -2745,35 +2573,86 @@ class AsyncSpace:
     _STATE_PAGE = 1000
 
     async def sync_state(self) -> StateReplay:
-        """Async version of Space.sync_state: bring the verified state up to date."""
-        # The newest state message this client has stored, before anything new is added
-        cached_head = (
-            self._local_store.get_latest_message(self.space_id, "state") if self._local_store is not None else None
-        )
+        """
+        Async version of Space.sync_state. Bring the verified state up to date with the server.
+
+        The first call replays the state chain from its start (or from the
+        local store, if there is one), checking every state change against
+        the state just before it. Later calls fetch and check only new
+        messages. A server whose chain no longer extends what this client has
+        already seen is caught here (fork or rollback).
+
+        Fork anchor: the local store's head row for the state topic, the
+        newest state message this client has verified. The cached chain is
+        rebuilt from it by following prev_hash, never by timestamp. Each fetch
+        starts at the verified head's timestamp, and the server must send the
+        head back first, so a chain that dropped or replaced it is caught even
+        when nothing new has been added. Only this method writes the state
+        topic to the local store, after the whole sync has been checked.
+
+        Returns:
+            The verified state replay
+
+        Raises:
+            ChainError: If the chain forks, rolls back or fails hash checks
+            SignatureError: If a state message's signature is invalid
+            UnauthorizedWriteError: If a state change wasn't allowed
+        """
+        store = self._local_store
+        # The newest state message this client has verified, before anything new is added
+        anchor = store.get_head(self.space_id, "state") if store is not None else None
         replay = self._state_replay
         if replay is None:
             replay = StateReplay(self.space_id)
-            if self._local_store is not None:
-                for msg in self._local_store.get_messages(self.space_id, "state", 0, None, limit=2**31 - 1):
-                    if msg.prev_hash != replay.head:
-                        break  # A gap in the cache; fetch the rest from the server
+            if store is not None:
+                # Empty if the cache doesn't reach back to the start; then the server replays it all
+                for msg in topic_cache.cached_chain(store, self.space_id, "state"):
                     replay.apply(msg)
             self._state_replay = replay
         while True:
-            start = replay.head_timestamp + 1 if replay.head_timestamp is not None else 0
-            batch = await self._fetch_messages_from_server("state", start, None, self._STATE_PAGE)
-            batch.sort(key=lambda m: m.server_timestamp)
-            for msg in batch:
+            head_ts = replay.head_timestamp
+            batch = await self._fetch_messages_from_server("state", head_ts if head_ts is not None else 0, None, self._STATE_PAGE)
+            for msg in self._new_state_messages(replay, batch):
                 replay.apply(msg)
-            if batch and self._local_store is not None:
-                self._local_store.put_messages(self.space_id, batch)
             if len(batch) < self._STATE_PAGE:
-                self._check_cached_state_head(replay, cached_head)
-                return replay
+                break
+        self._check_cached_state_head(replay, anchor)
+        if store is not None:
+            self._store_state(replay, anchor)
+        return replay
 
-    def _check_cached_state_head(self, replay: StateReplay, cached: Message | None) -> None:
+    def _new_state_messages(self, replay: StateReplay, batch: list[Message]) -> list[Message]:
         """
-        The newest state message this client had stored must be in the verified chain.
+        A page fetched from the verified head's timestamp, minus the head itself.
+
+        The server must send the head back first: if it doesn't, the head
+        isn't in its chain any more.
+        """
+        batch = sorted(batch, key=lambda m: m.server_timestamp)
+        if replay.head is None:
+            return batch
+        if not batch or batch[0].message_hash != replay.head:
+            raise ChainError(
+                f"State message {replay.head}, already verified, isn't in the server's state chain: "
+                "the chain has forked or been rolled back"
+            )
+        if batch[0].server_timestamp != replay.head_timestamp:
+            raise ChainError(f"The server changed the timestamp of state message {replay.head}")
+        return batch[1:]
+
+    def _store_state(self, replay: StateReplay, anchor: ChainHead | None) -> None:
+        """Cache the verified state messages after the anchor; the store's head follows them."""
+        assert self._local_store is not None
+        start = 0
+        if anchor is not None:
+            anchored = replay.view_at_head(anchor.message_hash)
+            assert anchored is not None  # checked by _check_cached_state_head
+            start = anchored.position + 1
+        self._local_store.put_messages(self.space_id, replay.messages[start:])
+
+    def _check_cached_state_head(self, replay: StateReplay, cached: ChainHead | None) -> None:
+        """
+        The newest state message this client had verified must be in the verified chain.
 
         Catches a server that dropped or rewrote the end of the chain, even when
         the local store has gaps and the replay had to start from the server.

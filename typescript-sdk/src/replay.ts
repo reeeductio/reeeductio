@@ -119,6 +119,34 @@ export class StateReplay {
     return this.index.has(messageHash);
   }
 
+  /** Position of a verified state message in the chain, or -1 if it isn't in it. */
+  positionOf(messageHash: string): number {
+    return this.index.get(messageHash) ?? -1;
+  }
+
+  /** A verified state message by hash, or null if it isn't in the chain. */
+  getMessage(messageHash: string): Message | null {
+    const position = this.index.get(messageHash);
+    return position === undefined ? null : this.messages[position];
+  }
+
+  /**
+   * Verified state messages in a time range, selected the way the server's
+   * list query does. Both bounds are inclusive; if from > to the range is read
+   * newest first.
+   */
+  messagesInRange(from: number | undefined, to: number | undefined, limit: number): Message[] {
+    let selected: Message[];
+    if (from !== undefined && to !== undefined && from > to) {
+      selected = [...this.messages].reverse().filter((m) => m.server_timestamp >= to && m.server_timestamp <= from);
+    } else {
+      selected = this.messages.filter(
+        (m) => (from === undefined || m.server_timestamp >= from) && (to === undefined || m.server_timestamp <= to)
+      );
+    }
+    return selected.slice(0, Math.max(limit, 0));
+  }
+
   /** Current verified state. */
   view(): StateView {
     return new View(this, this.messages.length - 1);

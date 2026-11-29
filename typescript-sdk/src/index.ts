@@ -166,8 +166,8 @@ export { computeDataSignature, verifyDataEntry, validateDataEntryFields, fetchSt
 export { computeBlobId, uploadBlob, downloadBlob, deleteBlob, checkPresignedUrl, verifyBlobContent } from './blobs.js';
 
 // Local message store
-export type { MessageStore, MessageStoreQuery } from './local_store.js';
-export { InMemoryMessageStore } from './local_store.js';
+export type { MessageStore, MessageStoreQuery, ChainHead } from './local_store.js';
+export { InMemoryMessageStore, advancesHead } from './local_store.js';
 export { IndexedDBMessageStore } from './local_store_idb.js';
 
 // Debug logging

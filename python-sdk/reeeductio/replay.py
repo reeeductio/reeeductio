@@ -107,6 +107,30 @@ class StateReplay:
     def contains(self, message_hash: str) -> bool:
         return message_hash in self._index
 
+    def get_message(self, message_hash: str) -> Message | None:
+        """A verified state message by hash, or None if it isn't in the chain."""
+        position = self._index.get(message_hash)
+        return None if position is None else self.messages[position]
+
+    def messages_in_range(self, from_timestamp: int | None, to_timestamp: int | None, limit: int) -> list[Message]:
+        """
+        Verified state messages in a time range, selected the way the server's list query does.
+
+        Both bounds are inclusive. If from_timestamp > to_timestamp the range
+        is read newest first.
+        """
+        if from_timestamp is not None and to_timestamp is not None and from_timestamp > to_timestamp:
+            lo, hi = to_timestamp, from_timestamp
+            selected = [m for m in reversed(self.messages) if lo <= m.server_timestamp <= hi]
+        else:
+            selected = [
+                m
+                for m in self.messages
+                if (from_timestamp is None or m.server_timestamp >= from_timestamp)
+                and (to_timestamp is None or m.server_timestamp <= to_timestamp)
+            ]
+        return selected[: max(limit, 0)]
+
     def view(self) -> _View:
         """Current verified state."""
         return _View(self, len(self.messages) - 1)
