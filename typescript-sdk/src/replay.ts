@@ -110,7 +110,8 @@ export class StateReplay {
       this.history.set(msg.type, []);
       this.historyPositions.set(msg.type, []);
     }
-    this.history.get(msg.type)!.push(msg.data ? msg : null);
+    // verifyMessage has checked that data is a string; empty data is a delete
+    this.history.get(msg.type)!.push(msg.data === '' ? null : msg);
     this.historyPositions.get(msg.type)!.push(position);
   }
 

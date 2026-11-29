@@ -5,7 +5,7 @@
  * This module provides helpers for reading and writing state.
  */
 
-import { postMessage, verifyMessage } from './messages.js';
+import { postMessage, verifyMessage, validateMessagesResponse } from './messages.js';
 import { debugLog, errorLog } from './debug.js';
 import type {
   Message,
@@ -154,7 +154,8 @@ export async function getStateHistory(
     throw createApiError(response.status, error);
   }
 
-  const result = (await response.json()) as MessagesResponse;
+  const result: unknown = await response.json();
+  validateMessagesResponse(result);
   for (const msg of result.messages) {
     await verifyMessage(spaceId, msg, { topicId: 'state' });
   }

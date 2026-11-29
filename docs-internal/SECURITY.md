@@ -24,7 +24,7 @@ Each update to the Space state is transmitted and stored as a message in the spe
 The validity of the state can be verified by replaying the sequence of updates, verifying that each update is authorized under the previous state.
 
 ### Blob Integrity
-Blobs are identified by the SHA-256 hash of their content. The hash is checked whenever a blob is uploaded or downloaded.
+Blobs are identified by the SHA-256 hash of their content. The server checks the hash when a blob is uploaded directly, and S3 upload URLs enforce the SHA-256 checksum. The backend doesn't re-check it on download, so the clients do: both SDKs hash every downloaded blob (direct, presigned URL or redirect) and reject content whose blob ID doesn't match the one requested, before returning any bytes. On upload, the SDKs always use the blob ID they computed themselves and reject a server reply that names a different one. Presigned URLs must be `https` (`http` only for localhost).
 
 ### KV Data Store Integrity
 Each entry the the Space's key-value store is signed by the user who uploaded it.  The signature covers both the state path (ie the key) and the data stored at that path (ie the value).

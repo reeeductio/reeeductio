@@ -13,7 +13,7 @@ import { Space } from '../client.js';
 import { generateKeyPair, toSpaceId, encodeBase64 } from '../crypto.js';
 import { SignatureError, ValidationError, UnauthorizedWriteError } from '../exceptions.js';
 import { verifyDataEntry, computeDataSignature } from '../kvdata.js';
-import type { KeyPair } from '../types.js';
+import type { DataEntry, KeyPair } from '../types.js';
 import { makeSignedMessage, selectMessages, StateChain } from './messageFixtures.js';
 
 const BASE_URL = 'https://fake-backend';
@@ -231,6 +231,41 @@ describe('data entry verification', () => {
 
       await expect(verifyDataEntry(spaceId, 'a/b', entry)).resolves.toBeUndefined();
       await expect(verifyDataEntry(spaceId, 'a/c', entry)).rejects.toThrow(SignatureError);
+    });
+
+    const badEntries: [string, Record<string, unknown>][] = [
+      ['data as an array', { data: [] }],
+      ['data as a number', { data: 1 }],
+      ['a non-string signature', { signature: {} }],
+      ['a non-string signed_by', { signed_by: 5 }],
+      ['a float signed_at', { signed_at: 1.5 }],
+      ['a string signed_at', { signed_at: '1700000000000' }],
+      ['an unsafe signed_at', { signed_at: 2 ** 60 }],
+      ['a non-string state_head', { state_head: 0 }],
+    ];
+    it.each(badEntries)('rejects an entry with %s (audit H2)', async (_label, changes) => {
+      const kp = await generateKeyPair();
+      const spaceId = toSpaceId(kp.publicKey);
+      const data = new Uint8Array([1]);
+      const signedAt = 1_700_000_000_000;
+      const sig = await computeDataSignature(spaceId, 'a/b', data, signedAt, kp.privateKey);
+      const entry = {
+        data: encodeBase64(data),
+        signature: encodeBase64(sig),
+        signed_by: makeSpace(new FakeDataServer(), kp, spaceId).getUserId(),
+        signed_at: signedAt,
+        state_head: null,
+        ...changes,
+      } as unknown as DataEntry;
+      await expect(verifyDataEntry(spaceId, 'a/b', entry)).rejects.toThrow(/from the server has/);
+    });
+
+    it('getPlaintextData rejects a retyped entry (audit H2)', async () => {
+      const { server, space, spaceId, owner } = await setup();
+      await addMembers(server, owner);
+      await space.setPlaintextData('profiles/alice', new Uint8Array([1]));
+      server.tamper.set(`${spaceId}|profiles/alice`, { signed_at: String(Date.now()) });
+      await expect(space.getPlaintextData('profiles/alice')).rejects.toThrow(/from the server has/);
     });
 
     it('SignatureError is a ValidationError', () => {

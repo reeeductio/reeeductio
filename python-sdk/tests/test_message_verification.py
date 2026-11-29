@@ -271,7 +271,8 @@ async def test_missing_data_rejected(space, server, owner, cls):
     """A server can't skip the hash check by nulling out data."""
     m = forged(make_msg(space.space_id, "chat", "chat.text", None, b"hi", owner), data=None)
     server.routes["topics/chat/messages"] = [m]
-    with pytest.raises(ChainError):
+    # Caught by the field type check (audit H2) before the hash is computed
+    with pytest.raises(ValidationError):
         await call(space.get_messages("chat", use_cache=False, validate_chain=False))
 
 
@@ -466,3 +467,89 @@ async def test_async_stream_messages_rejects_bad_message(server, owner, bad_sig_
         async for msg in space.stream_messages():
             received.append(msg.message_hash)
     assert received == [good.message_hash]
+
+
+# ------------------------------------------------------------------
+# Field types (audit H2): Message is a plain dataclass, so JSON of any type
+# would otherwise get through Message(**json)
+# ------------------------------------------------------------------
+
+BAD_FIELDS = [
+    ("data", []),
+    ("data", 0),
+    ("data", {}),
+    ("topic_id", 1),
+    ("type", ["chat.text"]),
+    ("sender", None),
+    ("signature", 7),
+    ("message_hash", {}),
+    ("server_timestamp", 1000.5),
+    ("server_timestamp", 1000.0),
+    ("server_timestamp", "1000"),
+    ("server_timestamp", True),
+    ("server_timestamp", -(2**60)),
+    ("prev_hash", 0),
+]
+BAD_FIELD_IDS = [f"{f}={v!r}" for f, v in BAD_FIELDS]
+
+
+def _raw(*msgs: Message) -> dict:
+    """A list response served as-is (the fake server's filtering can't handle odd timestamps)."""
+    return {"messages": [dataclasses.asdict(m) for m in msgs], "has_more": False}
+
+
+@pytest.mark.parametrize("field,value", BAD_FIELDS, ids=BAD_FIELD_IDS)
+@both_classes
+async def test_get_messages_rejects_wrong_field_type(space, server, owner, field, value, cls):
+    m = forged(make_msg(space.space_id, "chat", "chat.text", None, b"hi", owner), **{field: value})
+    server.routes["topics/chat/messages"] = _raw(m)
+    with pytest.raises(ValidationError, match="from the server has"):
+        await call(space.get_messages("chat", use_cache=False, validate_chain=False))
+
+
+@pytest.mark.parametrize("field,value", BAD_FIELDS, ids=BAD_FIELD_IDS)
+@both_classes
+async def test_get_message_rejects_wrong_field_type(space, server, owner, field, value, cls):
+    m = make_msg(space.space_id, "chat", "chat.text", None, b"hi", owner)
+    server.routes[f"topics/chat/messages/{m.message_hash}"] = forged(m, **{field: value})
+    with pytest.raises(ValidationError, match="from the server has"):
+        await call(space.get_message("chat", m.message_hash, use_cache=False))
+
+
+@pytest.mark.parametrize("field,value", BAD_FIELDS, ids=BAD_FIELD_IDS)
+@both_classes
+async def test_state_sync_rejects_wrong_field_type(space, server, owner, field, value, cls):
+    state = StateChain(space.space_id)
+    state.set_json("profiles/a", 1, owner)
+    state.set_json("profiles/b", 1, owner)
+    server.routes["topics/state/messages"] = _raw(state.messages[0], forged(state.messages[1], **{field: value}))
+    with pytest.raises(ValidationError, match="from the server has"):
+        await call(space.sync_state())
+
+
+@both_classes
+async def test_gap_fill_rejects_wrong_field_type(server, owner, tmp_path, cls):
+    store = LocalMessageStore(tmp_path / "a.db")
+    space = make_space(server, owner, local_store=store, cls=cls)
+    m0, m1, m2 = chain(space.space_id, "chat", owner, 3)
+    store.put_message(space.space_id, m0)
+    server.routes["topics/chat/messages"] = [m2]
+    server.routes[f"topics/chat/messages/{m1.message_hash}"] = forged(m1, server_timestamp=1001.0)
+    with pytest.raises(ValidationError, match="from the server has"):
+        await call(space.get_messages("chat"))
+    assert store.get_message(space.space_id, "chat", m2.message_hash) is None
+
+
+@pytest.mark.parametrize("field,value", BAD_FIELDS, ids=BAD_FIELD_IDS)
+@pytest.mark.asyncio
+async def test_async_stream_messages_rejects_wrong_field_type(server, owner, monkeypatch, field, value):
+    space = make_space(server, owner, cls=AsyncSpace)
+    bad = forged(make_msg(space.space_id, "chat", "chat.text", None, b"hi", owner), **{field: value})
+
+    async def fake_stream(self, include_pings=False):
+        yield dataclasses.asdict(bad)
+
+    monkeypatch.setattr(AsyncSpace, "stream", fake_stream)
+    with pytest.raises(ValidationError, match="from the server has"):
+        async for _ in space.stream_messages():
+            pass

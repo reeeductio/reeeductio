@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import re
 from collections.abc import Iterable
 from typing import Any, Protocol
@@ -125,49 +126,101 @@ def is_trusted(view: StateView, space_id: str, member_id: str) -> bool:
 # ------------------------------------------------------------------
 
 
+_CAPABILITY_OPS = ("read", "create", "modify", "delete", "write")
+
+
+def is_valid_capability(cap: Any) -> bool:
+    """
+    Whether a decoded capability has the structure the rules expect.
+
+    A JSON object with "op" one of read/create/modify/delete/write, "path" a
+    valid capability path pattern, and "must_be_owner" absent, null or a
+    boolean. Checked on write and again on load, as the backend does.
+    """
+    if not isinstance(cap, dict):
+        return False
+    if cap.get("op") not in _CAPABILITY_OPS:
+        return False
+    path = cap.get("path")
+    if not isinstance(path, str) or not valid_capability_path(path):
+        return False
+    owner = cap.get("must_be_owner")
+    return owner is None or isinstance(owner, bool)
+
+
+def _is_direct_child(prefix: str, path: str) -> bool:
+    """Whether path is exactly prefix (ending in "/") plus one non-empty segment."""
+    if not prefix.endswith("/") or not path.startswith(prefix):
+        return False
+    rest = path[len(prefix) :]
+    return rest != "" and "/" not in rest
+
+
+def _valid_role_grant(grant: Any, user_id: str, role_id: str) -> bool:
+    """A role grant whose ids match its path and whose expires_at is absent, null or a finite number."""
+    if not isinstance(grant, dict):
+        return False
+    if grant.get("user_id") != user_id or grant.get("role_id") != role_id:
+        return False
+    expires_at = grant.get("expires_at")
+    if expires_at is None:
+        return True
+    if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
+        return False
+    return math.isfinite(expires_at)
+
+
 def _decode_json(msg: Message) -> Any:
     return json.loads(base64.b64decode(msg.data))
 
 
-def _decode_all(messages: Iterable[Message]) -> list[dict]:
+def _load_caps(view: StateView, prefix: str) -> list[dict]:
+    """Well-formed capabilities stored exactly one segment below prefix (".../rights/")."""
     caps = []
-    for msg in messages:
+    for msg in view.list(prefix):
+        if not _is_direct_child(prefix, msg.type):
+            continue
         try:
-            caps.append(_decode_json(msg))
+            cap = _decode_json(msg)
         except Exception:
             continue  # The server skips entries it can't decode
+        if is_valid_capability(cap):
+            caps.append(cap)
     return caps
 
 
 def _user_caps(view: StateView, space_id: str, user_id: str) -> list[dict]:
     if not is_trusted(view, space_id, user_id):
         return []
-    return _decode_all(view.list(f"auth/users/{user_id}/rights"))
+    return _load_caps(view, f"auth/users/{user_id}/rights/")
 
 
 def _role_caps(view: StateView, space_id: str, user_id: str, at_time: int) -> list[dict]:
     if not is_trusted(view, space_id, user_id):
         return []
     caps: list[dict] = []
-    for grant_msg in view.list(f"auth/users/{user_id}/roles/"):
+    prefix = f"auth/users/{user_id}/roles/"
+    for grant_msg in view.list(prefix):
+        if not _is_direct_child(prefix, grant_msg.type):
+            continue
+        role_id = grant_msg.type[len(prefix) :]
         try:
             grant = _decode_json(grant_msg)
-            role_id = grant.get("role_id")
-            if not role_id:
-                continue
-            expires_at = grant.get("expires_at")
-            if expires_at and expires_at < at_time:
-                continue  # Expired as of the event
-            caps.extend(_decode_all(view.list(f"auth/roles/{role_id}/rights/")))
         except Exception:
             continue
+        if not _valid_role_grant(grant, user_id, role_id):
+            continue
+        expires_at = grant.get("expires_at")
+        if expires_at and expires_at < at_time:
+            continue  # Expired as of the event
+        caps.extend(_load_caps(view, f"auth/roles/{role_id}/rights/"))
     return caps
 
 
 def _tool_caps(view: StateView, space_id: str, tool_id: str) -> list[dict]:
     if not is_trusted(view, space_id, tool_id):
         return []
-    return _decode_all(view.list(f"auth/tools/{tool_id}/rights/"))
+    return _load_caps(view, f"auth/tools/{tool_id}/rights/")
 
 
 def path_matches(pattern: str, path: str, member_id: str | None = None) -> bool:
@@ -303,7 +356,7 @@ def _is_role_grant_path(path: str) -> bool:
 
 
 def _capability_grant_ok(view: StateView, space_id: str, path: str, cap: dict, granted_by: str) -> bool:
-    if not valid_capability_path(cap.get("path", "")):
+    if not is_valid_capability(cap):
         return False
     if len(path.strip("/").split("/")) < 3:
         return False
@@ -326,7 +379,7 @@ def _role_grant_ok(view: StateView, space_id: str, path: str, granted_by: str, a
         return True
     if _is_tool(granted_by):
         return True  # Limited by permission on the role path, checked separately
-    role_caps = _decode_all(view.list(f"auth/roles/{role_id}/rights/"))
+    role_caps = _load_caps(view, f"auth/roles/{role_id}/rights/")
     if not role_caps:
         return True
     granter_caps = _user_caps(view, space_id, granted_by) + _role_caps(view, space_id, granted_by, at_time)
@@ -365,7 +418,8 @@ def _state_write_rejection(view: StateView, space_id: str, msg: Message) -> str 
         return f"{sender} isn't a trusted member"
 
     # A delete (empty data) revokes a grant, so it needs only delete permission
-    if data and _is_capability_path(path):
+    is_delete = data == ""
+    if not is_delete and _is_capability_path(path):
         try:
             cap = json.loads(base64.b64decode(data))
         except Exception:
@@ -373,7 +427,7 @@ def _state_write_rejection(view: StateView, space_id: str, msg: Message) -> str 
         if not _capability_grant_ok(view, space_id, path, cap, sender):
             return f"invalid capability grant at {path}"
 
-    if data and _is_role_grant_path(path):
+    if not is_delete and _is_role_grant_path(path):
         try:
             grant = json.loads(base64.b64decode(data))
         except Exception:
@@ -383,10 +437,10 @@ def _state_write_rejection(view: StateView, space_id: str, msg: Message) -> str 
         if not _role_grant_ok(view, space_id, path, sender, at_time):
             return f"invalid role grant at {path}"
 
-    if data:
-        operation = "modify" if view.get(path) is not None else "create"
-    else:
+    if is_delete:
         operation = "delete"
+    else:
+        operation = "modify" if view.get(path) is not None else "create"
     if not check_permission(view, space_id, sender, operation, f"state/{path}", at_time):
         return f"{sender} has no {operation} permission on state/{path}"
     return None

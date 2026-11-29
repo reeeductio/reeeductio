@@ -35,7 +35,69 @@ from data_store import DataStore
 import fnmatch
 import base64
 import json
+import math
 import time
+
+
+# Capability operations a stored grant may name
+CAPABILITY_OPS = ("read", "create", "modify", "delete", "write")
+
+
+def is_valid_capability(cap: Any) -> bool:
+    """
+    Whether a decoded capability has the structure the rules expect.
+
+    A JSON object with "op" one of CAPABILITY_OPS, "path" a valid capability
+    path pattern, and "must_be_owner" absent, null or a boolean. Checked on
+    write and again when capabilities are loaded, so a malformed entry is
+    never used. The SDKs' authz modules apply the same check.
+    """
+    if not isinstance(cap, dict):
+        return False
+    if cap.get("op") not in CAPABILITY_OPS:
+        return False
+    path = cap.get("path")
+    if not isinstance(path, str):
+        return False
+    try:
+        validate_capability_path(path)
+    except PathValidationError:
+        return False
+    owner = cap.get("must_be_owner")
+    return owner is None or isinstance(owner, bool)
+
+
+def is_direct_child(prefix: str, path: str) -> bool:
+    """
+    Whether path is exactly prefix + one non-empty segment.
+
+    prefix must end with "/". Listings like auth/users/{id}/rights/ use this
+    so that auth/users/{id}/rights, auth/users/{id}/rightsX and deeper paths
+    such as auth/users/{id}/rights/a/b are never read as grants.
+    """
+    if not prefix.endswith("/") or not isinstance(path, str) or not path.startswith(prefix):
+        return False
+    rest = path[len(prefix):]
+    return rest != "" and "/" not in rest
+
+
+def is_valid_role_grant(grant: Any, user_id: str, role_id: str) -> bool:
+    """
+    Whether a decoded role grant at auth/users/{user_id}/roles/{role_id} is well formed.
+
+    Its user_id and role_id must match the path (also checked on write), and
+    expires_at must be absent, null or a finite number (not a boolean).
+    """
+    if not isinstance(grant, dict):
+        return False
+    if grant.get("user_id") != user_id or grant.get("role_id") != role_id:
+        return False
+    expires_at = grant.get("expires_at")
+    if expires_at is None:
+        return True
+    if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
+        return False
+    return math.isfinite(expires_at)
 
 
 class AuthorizationEngine:
@@ -350,6 +412,32 @@ class AuthorizationEngine:
         reference = blob_metadata.get_reference(space_id, member_id)
         return reference is not None
 
+    def _load_capability_entries(self, space_id: str, prefix: str) -> List[Dict[str, Any]]:
+        """
+        Load the capabilities stored directly under prefix (which ends in "/rights/").
+
+        Only entries at exactly prefix + one segment count. Each must have a
+        valid signature and decode to a well-formed capability; others are
+        skipped.
+        """
+        capabilities = []
+        for state in self.state_store.list_state(space_id, prefix):
+            if not is_direct_child(prefix, state.get("type")):
+                continue
+            if not self._verify_state_entry_signature(space_id, state):
+                print(f"Invalid state entry signature for {state.get('type', 'unknown')}")
+                continue
+            try:
+                cap = json.loads(base64.b64decode(state["data"]))
+            except Exception as e:
+                print(f"Failed to decode capability: {e}")
+                continue
+            if not is_valid_capability(cap):
+                print(f"Skipping malformed capability at {state.get('type')}")
+                continue
+            capabilities.append(cap)
+        return capabilities
+
     def _load_user_capabilities(
         self,
         space_id: str,
@@ -372,28 +460,7 @@ class AuthorizationEngine:
             print(f"User {user_id} has invalid chain of trust - rejecting all capabilities")
             return []
 
-        prefix = f"auth/users/{user_id}/rights"
-        capability_states = self.state_store.list_state(space_id, prefix)
-        print(f"Found {len(capability_states)} rights state entries for user {user_id}")
-
-        capabilities = []
-        for state in capability_states:
-            # Verify state entry signature first
-            if not self._verify_state_entry_signature(space_id, state):
-                print(f"Invalid state entry signature for {state.get('path', 'unknown')}")
-                continue
-
-            # Decode base64 data and parse JSON
-            try:
-                decoded = base64.b64decode(state["data"])
-                cap = json.loads(decoded)
-                capabilities.append(cap)
-            except Exception as e:
-                # Skip invalid capability entries
-                print(f"Failed to decode capability: {e}")
-                continue
-
-        return capabilities
+        return self._load_capability_entries(space_id, f"auth/users/{user_id}/rights/")
 
     def _load_role_capabilities(
         self,
@@ -430,51 +497,38 @@ class AuthorizationEngine:
         # Load user's role grants
         role_prefix = f"auth/users/{user_id}/roles/"
         role_grants = self.state_store.list_state(space_id, role_prefix)
+        now = at_time if at_time is not None else int(time.time() * 1000)
 
         all_role_capabilities = []
 
         for role_grant_state in role_grants:
+            grant_path = role_grant_state.get("type")
+            if not is_direct_child(role_prefix, grant_path):
+                continue
+            role_id = grant_path[len(role_prefix):]
+
             # Verify role grant state entry signature first
             if not self._verify_state_entry_signature(space_id, role_grant_state):
-                print(f"Invalid state entry signature for role grant {role_grant_state.get('path', 'unknown')}")
+                print(f"Invalid state entry signature for role grant {grant_path}")
                 continue
 
             try:
-                # Decode role grant
-                decoded = base64.b64decode(role_grant_state["data"])
-                role_grant = json.loads(decoded)
-
-                role_id = role_grant.get("role_id")
-                if not role_id:
-                    continue
-
-                # Check if role grant had expired at the time of the event
-                expires_at = role_grant.get("expires_at")
-                now = at_time if at_time is not None else int(time.time() * 1000)
-                if expires_at and expires_at < now:
-                    continue  # Skip expired role
-
-                # Load capabilities for this role
-                role_cap_prefix = f"auth/roles/{role_id}/rights/"
-                role_cap_states = self.state_store.list_state(space_id, role_cap_prefix)
-
-                for cap_state in role_cap_states:
-                    # Verify role capability state entry signature
-                    if not self._verify_state_entry_signature(space_id, cap_state):
-                        print(f"Invalid state entry signature for role capability {cap_state.get('path', 'unknown')}")
-                        continue
-
-                    try:
-                        cap_decoded = base64.b64decode(cap_state["data"])
-                        cap = json.loads(cap_decoded)
-                        all_role_capabilities.append(cap)
-                    except Exception as e:
-                        print(f"Failed to decode role capability: {e}")
-                        continue
-
+                role_grant = json.loads(base64.b64decode(role_grant_state["data"]))
             except Exception as e:
                 print(f"Failed to decode role grant: {e}")
                 continue
+            if not is_valid_role_grant(role_grant, user_id, role_id):
+                print(f"Skipping malformed role grant at {grant_path}")
+                continue
+
+            # Check if role grant had expired at the time of the event
+            expires_at = role_grant.get("expires_at")
+            if expires_at and expires_at < now:
+                continue  # Skip expired role
+
+            all_role_capabilities.extend(
+                self._load_capability_entries(space_id, f"auth/roles/{role_id}/rights/")
+            )
 
         return all_role_capabilities
 
@@ -504,25 +558,7 @@ class AuthorizationEngine:
             print(f"Tool {tool_public_key} has invalid chain of trust - rejecting all capabilities")
             return []
 
-        prefix = f"auth/tools/{tool_public_key}/rights/"
-        capability_states = self.state_store.list_state(space_id, prefix)
-
-        capabilities = []
-        for state in capability_states:
-            # Verify state entry signature first
-            if not self._verify_state_entry_signature(space_id, state):
-                print(f"Invalid state entry signature for tool capability {state.get('path', 'unknown')}")
-                continue
-
-            try:
-                decoded = base64.b64decode(state["data"])
-                cap = json.loads(decoded)
-                capabilities.append(cap)
-            except Exception as e:
-                print(f"Failed to decode tool capability: {e}")
-                continue
-
-        return capabilities
+        return self._load_capability_entries(space_id, f"auth/tools/{tool_public_key}/rights/")
 
     def _capability_grants_permission(
         self,
@@ -731,14 +767,11 @@ class AuthorizationEngine:
         print("Authz: Verifying capability grant")
         print(f"Space = {space_id}")
 
-        # Validate the capability path pattern
-        capability_path = capability_data.get("path", "")
-        try:
-            validate_capability_path(capability_path)
-        except PathValidationError as e:
-            print(f"Invalid capability path pattern '{capability_path}': {e}")
+        # Validate the capability's structure, including its path pattern
+        if not is_valid_capability(capability_data):
+            print(f"Malformed capability: {capability_data!r}")
             return False
-        print("Capability path validates")
+        print("Capability validates")
 
         # Extract recipient public key from path
         # Path format:
@@ -849,23 +882,7 @@ class AuthorizationEngine:
             return True
 
         # Load all capabilities in this role
-        role_cap_prefix = f"auth/roles/{role_id}/rights/"
-        role_cap_states = self.state_store.list_state(space_id, role_cap_prefix)
-
-        role_capabilities = []
-        for cap_state in role_cap_states:
-            # Verify state entry signature first
-            if not self._verify_state_entry_signature(space_id, cap_state):
-                print(f"Invalid state entry signature for role capability {cap_state.get('path', 'unknown')}")
-                continue
-
-            try:
-                cap_decoded = base64.b64decode(cap_state["data"])
-                cap = json.loads(cap_decoded)
-                role_capabilities.append(cap)
-            except Exception as e:
-                print(f"Failed to decode role capability: {e}")
-                continue
+        role_capabilities = self._load_capability_entries(space_id, f"auth/roles/{role_id}/rights/")
 
         # If role has no capabilities, allow grant
         if not role_capabilities:
@@ -1232,23 +1249,7 @@ class AuthorizationEngine:
             return False
 
         # Load tool's capabilities to verify creator has superset
-        tool_cap_prefix = f"auth/tools/{tool_id_from_path}/rights/"
-        tool_cap_states = self.state_store.list_state(space_id, tool_cap_prefix)
-
-        tool_capabilities = []
-        for cap_state in tool_cap_states:
-            # Verify state entry signature first
-            if not self._verify_state_entry_signature(space_id, cap_state):
-                print(f"Invalid state entry signature for tool capability {cap_state.get('path', 'unknown')}")
-                continue
-
-            try:
-                cap_decoded = base64.b64decode(cap_state["data"])
-                cap = json.loads(cap_decoded)
-                tool_capabilities.append(cap)
-            except Exception as e:
-                print(f"Failed to decode tool capability: {e}")
-                continue
+        tool_capabilities = self._load_capability_entries(space_id, f"auth/tools/{tool_id_from_path}/rights/")
 
         # If tool has no capabilities, creation is allowed (already checked can_create_tools)
         if not tool_capabilities:

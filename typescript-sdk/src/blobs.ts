@@ -23,10 +23,51 @@ export function computeBlobId(data: Uint8Array): string {
   return toBlobId(hashBytes);
 }
 
+/** Hosts a presigned URL may use over plain http (local development and the e2e MinIO). */
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+/**
+ * Check that a presigned (or redirect) upload or download URL from the server
+ * is safe to use: https, or http only for localhost / 127.0.0.1.
+ *
+ * @returns the URL, unchanged
+ * @throws BlobError if it isn't a string, is malformed, or uses another scheme
+ */
+export function checkPresignedUrl(url: unknown): string {
+  if (typeof url !== 'string') throw new BlobError('Presigned blob URL from the server is not a string');
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new BlobError('Presigned blob URL from the server is malformed');
+  }
+  if (parsed.protocol === 'https:' && parsed.hostname !== '') return url;
+  if (parsed.protocol === 'http:' && LOCAL_HOSTS.has(parsed.hostname)) return url;
+  throw new BlobError(
+    `Presigned blob URL must use https (http only for localhost), got ${parsed.protocol}//${parsed.hostname}`
+  );
+}
+
+/**
+ * Check that downloaded bytes are the blob that was asked for: the typed blob
+ * ID computed from them must equal the requested ID exactly.
+ *
+ * @returns data, unchanged
+ * @throws BlobError if the content doesn't match blobId
+ */
+export function verifyBlobContent(blobId: string, data: Uint8Array): Uint8Array {
+  const actual = computeBlobId(data);
+  if (actual !== blobId) {
+    throw new BlobError(`Downloaded content for blob ${blobId} hashes to ${actual}`);
+  }
+  return data;
+}
+
 /**
  * Upload plaintext blob to the space.
  *
- * The blob_id is computed from the content hash.
+ * The blob_id is computed from the content hash, and that local ID (and the
+ * local size) is what's returned. The server's reported ID is never used.
  *
  * @param fetchFn - Fetch function
  * @param baseUrl - API base URL
@@ -34,6 +75,8 @@ export function computeBlobId(data: Uint8Array): string {
  * @param spaceId - Typed space identifier
  * @param data - Encrypted blob data
  * @returns BlobCreated with blob_id and size
+ * @throws BlobError if a presigned URL isn't https, or the server reports a
+ *   different blob ID or size
  */
 export async function uploadBlob(
   fetchFn: typeof fetch,
@@ -60,10 +103,11 @@ export async function uploadBlob(
 
   // Handle 307 redirect to S3 presigned URL
   if (response.status === 307) {
-    const s3Url = response.headers.get('Location');
-    if (!s3Url) {
+    const location = response.headers.get('Location');
+    if (!location) {
       throw new BlobError('307 redirect missing Location header');
     }
+    const s3Url = checkPresignedUrl(location);
     debugLog('blobs', 'Redirecting blob upload to S3', { blobId, s3Url });
     const s3Response = await fetchFn(s3Url, {
       method: 'PUT',
@@ -95,10 +139,18 @@ export async function uploadBlob(
     throw createApiError(response.status, error);
   }
 
-  const result = (await response.json()) as BlobCreated & { upload_url?: string };
+  const result: unknown = await response.json();
+  if (typeof result !== 'object' || result === null) {
+    throw new BlobError('Unexpected response from the server to a blob upload');
+  }
+  const reply = result as { blob_id?: unknown; size?: unknown; upload_url?: unknown };
 
   // Check if server returned a presigned upload URL
-  if (result.upload_url) {
+  if (reply.upload_url !== undefined) {
+    if (reply.blob_id !== undefined && reply.blob_id !== blobId) {
+      throw new BlobError(`Server reported blob ${String(reply.blob_id)} for upload of ${blobId}`);
+    }
+    const uploadUrl = checkPresignedUrl(reply.upload_url);
     debugLog('blobs', 'Uploading blob to presigned URL', { blobId });
     const headers: Record<string, string> = {
       'Content-Type': 'application/octet-stream',
@@ -106,7 +158,7 @@ export async function uploadBlob(
       'x-amz-checksum-sha256': encodeBase64(hashBytes),
     };
     // Upload to S3 directly (no auth header for presigned URL)
-    const s3Response = await fetchFn(result.upload_url, {
+    const s3Response = await fetchFn(uploadUrl, {
       method: 'PUT',
       headers,
       body: data as BodyInit,
@@ -121,9 +173,17 @@ export async function uploadBlob(
     return { blob_id: blobId, size: data.length };
   }
 
-  // Direct upload completed (server stored the blob)
-  debugLog('blobs', 'PUT blob ok', { status: response.status, blobId: result.blob_id, size: result.size });
-  return { blob_id: result.blob_id, size: result.size };
+  // Direct upload completed (server stored the blob). Return the local ID and
+  // size, after checking the server agrees.
+  const reportedId = reply.blob_id ?? blobId;
+  const reportedSize = reply.size ?? data.length;
+  if (reportedId !== blobId || reportedSize !== data.length) {
+    throw new BlobError(
+      `Server reported blob ${String(reportedId)} (${String(reportedSize)} bytes) for upload of ${blobId} (${data.length} bytes)`
+    );
+  }
+  debugLog('blobs', 'PUT blob ok', { status: response.status, blobId, size: data.length });
+  return { blob_id: blobId, size: data.length };
 }
 
 /**
@@ -175,8 +235,12 @@ export async function encryptAndUploadBlob(
  * @param baseUrl - API base URL
  * @param token - JWT bearer token
  * @param spaceId - Typed space identifier
+ * Whether the server returns the bytes, a redirect or a presigned URL, the
+ * bytes are checked against blobId before they're returned.
+ *
  * @param blobId - Typed blob identifier
  * @returns Blob data
+ * @throws BlobError if a presigned URL isn't https, or the content doesn't match blobId
  */
 export async function downloadBlob(
   fetchFn: typeof fetch,
@@ -198,10 +262,11 @@ export async function downloadBlob(
 
   // Handle 307 redirect to S3 presigned URL
   if (response.status === 307) {
-    const s3Url = response.headers.get('Location');
-    if (!s3Url) {
+    const location = response.headers.get('Location');
+    if (!location) {
       throw new BlobError('307 redirect missing Location header');
     }
+    const s3Url = checkPresignedUrl(location);
     debugLog('blobs', 'Redirecting blob download to S3', { blobId, s3Url });
     const s3Response = await fetchFn(s3Url, {
       method: 'GET',
@@ -213,7 +278,7 @@ export async function downloadBlob(
     }
 
     debugLog('blobs', 'Blob download from S3 (redirect) ok', { blobId });
-    return new Uint8Array(await s3Response.arrayBuffer());
+    return verifyBlobContent(blobId, new Uint8Array(await s3Response.arrayBuffer()));
   }
 
   if (!response.ok) {
@@ -225,11 +290,14 @@ export async function downloadBlob(
   // Check if response is JSON with a download URL
   const contentType = response.headers.get('content-type') || '';
   if (contentType.includes('application/json')) {
-    const result = (await response.json()) as { download_url?: string };
-    if (result.download_url) {
+    const result: unknown = await response.json();
+    const downloadUrl =
+      typeof result === 'object' && result !== null ? (result as { download_url?: unknown }).download_url : undefined;
+    if (downloadUrl !== undefined) {
+      const s3Url = checkPresignedUrl(downloadUrl);
       debugLog('blobs', 'Downloading blob from presigned URL', { blobId });
       // Download from S3 directly (no auth header for presigned URL)
-      const s3Response = await fetchFn(result.download_url, {
+      const s3Response = await fetchFn(s3Url, {
         method: 'GET',
       });
 
@@ -239,13 +307,13 @@ export async function downloadBlob(
       }
 
       debugLog('blobs', 'Blob download from presigned URL ok', { blobId });
-      return new Uint8Array(await s3Response.arrayBuffer());
+      return verifyBlobContent(blobId, new Uint8Array(await s3Response.arrayBuffer()));
     }
   }
 
   // Direct download (server returned the blob content)
   debugLog('blobs', 'GET blob ok', { status: response.status, blobId });
-  return new Uint8Array(await response.arrayBuffer());
+  return verifyBlobContent(blobId, new Uint8Array(await response.arrayBuffer()));
 }
 
 /**

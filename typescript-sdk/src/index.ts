@@ -153,16 +153,17 @@ export {
   validateMessageChainWithAnchor,
   verifyMessageHash,
   verifyMessage,
+  validateMessageFields,
 } from './messages.js';
 
 // State operations
 export { getState, setState, getStateHistory } from './state.js';
 
 // Data operations
-export { computeDataSignature, verifyDataEntry, fetchStateHead, getData, setData } from './kvdata.js';
+export { computeDataSignature, verifyDataEntry, validateDataEntryFields, fetchStateHead, getData, setData } from './kvdata.js';
 
 // Blob operations
-export { computeBlobId, uploadBlob, downloadBlob, deleteBlob } from './blobs.js';
+export { computeBlobId, uploadBlob, downloadBlob, deleteBlob, checkPresignedUrl, verifyBlobContent } from './blobs.js';
 
 // Local message store
 export type { MessageStore, MessageStoreQuery } from './local_store.js';

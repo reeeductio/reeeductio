@@ -26,7 +26,7 @@ import {
   validateMessageChainWithAnchor,
 } from './messages.js';
 import type { MessageStore } from './local_store.js';
-import { ChainError, ChainConflictError, SignatureError, NotFoundError } from './exceptions.js';
+import { ChainError, ChainConflictError, ValidationError, NotFoundError } from './exceptions.js';
 import { StateReplay, authorizeMessage, authorizeDataEntry } from './replay.js';
 import { setState, getStateHistory } from './state.js';
 import { getData, setData } from './kvdata.js';
@@ -688,7 +688,8 @@ export class Space {
         currentHash = msg.prev_hash;
       } catch (e) {
         // A message that fails verification is an error, not a missing message
-        if (e instanceof ChainError || e instanceof SignatureError) throw e;
+        // (ValidationError covers SignatureError and the field type checks)
+        if (e instanceof ChainError || e instanceof ValidationError) throw e;
         break;
       }
     }

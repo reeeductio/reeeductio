@@ -17,7 +17,7 @@ import httpx
 from . import signatures
 from .crypto import Ed25519KeyPair, decode_base64, encode_base64
 from .exceptions import ChainConflictError, NotFoundError, SignatureError, ValidationError
-from .messages import verify_message
+from .messages import is_safe_integer, verify_message
 from .models import DataEntry, Message
 
 # Pass as state_head to fetch the current state head (and retry if it moves)
@@ -92,6 +92,25 @@ def _data_sig_input(space_id: str, path: str, data_b64: str, signed_at: int, sta
     return signatures.data_signing_input(space_id, path, data_b64, signed_at, state_head)
 
 
+def validate_data_entry_fields(path: str, entry: DataEntry) -> None:
+    """
+    Check that a data entry from the server has the field types the protocol uses.
+
+    data, signature and signed_by must be strings, signed_at a safe integer,
+    and state_head a string or None. Mirrors validateDataEntryFields in the TS SDK.
+
+    Raises:
+        ValidationError: If any field has the wrong type
+    """
+    for field in ("data", "signature", "signed_by"):
+        if not isinstance(getattr(entry, field, None), str):
+            raise ValidationError(f"Data entry at {path} from the server has a non-string {field}")
+    if not is_safe_integer(entry.signed_at):
+        raise ValidationError(f"Data entry at {path} from the server has a signed_at that is not a safe integer")
+    if entry.state_head is not None and not isinstance(entry.state_head, str):
+        raise ValidationError(f"Data entry at {path} from the server has a state_head that is neither a string nor None")
+
+
 def verify_data_entry(
     space_id: str,
     path: str,
@@ -112,8 +131,10 @@ def verify_data_entry(
         expected_signer: If given, the entry must be signed by this typed ID
 
     Raises:
+        ValidationError: If a field has the wrong type
         SignatureError: If the signature is invalid or the signer is unexpected
     """
+    validate_data_entry_fields(path, entry)
     if expected_signer is not None and entry.signed_by != expected_signer:
         raise SignatureError(
             f"Data at {path} was signed by {entry.signed_by}, expected {expected_signer}"

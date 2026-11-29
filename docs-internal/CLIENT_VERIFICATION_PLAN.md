@@ -64,6 +64,7 @@ Tests: [test_message_verification.py](../python-sdk/tests/test_message_verificat
 - Verify message signatures: Ed25519 over `reeeductio message v1|` + the decoded `message_hash` (see [SIGNATURES.md](SIGNATURES.md)), with the key taken from `sender`. On its own this only proves the sender's key signed. It matters once steps 2 and 3 are in.
 - Verify messages before writing them to the local store.
 - Error type: `ChainError` for hash and chain failures, `SignatureError` for signature failures.
+- Type-check every field before hashing (added 2026-11 for audit H2): `message_hash`, `topic_id`, `type`, `sender`, `signature` and `data` must be strings, `prev_hash` a string or null, `server_timestamp` a safe integer. Data entries likewise (`data`, `signature`, `signed_by` strings, `signed_at` a safe integer, `state_head` a string or null). Failures raise `ValidationError`. In TS, `data: []` hashed like `""` but read as a write.
 
 ### Step 2: bind every ciphertext with AAD (both SDKs) — done 2026-11-27
 
@@ -86,7 +87,7 @@ The writer's ID is in the AAD so the server can't re-sign the same ciphertext un
 
 **Migration: clean break.** The only deployed instance is one Absurd Music space with a handful of albums, and all of it can be re-imported from a laptop. Losing play counts is acceptable. No support for reading old ciphertexts. Wipe and re-import after shipping.
 
-Blobs already accept optional AAD, and their DEKs live inside encrypted data or messages that step 2 already binds. No change is needed unless an app wants blob-level binding.
+Blobs already accept optional AAD, and their DEKs live inside encrypted data or messages that step 2 already binds. No change is needed unless an app wants blob-level binding. Blob downloads are checked against their content-addressed ID, and uploads use the locally computed ID (audit H3), so a plaintext blob can't be swapped either.
 
 ### Step 3: client-side authorization (both SDKs) — done 2026-11-27
 

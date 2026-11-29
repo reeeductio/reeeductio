@@ -124,42 +124,92 @@ function decodeJson(msg: Message): unknown {
   return JSON.parse(bytesToString(decodeBase64(msg.data)));
 }
 
-function decodeAll(messages: Message[]): Capability[] {
+const CAPABILITY_OPS = new Set(['read', 'create', 'modify', 'delete', 'write']);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Whether a decoded capability has the structure the rules expect: a JSON
+ * object with `op` one of read/create/modify/delete/write, `path` a valid
+ * capability path pattern, and `must_be_owner` absent, null or a boolean.
+ * Checked on write and again on load, as the backend does.
+ */
+export function isValidCapability(cap: unknown): cap is Capability {
+  if (!isRecord(cap)) return false;
+  if (typeof cap.op !== 'string' || !CAPABILITY_OPS.has(cap.op)) return false;
+  if (typeof cap.path !== 'string' || !validCapabilityPath(cap.path)) return false;
+  const owner = cap.must_be_owner;
+  return owner === undefined || owner === null || typeof owner === 'boolean';
+}
+
+/** Whether path is exactly prefix (ending in "/") plus one non-empty segment. */
+function isDirectChild(prefix: string, path: string): boolean {
+  if (!prefix.endsWith('/') || typeof path !== 'string' || !path.startsWith(prefix)) return false;
+  const rest = path.slice(prefix.length);
+  return rest !== '' && !rest.includes('/');
+}
+
+interface RoleGrant {
+  user_id: string;
+  role_id: string;
+  expires_at?: number | null;
+}
+
+/** A role grant whose ids match its path and whose expires_at is absent, null or a finite number. */
+function isValidRoleGrant(grant: unknown, userId: string, roleId: string): grant is RoleGrant {
+  if (!isRecord(grant)) return false;
+  if (grant.user_id !== userId || grant.role_id !== roleId) return false;
+  const expiresAt = grant.expires_at;
+  if (expiresAt === undefined || expiresAt === null) return true;
+  return typeof expiresAt === 'number' && Number.isFinite(expiresAt);
+}
+
+/** Well-formed capabilities stored exactly one segment below prefix (".../rights/"). */
+function loadCaps(view: StateView, prefix: string): Capability[] {
   const caps: Capability[] = [];
-  for (const msg of messages) {
+  for (const msg of view.list(prefix)) {
+    if (!isDirectChild(prefix, msg.type)) continue;
+    let cap: unknown;
     try {
-      caps.push(decodeJson(msg) as Capability);
+      cap = decodeJson(msg);
     } catch {
-      // The server skips entries it can't decode
+      continue; // The server skips entries it can't decode
     }
+    if (isValidCapability(cap)) caps.push(cap);
   }
   return caps;
 }
 
 function userCaps(view: StateView, spaceId: string, userId: string): Capability[] {
   if (!isTrusted(view, spaceId, userId)) return [];
-  return decodeAll(view.list(`auth/users/${userId}/rights`));
+  return loadCaps(view, `auth/users/${userId}/rights/`);
 }
 
 function roleCaps(view: StateView, spaceId: string, userId: string, atTime: number): Capability[] {
   if (!isTrusted(view, spaceId, userId)) return [];
   const caps: Capability[] = [];
-  for (const grantMsg of view.list(`auth/users/${userId}/roles/`)) {
+  const prefix = `auth/users/${userId}/roles/`;
+  for (const grantMsg of view.list(prefix)) {
+    if (!isDirectChild(prefix, grantMsg.type)) continue;
+    const roleId = grantMsg.type.slice(prefix.length);
+    let grant: unknown;
     try {
-      const grant = decodeJson(grantMsg) as { role_id?: string; expires_at?: number };
-      if (!grant.role_id) continue;
-      if (grant.expires_at && grant.expires_at < atTime) continue; // Expired as of the event
-      caps.push(...decodeAll(view.list(`auth/roles/${grant.role_id}/rights/`)));
+      grant = decodeJson(grantMsg);
     } catch {
       continue;
     }
+    if (!isValidRoleGrant(grant, userId, roleId)) continue;
+    if (grant.expires_at && grant.expires_at < atTime) continue; // Expired as of the event
+    caps.push(...loadCaps(view, `auth/roles/${roleId}/rights/`));
   }
   return caps;
 }
 
 function toolCaps(view: StateView, spaceId: string, toolId: string): Capability[] {
   if (!isTrusted(view, spaceId, toolId)) return [];
-  return decodeAll(view.list(`auth/tools/${toolId}/rights/`));
+  return loadCaps(view, `auth/tools/${toolId}/rights/`);
 }
 
 export function pathMatches(pattern: string, path: string, memberId?: string): boolean {
@@ -294,8 +344,8 @@ function isRoleGrantPath(path: string): boolean {
   return parts.length >= 5 && parts[0] === 'auth' && parts[1] === 'users' && parts[3] === 'roles';
 }
 
-function capabilityGrantOk(view: StateView, spaceId: string, path: string, cap: Capability, grantedBy: string): boolean {
-  if (!validCapabilityPath(cap?.path ?? '')) return false;
+function capabilityGrantOk(view: StateView, spaceId: string, path: string, cap: unknown, grantedBy: string): boolean {
+  if (!isValidCapability(cap)) return false;
   if (strip(path).split('/').length < 3) return false;
   if (isAdmin(spaceId, grantedBy)) return true;
   if (isTool(grantedBy)) return true; // Tools need only write permission on the path, checked separately
@@ -310,7 +360,7 @@ function roleGrantOk(view: StateView, spaceId: string, path: string, grantedBy: 
   const roleId = parts[4];
   if (isAdmin(spaceId, grantedBy)) return true;
   if (isTool(grantedBy)) return true; // Limited by permission on the role path, checked separately
-  const rCaps = decodeAll(view.list(`auth/roles/${roleId}/rights/`));
+  const rCaps = loadCaps(view, `auth/roles/${roleId}/rights/`);
   if (rCaps.length === 0) return true;
   const granterCaps = [...userCaps(view, spaceId, grantedBy), ...roleCaps(view, spaceId, grantedBy, atTime)];
   if (!granterCaps.some((c) => capabilityGrants(c, 'create', 'state/auth/users/{any}/roles/', grantedBy))) return false;
@@ -346,8 +396,9 @@ function stateWriteRejectionInner(view: StateView, spaceId: string, msg: Message
   if (!isTrusted(view, spaceId, sender)) return `${sender} isn't a trusted member`;
 
   // A delete (empty data) revokes a grant, so it needs only delete permission
-  if (data && isCapabilityPath(path)) {
-    let cap: Capability;
+  const isDelete = data === '';
+  if (!isDelete && isCapabilityPath(path)) {
+    let cap: unknown;
     try {
       cap = JSON.parse(bytesToString(decodeBase64(data)));
     } catch {
@@ -356,7 +407,7 @@ function stateWriteRejectionInner(view: StateView, spaceId: string, msg: Message
     if (!capabilityGrantOk(view, spaceId, path, cap, sender)) return `invalid capability grant at ${path}`;
   }
 
-  if (data && isRoleGrantPath(path)) {
+  if (!isDelete && isRoleGrantPath(path)) {
     let grant: { user_id?: string; role_id?: string };
     try {
       grant = JSON.parse(bytesToString(decodeBase64(data)));
@@ -367,7 +418,7 @@ function stateWriteRejectionInner(view: StateView, spaceId: string, msg: Message
     if (!roleGrantOk(view, spaceId, path, sender, atTime)) return `invalid role grant at ${path}`;
   }
 
-  const operation = data ? (view.get(path) !== null ? 'modify' : 'create') : 'delete';
+  const operation = isDelete ? 'delete' : view.get(path) !== null ? 'modify' : 'create';
   if (!checkPermission(view, spaceId, sender, operation, `state/${path}`, atTime)) {
     return `${sender} has no ${operation} permission on state/${path}`;
   }

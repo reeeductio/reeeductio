@@ -370,6 +370,45 @@ async def get_message_async(
     return _message_from_response(space_id, topic_id, message_hash, response, none_on_http_error)
 
 
+_MAX_SAFE_INTEGER = 2**53 - 1
+_MESSAGE_STRING_FIELDS = ("message_hash", "topic_id", "type", "sender", "signature", "data")
+
+
+def is_safe_integer(value: object) -> bool:
+    """An int (not a bool) that JavaScript can represent exactly, as the TS SDK requires."""
+    return isinstance(value, int) and not isinstance(value, bool) and -_MAX_SAFE_INTEGER <= value <= _MAX_SAFE_INTEGER
+
+
+def _message_field_problem(msg: Message) -> str | None:
+    for field in _MESSAGE_STRING_FIELDS:
+        if not isinstance(getattr(msg, field, None), str):
+            return f"has a non-string {field}"
+    if msg.prev_hash is not None and not isinstance(msg.prev_hash, str):
+        return "has a prev_hash that is neither a string nor None"
+    if not is_safe_integer(msg.server_timestamp):
+        return "has a server_timestamp that is not a safe integer"
+    return None
+
+
+def validate_message_fields(msg: Message) -> None:
+    """
+    Check that a message from the server has the field types the protocol uses.
+
+    Message is a plain dataclass, so Message(**json) accepts any JSON types.
+    The hash input is built with string formatting, and timestamps are
+    compared for ordering and expiry, so a value of the wrong type (a list,
+    a bool or float timestamp) must be rejected before anything else. Mirrors
+    validateMessageFields in the TS SDK.
+
+    Raises:
+        ValidationError: If any field has the wrong type
+    """
+    problem = _message_field_problem(msg)
+    if problem is not None:
+        hash_ = msg.message_hash if isinstance(getattr(msg, "message_hash", None), str) else "(unknown)"
+        raise ValidationError(f"Message {hash_} from the server {problem}")
+
+
 def verify_message_hash(space_id: str, msg: Message) -> bool:
     """
     Verify that a message's hash matches its content.
@@ -379,9 +418,10 @@ def verify_message_hash(space_id: str, msg: Message) -> bool:
         msg: Message to verify
 
     Returns:
-        True if hash is valid, False otherwise (including when data is missing)
+        True if hash is valid, False otherwise (including when data is missing
+        or any field has the wrong type; see validate_message_fields)
     """
-    if msg.data is None:
+    if _message_field_problem(msg) is not None:
         return False
 
     expected_hash = compute_message_hash(
@@ -423,9 +463,11 @@ def verify_message(
         message_hash: If given, the hash the message was requested by
 
     Raises:
+        ValidationError: If a field has the wrong type
         ChainError: If the message doesn't match the request or its hash is wrong
         SignatureError: If the signature is missing, malformed or invalid
     """
+    validate_message_fields(msg)
     if topic_id is not None and msg.topic_id != topic_id:
         raise ChainError(f"Message {msg.message_hash} is in topic {msg.topic_id!r}, expected {topic_id!r}")
     if msg_type is not None and msg.type != msg_type:

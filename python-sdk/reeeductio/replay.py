@@ -100,7 +100,8 @@ class StateReplay:
         self.messages.append(msg)
         self._index[msg.message_hash] = position
         self._timestamps.append(msg.server_timestamp)
-        self._history.setdefault(msg.type, []).append(msg if msg.data else None)
+        # verify_message has checked that data is a string; empty data is a delete
+        self._history.setdefault(msg.type, []).append(None if msg.data == "" else msg)
         self._history_positions.setdefault(msg.type, []).append(position)
 
     def contains(self, message_hash: str) -> bool:

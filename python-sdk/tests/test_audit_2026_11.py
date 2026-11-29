@@ -16,6 +16,8 @@ import pytest
 
 from reeeductio import ChainError, UnauthorizedWriteError
 from reeeductio import blobs
+from reeeductio.crypto import encrypt_aes_gcm
+from reeeductio.exceptions import BlobError
 from reeeductio.auth import AsyncAuthSession, AuthSession
 from reeeductio.crypto import generate_keypair
 from reeeductio.exceptions import ReeeductioError
@@ -89,7 +91,6 @@ async def test_login_challenge_cannot_produce_a_data_entry_signature(owner, monk
 # --- H1: the rights prefix must not admit rights-like paths ----------------
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT_2026_11 H1: rights prefix has no trailing slash")
 @both_classes
 async def test_rights_prefix_cannot_be_used_to_self_escalate(owner, cls):
     server = FakeServer()
@@ -106,10 +107,129 @@ async def test_rights_prefix_cannot_be_used_to_self_escalate(owner, cls):
         await call(space.sync_state())
 
 
+GOD = {"op": "write", "path": "{...}"}
+
+
+def _lookalikes(base):
+    """Paths near {base}/rights/{cap} that must never be read as grants."""
+    return [f"{base}/rights", f"{base}/rightsX", f"{base}/rights/a/b", f"{base}/rights/a/b/c"]
+
+
+def _state_server(owner):
+    server = FakeServer()
+    state = StateChain(owner.to_space_id())
+    server.routes["topics/state/messages"] = state
+    return server, state
+
+
+@pytest.mark.parametrize("real", [False, True], ids=["lookalike", "real"])
+@both_classes
+async def test_h1_user_rights_only_loaded_one_segment_below_rights(owner, cls, real):
+    server, state = _state_server(owner)
+    alice = generate_keypair()
+    a = alice.to_user_id()
+    state.register(owner, alice)
+    for path in _lookalikes(f"auth/users/{a}"):
+        state.set_json(path, GOD, owner)
+    if real:
+        state.set_json(f"auth/users/{a}/rights/god", GOD, owner)
+    state.set_json("profiles/x", 1, alice)
+    space = make_space(server, owner, cls=cls)
+    if real:
+        await call(space.sync_state())
+    else:
+        with pytest.raises(UnauthorizedWriteError):
+            await call(space.sync_state())
+
+
+@pytest.mark.parametrize("real", [False, True], ids=["lookalike", "real"])
+@both_classes
+async def test_h1_tool_rights_only_loaded_one_segment_below_rights(owner, cls, real):
+    server, state = _state_server(owner)
+    tool = generate_keypair()
+    t = tool.to_tool_id()
+    state.set_json(f"auth/tools/{t}", {"tool_id": t}, owner)
+    for path in _lookalikes(f"auth/tools/{t}"):
+        state.set_json(path, GOD, owner)
+    if real:
+        state.set_json(f"auth/tools/{t}/rights/god", GOD, owner)
+    state.set_json("profiles/x", 1, tool, as_tool=True)
+    space = make_space(server, owner, cls=cls)
+    if real:
+        await call(space.sync_state())
+    else:
+        with pytest.raises(UnauthorizedWriteError):
+            await call(space.sync_state())
+
+
+@pytest.mark.parametrize("case", ["role-rights", "deep-grant", "grant-lookalike", "real"])
+@both_classes
+async def test_h1_role_rights_and_grants_only_loaded_one_segment_deep(owner, cls, case):
+    server, state = _state_server(owner)
+    alice = generate_keypair()
+    a = alice.to_user_id()
+    state.register(owner, alice)
+    if case == "role-rights":
+        for path in _lookalikes("auth/roles/r"):
+            state.set_json(path, GOD, owner)
+        state.set_json(f"auth/users/{a}/roles/r", {"user_id": a, "role_id": "r"}, owner)
+    else:
+        state.set_json("auth/roles/r/rights/god", GOD, owner)
+        grant_path = {
+            "deep-grant": f"auth/users/{a}/roles/r/x",
+            "grant-lookalike": f"auth/users/{a}/rolesX",
+            "real": f"auth/users/{a}/roles/r",
+        }[case]
+        state.set_json(grant_path, {"user_id": a, "role_id": "r"}, owner)
+    state.set_json("profiles/x", 1, alice)
+    space = make_space(server, owner, cls=cls)
+    if case == "real":
+        await call(space.sync_state())
+    else:
+        with pytest.raises(UnauthorizedWriteError):
+            await call(space.sync_state())
+
+
+@pytest.mark.parametrize("cap", [
+    ["write", "{...}"],
+    {"op": "admin", "path": "{...}"},
+    {"op": "write"},
+    {"op": "write", "path": 5},
+    {"op": "write", "path": "nowhere/{...}"},
+    {"op": "write", "path": "{...}", "must_be_owner": "no"},
+])
+@both_classes
+async def test_h1_malformed_capability_rejected_on_write(owner, cls, cap):
+    server, state = _state_server(owner)
+    alice = generate_keypair()
+    state.register(owner, alice)
+    state.set_json(f"auth/users/{alice.to_user_id()}/rights/bad", cap, owner)
+    space = make_space(server, owner, cls=cls)
+    with pytest.raises(UnauthorizedWriteError):
+        await call(space.sync_state())
+
+
+@pytest.mark.parametrize("expires_at", ["never", True, None, 10**15], ids=["string", "bool", "null", "future"])
+@both_classes
+async def test_h1_role_grant_expiry_must_be_a_number(owner, cls, expires_at):
+    server, state = _state_server(owner)
+    alice = generate_keypair()
+    a = alice.to_user_id()
+    state.register(owner, alice)
+    state.set_json("auth/roles/r/rights/god", GOD, owner)
+    state.set_json(f"auth/users/{a}/roles/r", {"user_id": a, "role_id": "r", "expires_at": expires_at}, owner)
+    state.set_json("profiles/x", 1, alice)
+    space = make_space(server, owner, cls=cls)
+    if expires_at is None or expires_at == 10**15:
+        await call(space.sync_state())
+    else:
+        with pytest.raises(UnauthorizedWriteError):
+            await call(space.sync_state())
+
+
 # --- H3: blob downloads and uploads must be checked against the hash --------
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT_2026_11 H3: blob downloads aren't hash-checked")
 def test_blob_download_rejects_content_that_does_not_match_its_id():
     real = b"the real document"
     blob_id = blobs.compute_blob_id(real)
@@ -120,7 +240,6 @@ def test_blob_download_rejects_content_that_does_not_match_its_id():
         blobs.download_blob(client, "S", blob_id)
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT_2026_11 H3: upload returns the server's blob_id")
 def test_blob_upload_does_not_trust_the_server_blob_id():
     real = b"the real document"
     client = httpx.Client(base_url="http://x", transport=httpx.MockTransport(
@@ -130,6 +249,160 @@ def test_blob_upload_does_not_trust_the_server_blob_id():
     except ReeeductioError:
         return
     assert result.blob_id == blobs.compute_blob_id(real)
+
+
+class BlobServer:
+    """
+    Fake of the blob endpoints plus an S3 host.
+
+    `served` is what GET returns for a blob: raw bytes, or a presigned URL on
+    `s3_host` (when `presign` is set). `s3` holds what the S3 host returns.
+    `upload_reply` is the JSON body returned for a PUT.
+    """
+
+    def __init__(self):
+        self.served: dict[str, bytes] = {}
+        self.s3: dict[str, bytes] = {}
+        self.presign: str | None = None  # base URL for presigned links, e.g. "https://s3.example"
+        self.upload_reply: dict | None = None
+        self.download_url: str | None = None  # served as-is instead of a presigned link, if set
+        self.s3_puts: list[str] = []
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.url.host not in ("api", "x"):
+            # The S3 host
+            key = path.strip("/")
+            if request.method == "PUT":
+                self.s3_puts.append(str(request.url))
+                return httpx.Response(200)
+            return httpx.Response(200, content=self.s3.get(key, b""))
+        blob_id = path.rsplit("/", 1)[-1]
+        if request.method == "PUT":
+            return httpx.Response(200, json=self.upload_reply or {"blob_id": blob_id, "size": len(request.content)})
+        if self.download_url is not None:
+            return httpx.Response(200, json={"blob_id": blob_id, "download_url": self.download_url})
+        if self.presign is not None:
+            return httpx.Response(200, json={"blob_id": blob_id, "download_url": f"{self.presign}/{blob_id}"})
+        return httpx.Response(200, content=self.served.get(blob_id, b""),
+                              headers={"content-type": "application/octet-stream"})
+
+
+@pytest.fixture
+def blob_server(monkeypatch):
+    """A BlobServer that also answers the SDK's direct S3 requests (httpx.get/put and new AsyncClients)."""
+    srv = BlobServer()
+    transport = httpx.MockTransport(srv.handler)
+    for client_cls in (httpx.Client, httpx.AsyncClient):
+        original = client_cls.__init__
+
+        def patched(self, *args, _original=original, **kwargs):
+            kwargs["transport"] = transport
+            _original(self, *args, **kwargs)
+
+        monkeypatch.setattr(client_cls, "__init__", patched)
+    return srv
+
+
+def _blob_space(server, owner, cls):
+    space = make_space(server, owner, cls=cls)
+    client_cls = httpx.AsyncClient if cls.__name__ == "AsyncSpace" else httpx.Client
+    space._test_client = client_cls(base_url="http://api")
+    return space
+
+
+REAL = b"the real document"
+REAL_ID = blobs.compute_blob_id(REAL)
+
+
+@pytest.mark.parametrize("presign", [None, "https://s3.example", "http://localhost:9000"],
+                         ids=["direct", "presigned", "presigned-localhost"])
+@both_classes
+async def test_h3_download_checks_content_on_every_path(owner, blob_server, cls, presign):
+    blob_server.presign = presign
+    blob_server.served[REAL_ID] = REAL
+    blob_server.s3[REAL_ID] = REAL
+    space = _blob_space(blob_server, owner, cls)
+    assert await call(space.download_plaintext_blob(REAL_ID)) == REAL
+
+    blob_server.served[REAL_ID] = b"attacker content"
+    blob_server.s3[REAL_ID] = b"attacker content"
+    with pytest.raises(BlobError, match="hashes to"):
+        await call(space.download_plaintext_blob(REAL_ID))
+
+
+@pytest.mark.parametrize("presign", [None, "https://s3.example"], ids=["direct", "presigned"])
+@both_classes
+async def test_h3_encrypted_download_checks_content(owner, blob_server, cls, presign):
+    blob_server.presign = presign
+    space = _blob_space(blob_server, owner, cls)
+    created = await call(space.encrypt_and_upload_blob(b"secret"))
+    other = await call(space.encrypt_and_upload_blob(b"other"))
+    # Serve a different, validly encrypted blob under the first ID
+    ciphertexts = {}
+    for c, plain in ((created, b"secret"), (other, b"other")):
+        ciphertexts[c.blob_id] = encrypt_aes_gcm(plain, c.key)
+    blob_server.served[created.blob_id] = ciphertexts[other.blob_id]
+    blob_server.s3[created.blob_id] = ciphertexts[other.blob_id]
+    with pytest.raises(BlobError, match="hashes to"):
+        await call(space.download_and_decrypt_blob(created.blob_id, created.key))
+
+
+@pytest.mark.parametrize("url", [
+    "http://s3.example/b",
+    "ftp://s3.example/b",
+    "file:///etc/passwd",
+    "//s3.example/b",
+    "https:///nohost",
+    "http://localhost.evil.example/b",
+])
+@both_classes
+async def test_h3_presigned_download_url_must_be_https(owner, blob_server, cls, url):
+    blob_server.download_url = url
+    blob_server.s3[REAL_ID] = REAL
+    space = _blob_space(blob_server, owner, cls)
+    with pytest.raises(BlobError, match="https"):
+        await call(space.download_plaintext_blob(REAL_ID))
+
+
+@pytest.mark.parametrize("ok", ["https://s3.example/b", "http://localhost:9000/b", "http://127.0.0.1:9000/b"])
+def test_h3_presigned_url_allowed(ok):
+    assert blobs.check_presigned_url(ok) == ok
+
+
+@pytest.mark.parametrize("reply", [
+    {"blob_id": blobs.compute_blob_id(b"other"), "size": len(REAL)},
+    {"blob_id": REAL_ID, "size": 1},
+    {"blob_id": blobs.compute_blob_id(b"other"), "upload_url": "https://s3.example/x"},
+], ids=["wrong-id", "wrong-size", "presigned-wrong-id"])
+@both_classes
+async def test_h3_upload_rejects_a_different_server_blob_id(owner, blob_server, cls, reply):
+    blob_server.upload_reply = reply
+    space = _blob_space(blob_server, owner, cls)
+    with pytest.raises(BlobError, match="Server reported"):
+        await call(space.upload_plaintext_blob(REAL))
+
+
+@both_classes
+async def test_h3_upload_returns_local_id(owner, blob_server, cls):
+    space = _blob_space(blob_server, owner, cls)
+    result = await call(space.upload_plaintext_blob(REAL))
+    assert (result.blob_id, result.size) == (REAL_ID, len(REAL))
+
+    blob_server.upload_reply = {"blob_id": REAL_ID, "upload_url": "https://s3.example/up"}
+    result = await call(space.upload_plaintext_blob(REAL))
+    assert (result.blob_id, result.size) == (REAL_ID, len(REAL))
+    assert blob_server.s3_puts == ["https://s3.example/up"]
+
+
+@pytest.mark.parametrize("url", ["http://s3.example/up", "ftp://s3.example/up"])
+@both_classes
+async def test_h3_presigned_upload_url_must_be_https(owner, blob_server, cls, url):
+    blob_server.upload_reply = {"blob_id": REAL_ID, "upload_url": url}
+    space = _blob_space(blob_server, owner, cls)
+    with pytest.raises(BlobError, match="https"):
+        await call(space.upload_plaintext_blob(REAL))
+    assert blob_server.s3_puts == []
 
 
 # --- H4: cached state timestamps must not be rewritable ---------------------

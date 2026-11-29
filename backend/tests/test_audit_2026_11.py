@@ -45,7 +45,6 @@ def add_user(space, admin_kp, admin_token, user, rights):
         set_space_state(space, f"auth/users/{user['id']}/rights/{cap_id}", cap, admin_token, admin_kp)
 
 
-@pytest.mark.xfail(strict=True, reason="AUDIT_2026_11 H1: rights prefix has no trailing slash")
 def test_rights_prefix_cannot_be_used_to_self_escalate(unique_space, admin):
     admin_kp, admin_token = admin
     user = make_keypair()
@@ -67,6 +66,99 @@ def test_rights_prefix_cannot_be_used_to_self_escalate(unique_space, admin):
 
     assert not unique_space.check_permission(user["id"], "write", "state/auth/roles/admin")
     assert not unique_space.check_permission(user["id"], "read", "topics/secret/messages/")
+
+
+GOD = {"op": "write", "path": "{...}"}
+
+
+def lookalike_paths(base):
+    """Paths near {base}/rights/{cap} that must never be read as grants."""
+    return [f"{base}/rights", f"{base}/rightsX", f"{base}/rights/a/b", f"{base}/rights/a/b/c"]
+
+
+def test_h1_user_rights_only_loaded_one_segment_below_rights(unique_space, admin):
+    admin_kp, admin_token = admin
+    user = make_keypair()
+    add_user(unique_space, admin_kp, admin_token, user, {})
+    for path in lookalike_paths(f"auth/users/{user['id']}"):
+        set_space_state(unique_space, path, GOD, admin_token, admin_kp)
+
+    assert unique_space.authz._load_user_capabilities(unique_space.space_id, user["id"]) == []
+    assert not unique_space.check_permission(user["id"], "write", "state/auth/roles/admin")
+
+    # The real path still works
+    set_space_state(unique_space, f"auth/users/{user['id']}/rights/god", GOD, admin_token, admin_kp)
+    assert unique_space.check_permission(user["id"], "write", "state/auth/roles/admin")
+
+
+def test_h1_role_rights_and_grants_only_loaded_one_segment_deep(unique_space, admin):
+    admin_kp, admin_token = admin
+    user = make_keypair()
+    add_user(unique_space, admin_kp, admin_token, user, {})
+    for path in lookalike_paths("auth/roles/r"):
+        set_space_state(unique_space, path, GOD, admin_token, admin_kp)
+    set_space_state(unique_space, f"auth/users/{user['id']}/roles/r",
+                    {"user_id": user["id"], "role_id": "r"}, admin_token, admin_kp)
+    assert not unique_space.check_permission(user["id"], "write", "state/auth/roles/admin")
+
+    # A role grant below the real path, or next to it, doesn't count either
+    set_space_state(unique_space, "auth/roles/s/rights/god", GOD, admin_token, admin_kp)
+    for path in (f"auth/users/{user['id']}/roles/s/x", f"auth/users/{user['id']}/rolesX"):
+        set_space_state(unique_space, path, {"user_id": user["id"], "role_id": "s"}, admin_token, admin_kp)
+    assert not unique_space.check_permission(user["id"], "write", "state/auth/roles/admin")
+
+    set_space_state(unique_space, f"auth/users/{user['id']}/roles/s",
+                    {"user_id": user["id"], "role_id": "s"}, admin_token, admin_kp)
+    assert unique_space.check_permission(user["id"], "write", "state/auth/roles/admin")
+
+
+def test_h1_tool_rights_only_loaded_one_segment_below_rights(unique_space, admin):
+    admin_kp, admin_token = admin
+    tool = make_keypair(tool=True)
+    set_space_state(unique_space, f"auth/tools/{tool['id']}", {"tool_id": tool["id"]}, admin_token, admin_kp)
+    for path in lookalike_paths(f"auth/tools/{tool['id']}"):
+        set_space_state(unique_space, path, GOD, admin_token, admin_kp)
+    assert unique_space.authz._load_tool_capabilities(unique_space.space_id, tool["id"]) == []
+    assert not unique_space.check_permission(tool["id"], "write", "state/auth/roles/admin")
+
+    set_space_state(unique_space, f"auth/tools/{tool['id']}/rights/god", GOD, admin_token, admin_kp)
+    assert unique_space.check_permission(tool["id"], "write", "state/auth/roles/admin")
+
+
+@pytest.mark.parametrize("cap", [
+    ["write", "{...}"],
+    {"op": "admin", "path": "{...}"},
+    {"op": "write"},
+    {"op": "write", "path": 5},
+    {"op": "write", "path": "nowhere/{...}"},
+    {"op": "write", "path": "{...}", "must_be_owner": "no"},
+])
+def test_h1_malformed_capabilities_rejected_on_write(unique_space, admin, cap):
+    admin_kp, admin_token = admin
+    user = make_keypair()
+    add_user(unique_space, admin_kp, admin_token, user, {})
+    with pytest.raises(ValueError):
+        set_space_state(unique_space, f"auth/users/{user['id']}/rights/bad", cap, admin_token, admin_kp)
+
+
+def test_h1_malformed_entries_skipped_on_load(unique_space, admin, monkeypatch):
+    """Entries that got past the write checks (e.g. inserted into the database) are skipped."""
+    import authorization
+    admin_kp, admin_token = admin
+    user = make_keypair()
+    add_user(unique_space, admin_kp, admin_token, user, {})
+    monkeypatch.setattr(authorization, "is_valid_capability", lambda cap: True)
+    set_space_state(unique_space, f"auth/users/{user['id']}/rights/bad",
+                    {"op": "write", "path": "{...}", "must_be_owner": "no"}, admin_token, admin_kp)
+    set_space_state(unique_space, f"auth/users/{user['id']}/rights/bad2", ["write", "{...}"], admin_token, admin_kp)
+    monkeypatch.undo()
+    assert unique_space.authz._load_user_capabilities(unique_space.space_id, user["id"]) == []
+
+    # Role grants whose expiry isn't a finite number are skipped too
+    set_space_state(unique_space, "auth/roles/r/rights/god", GOD, admin_token, admin_kp)
+    set_space_state(unique_space, f"auth/users/{user['id']}/roles/r",
+                    {"user_id": user["id"], "role_id": "r", "expires_at": "never"}, admin_token, admin_kp)
+    assert not unique_space.check_permission(user["id"], "write", "state/auth/roles/admin")
 
 
 @pytest.mark.xfail(strict=True, reason="AUDIT_2026_11 H6: tool grants skip the superset check")
