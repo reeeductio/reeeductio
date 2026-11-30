@@ -386,6 +386,27 @@ class TestToolCreationValidation:
         )
 
 
+    def test_tools_cannot_register_tools(self, unique_space, unique_admin_keypair, tool_keypair):
+        """Tool registrations must be sent by a user, whatever the tool's rights (AUDIT_2026_11 H6)"""
+        admin_token = authenticate_with_challenge(
+            unique_space, unique_admin_keypair['user_id'], unique_admin_keypair['private'])
+        tool_id = tool_keypair['tool_id']
+        set_space_state(unique_space, f"auth/tools/{tool_id}", {"tool_id": tool_id},
+                        admin_token, unique_admin_keypair)
+        set_space_state(unique_space, f"auth/tools/{tool_id}/rights/tools",
+                        {"op": "write", "path": "state/auth/tools/{...}"}, admin_token, unique_admin_keypair)
+        # The path permission alone would allow it (admin-made, so E(T) = R(T))
+        assert unique_space.check_permission(tool_id, "create", "state/auth/tools/T_other")
+        tool_token = authenticate_with_challenge(unique_space, tool_id, tool_keypair['private'])
+
+        other = ed25519.Ed25519PrivateKey.generate().public_key().public_bytes_raw()
+        other_id = encode_tool_id(other)
+        with pytest.raises(ValueError, match="sent by a user"):
+            set_space_state(unique_space, f"auth/tools/{other_id}", {"tool_id": other_id},
+                            tool_token, tool_keypair)
+        assert not unique_space.is_member(other_id)
+
+
 class TestToolAuthentication:
     """Test that tools can authenticate via challenge/verify"""
 

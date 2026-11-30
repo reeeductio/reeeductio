@@ -97,6 +97,14 @@ function isTool(memberId: string): boolean {
   }
 }
 
+function isUser(memberId: string): boolean {
+  try {
+    return getIdentifierType(memberId) === IdType.USER;
+  } catch {
+    return false;
+  }
+}
+
 function registrationPath(memberId: string): string {
   return isTool(memberId) ? `auth/tools/${memberId}` : `auth/users/${memberId}`;
 }
@@ -286,14 +294,71 @@ export function checkPermission(
   atTime: number,
   ownerUnknownOk = false
 ): boolean {
-  let caps: Capability[];
-  if (isTool(memberId)) {
-    caps = toolCaps(view, spaceId, memberId);
-  } else {
-    if (isAdmin(spaceId, memberId)) return true;
-    caps = [...userCaps(view, spaceId, memberId), ...roleCaps(view, spaceId, memberId, atTime)];
-  }
+  if (isTool(memberId)) return toolPermission(view, spaceId, memberId, operation, resourcePath, atTime, ownerUnknownOk);
+  if (isAdmin(spaceId, memberId)) return true;
+  const caps = [...userCaps(view, spaceId, memberId), ...roleCaps(view, spaceId, memberId, atTime)];
   return caps.some((cap) => capWithOwnership(view, cap, operation, resourcePath, memberId, ownerUnknownOk));
+}
+
+// ------------------------------------------------------------------
+// Tools borrow their creator's capabilities (AUDIT_2026_11 H6)
+//
+// The whole tool rule is these three functions (backend: the methods of the
+// same names in backend/authorization.py; Python: authz.py):
+// - invalidToolRegistration: on write, a tool registration must be sent by a user;
+// - toolCreator: creator(T), valid only if a currently trusted user, else null
+//   (the tool is dead);
+// - toolPermission: E(T) = R(T) ∩ R(creator(T)), for every action a tool takes.
+// Grants by a tool are also checked against the creator (capabilityGrantOk,
+// roleGrantOk).
+// ------------------------------------------------------------------
+
+/**
+ * The sender of the tool's registration in force (auth/tools/{toolId}), if
+ * that sender is a user (U-prefixed) who is still trusted; else null, and the
+ * tool has no rights. Writes of such a registration are rejected
+ * (invalidToolRegistration); this fails closed for any that got into the state
+ * anyway. So there are no chains of tools.
+ */
+export function toolCreator(view: StateView, spaceId: string, toolId: string): string | null {
+  const entry = view.get(`auth/tools/${toolId}`);
+  if (entry === null || !entry.sender || !isUser(entry.sender)) return null;
+  if (!isTrusted(view, spaceId, entry.sender)) return null;
+  return entry.sender;
+}
+
+/**
+ * True for a write that registers a tool (sets auth/tools/{id} itself, create
+ * or modify) when the sender isn't a user. Deletes, and other paths under
+ * auth/tools/, are left to the ordinary checks.
+ */
+export function invalidToolRegistration(sender: string, statePath: string, data: string): boolean {
+  const parts = strip(statePath).split('/');
+  const isRegistration = parts.length === 3 && parts[0] === 'auth' && parts[1] === 'tools';
+  return isRegistration && data !== '' && !isUser(sender);
+}
+
+/**
+ * The tool's own capabilities must allow the action (wildcards resolved
+ * against the tool) AND its creator must be allowed to do it themselves
+ * (wildcards resolved against the creator, on whose behalf it acts).
+ */
+function toolPermission(
+  view: StateView,
+  spaceId: string,
+  toolId: string,
+  operation: string,
+  resourcePath: string,
+  atTime: number,
+  ownerUnknownOk: boolean
+): boolean {
+  const creator = toolCreator(view, spaceId, toolId);
+  if (creator === null) return false;
+  const own = toolCaps(view, spaceId, toolId).some((cap) =>
+    capWithOwnership(view, cap, operation, resourcePath, toolId, ownerUnknownOk)
+  );
+  if (!own) return false;
+  return checkPermission(view, spaceId, creator, operation, resourcePath, atTime, ownerUnknownOk);
 }
 
 // ------------------------------------------------------------------
@@ -345,35 +410,22 @@ function isRoleGrantPath(path: string): boolean {
   return parts.length >= 5 && parts[0] === 'auth' && parts[1] === 'users' && parts[3] === 'roles';
 }
 
-/**
- * The sender of the tool's registration in force (auth/tools/{toolId}), if
- * still trusted; null if there's none, it was removed, or tools form a cycle.
- */
-function trustedToolCreator(view: StateView, spaceId: string, toolId: string, seen: ReadonlySet<string>): string | null {
-  if (seen.has(toolId)) return null;
-  const entry = view.get(`auth/tools/${toolId}`);
-  if (entry === null || !entry.sender) return null;
-  if (!isTrusted(view, spaceId, entry.sender)) return null;
-  return entry.sender;
-}
-
 function capabilityGrantOk(
   view: StateView,
   spaceId: string,
   path: string,
   cap: unknown,
-  grantedBy: string,
-  seen: ReadonlySet<string> = new Set(),
+  grantedBy: string
 ): boolean {
   if (!isValidCapability(cap)) return false;
   if (strip(path).split('/').length < 3) return false;
   if (isAdmin(spaceId, grantedBy)) return true;
   if (isTool(grantedBy)) {
-    // A tool needs permission on the path (checked separately) and may only
-    // grant what its creator could grant now (AUDIT_2026_11 H6)
-    const creator = trustedToolCreator(view, spaceId, grantedBy, seen);
+    // A tool needs permission on the path from E(T) (checked separately) and
+    // may only grant what its creator could grant now (H6)
+    const creator = toolCreator(view, spaceId, grantedBy);
     if (creator === null) return false;
-    return capabilityGrantOk(view, spaceId, path, cap, creator, new Set([...seen, grantedBy]));
+    return capabilityGrantOk(view, spaceId, path, cap, creator);
   }
   const granterCaps = userCaps(view, spaceId, grantedBy);
   if (!granterCaps.some((c) => capabilityGrants(c, 'create', 'state/auth/users/{any}/rights/', grantedBy))) return false;
@@ -385,19 +437,18 @@ function roleGrantOk(
   spaceId: string,
   path: string,
   grantedBy: string,
-  atTime: number,
-  seen: ReadonlySet<string> = new Set(),
+  atTime: number
 ): boolean {
   const parts = strip(path).split('/');
   if (parts.length < 5) return false;
   const roleId = parts[4];
   if (isAdmin(spaceId, grantedBy)) return true;
   if (isTool(grantedBy)) {
-    // Limited by permission on the role path (checked separately) and by what
-    // its creator could grant now (H6); it needn't hold the role itself
-    const creator = trustedToolCreator(view, spaceId, grantedBy, seen);
+    // Limited by permission on the role path from E(T) (checked separately)
+    // and by what its creator could grant now (H6); it needn't hold the role
+    const creator = toolCreator(view, spaceId, grantedBy);
     if (creator === null) return false;
-    return roleGrantOk(view, spaceId, path, creator, atTime, new Set([...seen, grantedBy]));
+    return roleGrantOk(view, spaceId, path, creator, atTime);
   }
   const rCaps = loadCaps(view, `auth/roles/${roleId}/rights/`);
   if (rCaps.length === 0) return true;
@@ -431,6 +482,8 @@ function stateWriteRejectionInner(view: StateView, spaceId: string, msg: Message
   if (!validUserPath(path)) return `invalid state path '${path}'`;
 
   const parts = strip(path).split('/');
+  // A tool registration is valid only if a user sends it (H6)
+  if (invalidToolRegistration(sender, path, data)) return `tool registration ${path} wasn't sent by a user`;
   // Member creation and every other write alike: the signer must be trusted
   if (!isTrusted(view, spaceId, sender)) return `${sender} isn't a trusted member`;
 

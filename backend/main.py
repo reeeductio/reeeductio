@@ -858,7 +858,7 @@ async def upload_blob(
     if upload_url:
         # Authorize before returning pre-signed URL
         try:
-            space.authorize_blob_upload(user_id, credentials.credentials)
+            space.authorize_blob_upload(user_id, credentials.credentials, blob_id)
         except ValueError as e:
             raise HTTPException(status_code=403, detail=str(e))
 

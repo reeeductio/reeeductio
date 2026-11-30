@@ -69,7 +69,11 @@ Each tool has its own Ed25519 keypair. Generate one and save both keys:
 
 ### Step 3 — Grant capabilities to the tool
 
-Tools have no permissions by default. Grant exactly what they need:
+Tools have no permissions by default. Grant exactly what they need.
+
+A tool can only do what both its own capabilities *and* the user who created it allow. If you create a tool and later lose a right, or are removed from the space, the tool loses that right too. Only users can create tools; a tool can't create another tool.
+
+Tools also have no implicit access to blobs. If your bot uploads or downloads files, grant it a capability on `blobs/...`, for example `{'op': 'create', 'path': 'blobs/{any}'}` to upload.
 
 === "Python"
 
@@ -176,6 +180,8 @@ The bot needs four values: `TOOL_PRIVATE_KEY`, `TOOL_PUBLIC_KEY`, `SYMMETRIC_ROO
     ```
 
 After removal, the tool's authentication attempts will be rejected by the server.
+
+Removing the user who created a tool also disables that tool's capabilities, because a tool can never do more than its creator.
 
 ## Example: CI/CD notification bot (GitHub Actions)
 

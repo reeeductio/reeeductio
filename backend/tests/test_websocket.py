@@ -351,6 +351,49 @@ def test_h7_no_broadcast_to_tools_without_the_right(h7):
     assert len(received(ws_reader, "chat")) == 1
 
 
+def test_h6_tool_stream_follows_its_creator(h7, monkeypatch):
+    """A tool's stream is bounded by its creator's rights, and cascades at once (H6)."""
+    space, admin_kp, admin_token = h7
+    alice = make_keypair()
+    tool = make_keypair(tool=True)
+    add_user(space, admin_kp, admin_token, alice, {"tools": {"op": "create", "path": "state/auth/tools/{...}"}})
+    alice_token = authenticate_with_challenge(space, alice["id"], alice["private"])
+    set_space_state(space, f"auth/tools/{tool['id']}", {"tool_id": tool["id"]}, alice_token, alice)
+    set_space_state(space, f"auth/tools/{tool['id']}/rights/r", CHAT_READ, admin_token, admin_kp)
+    ws_tool = connect(space, tool["id"])
+
+    # The tool holds the read right, its creator doesn't
+    post_topic_message(space, "chat", "one", admin_token, admin_kp)
+    assert received(ws_tool, "chat") == []
+
+    # The creator gains it through a role
+    set_space_state(space, "auth/roles/reader/rights/r", CHAT_READ, admin_token, admin_kp)
+    expires_at = int(_time.time() * 1000) + 60_000
+    set_space_state(space, f"auth/users/{alice['id']}/roles/reader",
+                    {"user_id": alice["id"], "role_id": "reader", "expires_at": expires_at}, admin_token, admin_kp)
+    post_topic_message(space, "chat", "two", admin_token, admin_kp)
+    assert len(received(ws_tool, "chat")) == 1
+
+    # The creator's role expires (same state head): the tool's stream stops
+    msg = {"message_hash": "M1", "topic_id": "chat", "type": "chat.text", "prev_hash": None,
+           "data": "", "sender": admin_kp["user_id"], "signature": "", "server_timestamp": 1}
+    import space as space_module
+    real_time = space_module.time.time
+    monkeypatch.setattr(space_module.time, "time", lambda: (expires_at + 1) / 1000)
+    asyncio.run(space.broadcast_message(msg))
+    assert len(received(ws_tool, "chat")) == 1
+    monkeypatch.setattr(space_module.time, "time", real_time)
+
+    # Renewed without expiry, then the creator is removed: delivery stops at once
+    set_space_state(space, f"auth/users/{alice['id']}/roles/reader",
+                    {"user_id": alice["id"], "role_id": "reader"}, admin_token, admin_kp)
+    post_topic_message(space, "chat", "three", admin_token, admin_kp)
+    assert len(received(ws_tool, "chat")) == 2
+    delete_space_state(space, f"auth/users/{alice['id']}", admin_token, admin_kp)
+    post_topic_message(space, "chat", "four", admin_token, admin_kp)
+    assert len(received(ws_tool, "chat")) == 2
+
+
 def test_h7_removed_member_socket_closed_and_gets_nothing(h7):
     space, admin_kp, admin_token = h7
     alice = make_keypair()

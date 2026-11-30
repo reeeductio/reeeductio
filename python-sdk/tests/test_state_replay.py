@@ -10,7 +10,7 @@ import json
 
 import pytest
 
-from reeeductio import ChainError, NotFoundError, UnauthorizedWriteError
+from reeeductio import ChainError, NotFoundError, UnauthorizedWriteError, authz
 from reeeductio.crypto import generate_keypair
 from reeeductio.local_store import LocalMessageStore
 
@@ -192,9 +192,11 @@ async def test_tool_cannot_grant_other_roles(space, state, owner, cls):
         await call(space.sync_state())
 
 
-# Tool grants are limited by the tool's creator (AUDIT_2026_11 H6). These
+# Tools borrow their creator's capabilities, E(T) = R(T) ∩ R(creator(T)),
+# and only users register tools (AUDIT_2026_11 H6). These replay-level tests
 # mirror the backend's test_audit_2026_11.py H6 tests and the TS stateReplay
-# tests of the same names.
+# tests of the same names; the full cross-implementation cases are in
+# shared-test-fixtures/h6_tool_scenarios.json (test_h6_shared_scenarios.py).
 
 GRANT_RIGHTS = {"op": "create", "path": "state/auth/users/{any}/rights/{...}"}
 GRANT_ROLES = {"op": "create", "path": "state/auth/users/{any}/roles/{...}"}
@@ -272,6 +274,68 @@ async def test_tool_of_creator_who_lost_the_right_cannot_grant(space, state, own
     state.set_json(f"auth/users/{uid(bob)}/rights/chat", CHAT_WRITE, tool, as_tool=True)
     with pytest.raises(UnauthorizedWriteError, match="capability grant"):
         await call(space.sync_state())
+
+
+@both_classes
+async def test_tool_registration_by_a_tool_rejected(space, state, owner, cls):
+    """A tool can't register or re-register a tool; its rights writes for tools are ordinary grants."""
+    alice, tool, inner, other = generate_keypair(), generate_keypair(), generate_keypair(), generate_keypair()
+    write_tools = {"op": "write", "path": "state/auth/tools/{...}"}
+    state.register(owner, alice, {"tools": write_tools, "grant": GRANT_RIGHTS, "chat": CHAT_WRITE})
+    state.set_json(f"auth/tools/{tid(tool)}", {"tool_id": tid(tool)}, alice)
+    state.set_json(f"auth/tools/{tid(tool)}/rights/mk", write_tools, alice)
+    state.set_json(f"auth/tools/{tid(other)}", {"tool_id": tid(other)}, alice)
+    # Rights for a user-made tool, within the creator's rights: accepted
+    state.set_json(f"auth/tools/{tid(other)}/rights/chat", CHAT_WRITE, tool, as_tool=True)
+    await call(space.sync_state())
+    for path in (f"auth/tools/{tid(inner)}", f"auth/tools/{tid(other)}", f"auth/tools/{tid(tool)}"):
+        state.set_json(path, {"tool_id": path.rsplit("/", 1)[1]}, tool, as_tool=True)
+        with pytest.raises(UnauthorizedWriteError, match="sent by a user"):
+            await call(space.sync_state())
+        state.messages.pop()
+
+
+@both_classes
+async def test_tool_actions_bounded_by_creator(space, state, owner, cls):
+    """A tool's message needs the right in both its own and its creator's rights."""
+    alice, tool = generate_keypair(), generate_keypair()
+    state.register(owner, alice, {"tools": MAKE_TOOLS})
+    state.set_json(f"auth/tools/{tid(tool)}", {"tool_id": tid(tool)}, alice)
+    state.set_json(f"auth/tools/{tid(tool)}/rights/chat", CHAT_WRITE, owner)
+    replay = await call(space.sync_state())
+    msg = chat_msg(owner.to_space_id(), tool, ts=10_000)
+    msg.sender = tid(tool)
+    assert not authz.message_allowed(replay.view(), owner.to_space_id(), msg)
+    state.set_json(f"auth/users/{uid(alice)}/rights/chat", CHAT_WRITE, owner)
+    replay = await call(space.sync_state())
+    assert authz.message_allowed(replay.view(), owner.to_space_id(), msg)
+    # Cascade: Alice is removed, and the tool loses the right with her
+    state.add(f"auth/users/{uid(alice)}", b"", owner)
+    replay = await call(space.sync_state())
+    assert not authz.message_allowed(replay.view(), owner.to_space_id(), msg)
+
+
+def test_tool_registered_by_a_tool_has_no_rights(owner):
+    """A tool-made registration present anyway (an honest server never accepts one) gives nothing."""
+    from .test_h6_shared_scenarios import DictView
+
+    alice, maker, inner = generate_keypair(), generate_keypair(), generate_keypair()
+    space_id = owner.to_space_id()
+    view = DictView()
+    for path, value, sender in (
+        (f"auth/users/{uid(alice)}", {"user_id": uid(alice)}, uid(owner)),
+        (f"auth/users/{uid(alice)}/rights/chat", CHAT_WRITE, uid(owner)),
+        (f"auth/tools/{tid(maker)}", {"tool_id": tid(maker)}, uid(alice)),
+        (f"auth/tools/{tid(inner)}", {"tool_id": tid(inner)}, tid(maker)),
+        (f"auth/tools/{tid(inner)}/rights/chat", CHAT_WRITE, uid(alice)),
+        (f"auth/tools/{tid(maker)}/rights/chat", CHAT_WRITE, uid(alice)),
+    ):
+        view.entries[path] = make_msg(space_id, "state", path, None, json.dumps(value).encode(), owner, ts=1)
+        view.entries[path].sender = sender
+    assert authz.tool_creator(view, space_id, tid(inner)) is None
+    assert not authz.check_permission(view, space_id, tid(inner), "create", "topics/chat/messages/", 2)
+    assert authz.tool_creator(view, space_id, tid(maker)) == uid(alice)
+    assert authz.check_permission(view, space_id, tid(maker), "create", "topics/chat/messages/", 2)
 
 
 @both_classes

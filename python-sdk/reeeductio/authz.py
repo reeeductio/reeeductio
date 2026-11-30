@@ -102,6 +102,13 @@ def _is_tool(member_id: str) -> bool:
         return False
 
 
+def _is_user(member_id: str) -> bool:
+    try:
+        return get_identifier_type(member_id) == "USER"
+    except Exception:
+        return False
+
+
 def _registration_path(member_id: str) -> str:
     return f"auth/tools/{member_id}" if _is_tool(member_id) else f"auth/users/{member_id}"
 
@@ -290,14 +297,79 @@ def check_permission(
 ) -> bool:
     """Whether member_id may perform operation on resource_path, as of view and at_time."""
     if _is_tool(member_id):
-        caps = _tool_caps(view, space_id, member_id)
-    else:
-        if is_admin(space_id, member_id):
-            return True
-        caps = _user_caps(view, space_id, member_id) + _role_caps(view, space_id, member_id, at_time)
+        return _tool_permission(view, space_id, member_id, operation, resource_path, at_time, owner_unknown_ok)
+    if is_admin(space_id, member_id):
+        return True
+    caps = _user_caps(view, space_id, member_id) + _role_caps(view, space_id, member_id, at_time)
     return any(
         _cap_with_ownership(view, cap, operation, resource_path, member_id, owner_unknown_ok) for cap in caps
     )
+
+
+# ------------------------------------------------------------------
+# Tools borrow their creator's capabilities (AUDIT_2026_11 H6)
+#
+# The whole tool rule is these three functions (backend: the methods of the
+# same names in backend/authorization.py; TS: authz.ts):
+# - invalid_tool_registration: on write, a tool registration must be sent by a user;
+# - tool_creator: creator(T), valid only if a currently trusted user, else None
+#   (the tool is dead);
+# - _tool_permission: E(T) = R(T) ∩ R(creator(T)), for every action a tool takes.
+# Grants by a tool are also checked against the creator (_capability_grant_ok,
+# _role_grant_ok).
+# ------------------------------------------------------------------
+
+
+def tool_creator(view: StateView, space_id: str, tool_id: str) -> str | None:
+    """
+    The sender of the tool's registration in force (auth/tools/{tool_id}), if
+    that sender is a user (U-prefixed) who is still trusted; else None, and
+    the tool has no rights. Writes of such a registration are rejected
+    (invalid_tool_registration); this fails closed for any that got into the
+    state anyway. So there are no chains of tools.
+    """
+    entry = view.get(f"auth/tools/{tool_id}")
+    if entry is None or not entry.sender or not _is_user(entry.sender):
+        return None
+    if not is_trusted(view, space_id, entry.sender):
+        return None
+    return entry.sender
+
+
+def invalid_tool_registration(sender: str, state_path: str, data: str) -> bool:
+    """
+    True for a write that registers a tool (sets auth/tools/{id} itself, create
+    or modify) when the sender isn't a user. Deletes, and other paths under
+    auth/tools/, are left to the ordinary checks.
+    """
+    parts = state_path.strip("/").split("/")
+    is_registration = len(parts) == 3 and parts[0] == "auth" and parts[1] == "tools"
+    return is_registration and data != "" and not _is_user(sender)
+
+
+def _tool_permission(
+    view: StateView,
+    space_id: str,
+    tool_id: str,
+    operation: str,
+    resource_path: str,
+    at_time: int,
+    owner_unknown_ok: bool,
+) -> bool:
+    """
+    The tool's own capabilities must allow the action (wildcards resolved
+    against the tool) AND its creator must be allowed to do it themselves
+    (wildcards resolved against the creator, on whose behalf it acts).
+    """
+    creator = tool_creator(view, space_id, tool_id)
+    if creator is None:
+        return False
+    if not any(
+        _cap_with_ownership(view, cap, operation, resource_path, tool_id, owner_unknown_ok)
+        for cap in _tool_caps(view, space_id, tool_id)
+    ):
+        return False
+    return check_permission(view, space_id, creator, operation, resource_path, at_time, owner_unknown_ok)
 
 
 # ------------------------------------------------------------------
@@ -356,24 +428,7 @@ def _is_role_grant_path(path: str) -> bool:
     return len(parts) >= 5 and parts[0] == "auth" and parts[1] == "users" and parts[3] == "roles"
 
 
-def _trusted_tool_creator(view: StateView, space_id: str, tool_id: str, seen: frozenset[str]) -> str | None:
-    """
-    The sender of the tool's registration in force (auth/tools/{tool_id}), if
-    still trusted; None if there's none, it was removed, or tools form a cycle.
-    """
-    if tool_id in seen:
-        return None
-    entry = view.get(f"auth/tools/{tool_id}")
-    if entry is None or not entry.sender:
-        return None
-    if not is_trusted(view, space_id, entry.sender):
-        return None
-    return entry.sender
-
-
-def _capability_grant_ok(
-    view: StateView, space_id: str, path: str, cap: dict, granted_by: str, seen: frozenset[str] = frozenset()
-) -> bool:
+def _capability_grant_ok(view: StateView, space_id: str, path: str, cap: dict, granted_by: str) -> bool:
     if not is_valid_capability(cap):
         return False
     if len(path.strip("/").split("/")) < 3:
@@ -381,21 +436,19 @@ def _capability_grant_ok(
     if is_admin(space_id, granted_by):
         return True
     if _is_tool(granted_by):
-        # A tool needs permission on the path (checked separately) and may only
-        # grant what its creator could grant now (AUDIT_2026_11 H6)
-        creator = _trusted_tool_creator(view, space_id, granted_by, seen)
+        # A tool needs permission on the path from E(T) (checked separately)
+        # and may only grant what its creator could grant now (H6)
+        creator = tool_creator(view, space_id, granted_by)
         if creator is None:
             return False
-        return _capability_grant_ok(view, space_id, path, cap, creator, seen | {granted_by})
+        return _capability_grant_ok(view, space_id, path, cap, creator)
     granter_caps = _user_caps(view, space_id, granted_by)
     if not any(capability_grants(c, "create", "state/auth/users/{any}/rights/", granted_by) for c in granter_caps):
         return False
     return _has_superset(granter_caps, [cap])
 
 
-def _role_grant_ok(
-    view: StateView, space_id: str, path: str, granted_by: str, at_time: int, seen: frozenset[str] = frozenset()
-) -> bool:
+def _role_grant_ok(view: StateView, space_id: str, path: str, granted_by: str, at_time: int) -> bool:
     parts = path.strip("/").split("/")
     if len(parts) < 5:
         return False
@@ -403,12 +456,13 @@ def _role_grant_ok(
     if is_admin(space_id, granted_by):
         return True
     if _is_tool(granted_by):
-        # Limited by permission on the role path (checked separately) and by
-        # what its creator could grant now (H6); it needn't hold the role itself
-        creator = _trusted_tool_creator(view, space_id, granted_by, seen)
+        # Limited by permission on the role path from E(T) (checked
+        # separately) and by what its creator could grant now (H6); it
+        # needn't hold the role itself
+        creator = tool_creator(view, space_id, granted_by)
         if creator is None:
             return False
-        return _role_grant_ok(view, space_id, path, creator, at_time, seen | {granted_by})
+        return _role_grant_ok(view, space_id, path, creator, at_time)
     role_caps = _load_caps(view, f"auth/roles/{role_id}/rights/")
     if not role_caps:
         return True
@@ -443,6 +497,9 @@ def _state_write_rejection(view: StateView, space_id: str, msg: Message) -> str 
         return f"invalid state path {path!r}"
 
     parts = path.strip("/").split("/")
+    # A tool registration is valid only if a user sends it (H6)
+    if invalid_tool_registration(sender, path, data):
+        return f"tool registration {path} wasn't sent by a user"
     # Member creation and every other write alike: the signer must be trusted
     if not is_trusted(view, space_id, sender):
         return f"{sender} isn't a trusted member"

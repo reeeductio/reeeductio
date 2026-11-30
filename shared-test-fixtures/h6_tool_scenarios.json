@@ -1,0 +1,1359 @@
+{
+  "description": "Shared H6 scenarios: tools borrow their creator's capabilities, E(T) = R(T) ∩ R(creator(T)), and a tool registration is valid only if a user sends it. Run by backend/tests/test_h6_shared_scenarios.py, python-sdk/tests/test_h6_shared_scenarios.py and typescript-sdk/src/__tests__/h6SharedScenarios.test.ts, so the three implementations can't drift apart. See docs-internal/AUTHORIZATION.md (Tools) and AUDIT_2026_11.md (H6).",
+  "format": {
+    "principals": "name -> 'user' | 'tool'. 'owner' (the space admin, signing as its U id) always exists. '<name>' anywhere in a string is replaced by that principal's id.",
+    "steps": {
+      "user": "the owner registers user 'name' and writes its 'rights' ({cap_id: capability}); every write must be accepted",
+      "tool": "'by' registers tool 'name' and writes its 'rights'; every write must be accepted",
+      "state": "'by' writes 'value' (JSON) at state 'path'; 'expect' is 'accept' or 'reject'",
+      "delete": "'by' deletes state 'path' (empty data); 'expect' as above",
+      "insert": "a correctly signed state message from 'by' that skips every authorization check, as if inserted straight into the database (the backend appends it to the store; clients add it to the state they check against)",
+      "message": "'by' posts to topic 'topic'; 'expect' as above",
+      "data": "'by' writes a data entry at 'path' (a new path each time); 'expect' as above",
+      "blob": "'by' uploads a blob: the backend runs a real upload, clients check create on blobs/{blob_id} (blobs aren't in the state chain)",
+      "check": "check_permission('who', 'op', 'resource') must equal 'expect' (true/false)"
+    }
+  },
+  "scenarios": [
+    {
+      "name": "tool_registrations_need_a_user_sender",
+      "description": "A tool can't register (or re-register) a tool; one registered by a tool anyway (e.g. inserted into the database) has no rights. Other writes by tools under auth/tools/ (tool rights) are ordinary writes within E(T), and rights a tool writes for a user-made tool are still capped by that tool's own creator.",
+      "principals": {
+        "alice": "user",
+        "bob": "user",
+        "t1": "tool",
+        "t2": "tool",
+        "t3": "tool"
+      },
+      "steps": [
+        {
+          "do": "user",
+          "name": "alice",
+          "rights": {
+            "tools": {
+              "op": "write",
+              "path": "state/auth/tools/{...}"
+            },
+            "grant": {
+              "op": "create",
+              "path": "state/auth/users/{any}/rights/{...}"
+            },
+            "chat": {
+              "op": "write",
+              "path": "topics/chat/{...}"
+            }
+          }
+        },
+        {
+          "do": "user",
+          "name": "bob",
+          "rights": {
+            "tools": {
+              "op": "create",
+              "path": "state/auth/tools/{...}"
+            }
+          }
+        },
+        {
+          "do": "tool",
+          "name": "t1",
+          "by": "alice",
+          "rights": {
+            "tools": {
+              "op": "write",
+              "path": "state/auth/tools/{...}"
+            },
+            "chat": {
+              "op": "write",
+              "path": "topics/chat/{...}"
+            }
+          }
+        },
+        {
+          "do": "message",
+          "by": "t1",
+          "topic": "chat",
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "t1",
+          "path": "auth/tools/<t2>",
+          "value": {
+            "tool_id": "<t2>"
+          },
+          "expect": "reject"
+        },
+        {
+          "do": "insert",
+          "by": "t1",
+          "path": "auth/tools/<t2>",
+          "value": {
+            "tool_id": "<t2>"
+          }
+        },
+        {
+          "do": "state",
+          "by": "alice",
+          "path": "auth/tools/<t2>/rights/chat",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "t1",
+          "path": "auth/tools/<t2>/rights/more",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "check",
+          "who": "t2",
+          "op": "create",
+          "resource": "topics/chat/messages/",
+          "expect": false
+        },
+        {
+          "do": "message",
+          "by": "t2",
+          "topic": "chat",
+          "expect": "reject"
+        },
+        {
+          "do": "tool",
+          "name": "t3",
+          "by": "bob",
+          "rights": {}
+        },
+        {
+          "do": "state",
+          "by": "t1",
+          "path": "auth/tools/<t3>/rights/chat",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "t1",
+          "path": "auth/tools/<t3>/rights/god",
+          "value": {
+            "op": "write",
+            "path": "{...}"
+          },
+          "expect": "reject"
+        },
+        {
+          "do": "message",
+          "by": "t3",
+          "topic": "chat",
+          "expect": "reject"
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/users/<bob>/rights/chat",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "message",
+          "by": "t3",
+          "topic": "chat",
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "t1",
+          "path": "auth/tools/<t3>",
+          "value": {
+            "tool_id": "<t3>"
+          },
+          "expect": "reject"
+        },
+        {
+          "do": "message",
+          "by": "t3",
+          "topic": "chat",
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "t1",
+          "path": "auth/tools/<t1>",
+          "value": {
+            "tool_id": "<t1>"
+          },
+          "expect": "reject"
+        },
+        {
+          "do": "message",
+          "by": "t1",
+          "topic": "chat",
+          "expect": "accept"
+        }
+      ]
+    },
+    {
+      "name": "tool_registration_sent_by_owner_space_key_is_fine",
+      "principals": {
+        "t": "tool"
+      },
+      "steps": [
+        {
+          "do": "tool",
+          "name": "t",
+          "by": "owner",
+          "rights": {
+            "chat": {
+              "op": "write",
+              "path": "topics/chat/{...}"
+            }
+          }
+        },
+        {
+          "do": "message",
+          "by": "t",
+          "topic": "chat",
+          "expect": "accept"
+        }
+      ]
+    },
+    {
+      "name": "intersection_topic_message",
+      "principals": {
+        "alice": "user",
+        "t": "tool",
+        "u": "tool"
+      },
+      "steps": [
+        {
+          "do": "user",
+          "name": "alice",
+          "rights": {
+            "tools": {
+              "op": "create",
+              "path": "state/auth/tools/{...}"
+            }
+          }
+        },
+        {
+          "do": "tool",
+          "name": "t",
+          "by": "alice",
+          "rights": {}
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/tools/<t>/rights/chat",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "check",
+          "who": "t",
+          "op": "create",
+          "resource": "topics/chat/messages/",
+          "expect": false
+        },
+        {
+          "do": "message",
+          "by": "t",
+          "topic": "chat",
+          "expect": "reject"
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/users/<alice>/rights/chat",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "message",
+          "by": "t",
+          "topic": "chat",
+          "expect": "accept"
+        },
+        {
+          "do": "check",
+          "who": "t",
+          "op": "read",
+          "resource": "topics/chat/messages/",
+          "expect": true
+        },
+        {
+          "do": "tool",
+          "name": "u",
+          "by": "alice",
+          "rights": {}
+        },
+        {
+          "do": "message",
+          "by": "u",
+          "topic": "chat",
+          "expect": "reject"
+        },
+        {
+          "do": "check",
+          "who": "u",
+          "op": "read",
+          "resource": "topics/chat/messages/",
+          "expect": false
+        }
+      ]
+    },
+    {
+      "name": "intersection_data_write",
+      "principals": {
+        "alice": "user",
+        "t": "tool",
+        "u": "tool"
+      },
+      "steps": [
+        {
+          "do": "user",
+          "name": "alice",
+          "rights": {
+            "tools": {
+              "op": "create",
+              "path": "state/auth/tools/{...}"
+            }
+          }
+        },
+        {
+          "do": "tool",
+          "name": "t",
+          "by": "alice",
+          "rights": {}
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/tools/<t>/rights/notes",
+          "value": {
+            "op": "write",
+            "path": "data/notes/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "data",
+          "by": "t",
+          "path": "notes/one",
+          "expect": "reject"
+        },
+        {
+          "do": "check",
+          "who": "t",
+          "op": "read",
+          "resource": "data/notes/one",
+          "expect": false
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/users/<alice>/rights/notes",
+          "value": {
+            "op": "write",
+            "path": "data/notes/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "data",
+          "by": "t",
+          "path": "notes/two",
+          "expect": "accept"
+        },
+        {
+          "do": "check",
+          "who": "t",
+          "op": "read",
+          "resource": "data/notes/two",
+          "expect": true
+        },
+        {
+          "do": "tool",
+          "name": "u",
+          "by": "alice",
+          "rights": {}
+        },
+        {
+          "do": "data",
+          "by": "u",
+          "path": "notes/three",
+          "expect": "reject"
+        }
+      ]
+    },
+    {
+      "name": "intersection_blob_upload",
+      "principals": {
+        "alice": "user",
+        "t": "tool",
+        "u": "tool"
+      },
+      "steps": [
+        {
+          "do": "user",
+          "name": "alice",
+          "rights": {
+            "tools": {
+              "op": "create",
+              "path": "state/auth/tools/{...}"
+            }
+          }
+        },
+        {
+          "do": "tool",
+          "name": "t",
+          "by": "alice",
+          "rights": {}
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/tools/<t>/rights/blobs",
+          "value": {
+            "op": "create",
+            "path": "blobs/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "blob",
+          "by": "t",
+          "expect": "reject"
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/users/<alice>/rights/blobs",
+          "value": {
+            "op": "create",
+            "path": "blobs/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "blob",
+          "by": "t",
+          "expect": "accept"
+        },
+        {
+          "do": "tool",
+          "name": "u",
+          "by": "alice",
+          "rights": {}
+        },
+        {
+          "do": "blob",
+          "by": "u",
+          "expect": "reject"
+        }
+      ]
+    },
+    {
+      "name": "self_and_other_resolve_per_principal",
+      "principals": {
+        "alice": "user",
+        "bob": "user",
+        "t": "tool",
+        "u": "tool"
+      },
+      "steps": [
+        {
+          "do": "user",
+          "name": "alice",
+          "rights": {
+            "tools": {
+              "op": "create",
+              "path": "state/auth/tools/{...}"
+            },
+            "grant": {
+              "op": "create",
+              "path": "state/auth/users/{any}/rights/{...}"
+            },
+            "own": {
+              "op": "write",
+              "path": "state/profiles/{self}"
+            }
+          }
+        },
+        {
+          "do": "user",
+          "name": "bob",
+          "rights": {}
+        },
+        {
+          "do": "tool",
+          "name": "t",
+          "by": "alice",
+          "rights": {
+            "own": {
+              "op": "write",
+              "path": "state/profiles/{self}"
+            }
+          }
+        },
+        {
+          "do": "check",
+          "who": "alice",
+          "op": "create",
+          "resource": "state/profiles/<alice>",
+          "expect": true
+        },
+        {
+          "do": "state",
+          "by": "t",
+          "path": "profiles/<t>",
+          "value": 1,
+          "expect": "reject"
+        },
+        {
+          "do": "state",
+          "by": "t",
+          "path": "profiles/<alice>",
+          "value": 1,
+          "expect": "reject"
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/users/<alice>/rights/others",
+          "value": {
+            "op": "write",
+            "path": "state/profiles/{other}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "t",
+          "path": "profiles/<t>",
+          "value": 1,
+          "expect": "accept"
+        },
+        {
+          "do": "tool",
+          "name": "u",
+          "by": "alice",
+          "rights": {}
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/tools/<u>/rights/any",
+          "value": {
+            "op": "write",
+            "path": "state/profiles/{any}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "u",
+          "path": "profiles/<bob>",
+          "value": 1,
+          "expect": "accept"
+        },
+        {
+          "do": "delete",
+          "by": "owner",
+          "path": "auth/users/<alice>/rights/own",
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "u",
+          "path": "profiles/<alice>",
+          "value": 1,
+          "expect": "reject"
+        },
+        {
+          "do": "check",
+          "who": "u",
+          "op": "create",
+          "resource": "state/profiles/<u>",
+          "expect": true
+        }
+      ]
+    },
+    {
+      "name": "grants_within_creator_rights",
+      "principals": {
+        "alice": "user",
+        "bob": "user",
+        "t": "tool"
+      },
+      "steps": [
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/roles/chatter/rights/chat",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/roles/boss/rights/all",
+          "value": {
+            "op": "write",
+            "path": "{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "user",
+          "name": "alice",
+          "rights": {
+            "tools": {
+              "op": "create",
+              "path": "state/auth/tools/{...}"
+            },
+            "grant": {
+              "op": "create",
+              "path": "state/auth/users/{any}/rights/{...}"
+            },
+            "roles": {
+              "op": "create",
+              "path": "state/auth/users/{any}/roles/{...}"
+            },
+            "chat": {
+              "op": "write",
+              "path": "topics/chat/{...}"
+            }
+          }
+        },
+        {
+          "do": "user",
+          "name": "bob",
+          "rights": {}
+        },
+        {
+          "do": "tool",
+          "name": "t",
+          "by": "alice",
+          "rights": {
+            "grant": {
+              "op": "create",
+              "path": "state/auth/users/{any}/rights/{...}"
+            },
+            "roles": {
+              "op": "create",
+              "path": "state/auth/users/{any}/roles/{...}"
+            }
+          }
+        },
+        {
+          "do": "state",
+          "by": "t",
+          "path": "auth/users/<bob>/rights/chat",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "t",
+          "path": "auth/users/<bob>/rights/god",
+          "value": {
+            "op": "write",
+            "path": "{...}"
+          },
+          "expect": "reject"
+        },
+        {
+          "do": "state",
+          "by": "t",
+          "path": "auth/users/<alice>/rights/god",
+          "value": {
+            "op": "write",
+            "path": "{...}"
+          },
+          "expect": "reject"
+        },
+        {
+          "do": "state",
+          "by": "t",
+          "path": "auth/users/<bob>/roles/chatter",
+          "value": {
+            "user_id": "<bob>",
+            "role_id": "chatter"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "t",
+          "path": "auth/users/<bob>/roles/boss",
+          "value": {
+            "user_id": "<bob>",
+            "role_id": "boss"
+          },
+          "expect": "reject"
+        },
+        {
+          "do": "state",
+          "by": "t",
+          "path": "auth/users/<alice>/roles/boss",
+          "value": {
+            "user_id": "<alice>",
+            "role_id": "boss"
+          },
+          "expect": "reject"
+        },
+        {
+          "do": "check",
+          "who": "bob",
+          "op": "create",
+          "resource": "topics/chat/messages/",
+          "expect": true
+        },
+        {
+          "do": "check",
+          "who": "alice",
+          "op": "write",
+          "resource": "state/auth/roles/admin",
+          "expect": false
+        }
+      ]
+    },
+    {
+      "name": "cascade_creator_removed",
+      "principals": {
+        "alice": "user",
+        "bob": "user",
+        "t": "tool"
+      },
+      "steps": [
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/roles/chatter/rights/chat",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "user",
+          "name": "alice",
+          "rights": {
+            "tools": {
+              "op": "create",
+              "path": "state/auth/tools/{...}"
+            },
+            "grant": {
+              "op": "create",
+              "path": "state/auth/users/{any}/rights/{...}"
+            },
+            "roles": {
+              "op": "create",
+              "path": "state/auth/users/{any}/roles/{...}"
+            },
+            "chat": {
+              "op": "write",
+              "path": "topics/chat/{...}"
+            },
+            "notes": {
+              "op": "write",
+              "path": "data/notes/{...}"
+            }
+          }
+        },
+        {
+          "do": "user",
+          "name": "bob",
+          "rights": {}
+        },
+        {
+          "do": "tool",
+          "name": "t",
+          "by": "alice",
+          "rights": {
+            "grant": {
+              "op": "create",
+              "path": "state/auth/users/{any}/rights/{...}"
+            },
+            "roles": {
+              "op": "create",
+              "path": "state/auth/users/{any}/roles/{...}"
+            },
+            "chat": {
+              "op": "write",
+              "path": "topics/chat/{...}"
+            },
+            "notes": {
+              "op": "write",
+              "path": "data/notes/{...}"
+            }
+          }
+        },
+        {
+          "do": "message",
+          "by": "t",
+          "topic": "chat",
+          "expect": "accept"
+        },
+        {
+          "do": "data",
+          "by": "t",
+          "path": "notes/before",
+          "expect": "accept"
+        },
+        {
+          "do": "delete",
+          "by": "owner",
+          "path": "auth/users/<alice>",
+          "expect": "accept"
+        },
+        {
+          "do": "message",
+          "by": "t",
+          "topic": "chat",
+          "expect": "reject"
+        },
+        {
+          "do": "data",
+          "by": "t",
+          "path": "notes/after",
+          "expect": "reject"
+        },
+        {
+          "do": "check",
+          "who": "t",
+          "op": "read",
+          "resource": "topics/chat/messages/",
+          "expect": false
+        },
+        {
+          "do": "state",
+          "by": "t",
+          "path": "auth/users/<bob>/rights/chat",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "reject"
+        },
+        {
+          "do": "state",
+          "by": "t",
+          "path": "auth/users/<bob>/roles/chatter",
+          "value": {
+            "user_id": "<bob>",
+            "role_id": "chatter"
+          },
+          "expect": "reject"
+        },
+        {
+          "do": "check",
+          "who": "bob",
+          "op": "create",
+          "resource": "topics/chat/messages/",
+          "expect": false
+        }
+      ]
+    },
+    {
+      "name": "cascade_creator_loses_right",
+      "principals": {
+        "alice": "user",
+        "bob": "user",
+        "t": "tool"
+      },
+      "steps": [
+        {
+          "do": "user",
+          "name": "alice",
+          "rights": {
+            "tools": {
+              "op": "create",
+              "path": "state/auth/tools/{...}"
+            },
+            "grant": {
+              "op": "create",
+              "path": "state/auth/users/{any}/rights/{...}"
+            },
+            "chat": {
+              "op": "write",
+              "path": "topics/chat/{...}"
+            }
+          }
+        },
+        {
+          "do": "user",
+          "name": "bob",
+          "rights": {}
+        },
+        {
+          "do": "tool",
+          "name": "t",
+          "by": "alice",
+          "rights": {
+            "grant": {
+              "op": "create",
+              "path": "state/auth/users/{any}/rights/{...}"
+            },
+            "chat": {
+              "op": "write",
+              "path": "topics/chat/{...}"
+            }
+          }
+        },
+        {
+          "do": "message",
+          "by": "t",
+          "topic": "chat",
+          "expect": "accept"
+        },
+        {
+          "do": "delete",
+          "by": "owner",
+          "path": "auth/users/<alice>/rights/chat",
+          "expect": "accept"
+        },
+        {
+          "do": "message",
+          "by": "t",
+          "topic": "chat",
+          "expect": "reject"
+        },
+        {
+          "do": "state",
+          "by": "t",
+          "path": "auth/users/<bob>/rights/chat",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "reject"
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/users/<alice>/rights/chat",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "message",
+          "by": "t",
+          "topic": "chat",
+          "expect": "accept"
+        }
+      ]
+    },
+    {
+      "name": "cascade_creator_loses_role",
+      "principals": {
+        "alice": "user",
+        "t": "tool"
+      },
+      "steps": [
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/roles/chatter/rights/chat",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "user",
+          "name": "alice",
+          "rights": {
+            "tools": {
+              "op": "create",
+              "path": "state/auth/tools/{...}"
+            },
+            "grant": {
+              "op": "create",
+              "path": "state/auth/users/{any}/rights/{...}"
+            }
+          }
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/users/<alice>/roles/chatter",
+          "value": {
+            "user_id": "<alice>",
+            "role_id": "chatter"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "tool",
+          "name": "t",
+          "by": "alice",
+          "rights": {}
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/tools/<t>/rights/chat",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "message",
+          "by": "t",
+          "topic": "chat",
+          "expect": "accept"
+        },
+        {
+          "do": "delete",
+          "by": "owner",
+          "path": "auth/users/<alice>/roles/chatter",
+          "expect": "accept"
+        },
+        {
+          "do": "message",
+          "by": "t",
+          "topic": "chat",
+          "expect": "reject"
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/users/<alice>/roles/chatter",
+          "value": {
+            "user_id": "<alice>",
+            "role_id": "chatter",
+            "expires_at": 1
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "message",
+          "by": "t",
+          "topic": "chat",
+          "expect": "reject"
+        },
+        {
+          "do": "check",
+          "who": "t",
+          "op": "read",
+          "resource": "topics/chat/messages/",
+          "expect": false
+        }
+      ]
+    },
+    {
+      "name": "invitation_made_by_admin",
+      "principals": {
+        "inv": "tool",
+        "carol": "user"
+      },
+      "steps": [
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/roles/user/rights/chat",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "tool",
+          "name": "inv",
+          "by": "owner",
+          "rights": {
+            "add": {
+              "op": "create",
+              "path": "state/auth/users/{any}"
+            },
+            "role": {
+              "op": "create",
+              "path": "state/auth/users/{any}/roles/user"
+            }
+          }
+        },
+        {
+          "do": "state",
+          "by": "inv",
+          "path": "auth/users/<carol>",
+          "value": {
+            "user_id": "<carol>"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "inv",
+          "path": "auth/users/<carol>/roles/user",
+          "value": {
+            "user_id": "<carol>",
+            "role_id": "user"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "inv",
+          "path": "auth/users/<carol>/roles/admin",
+          "value": {
+            "user_id": "<carol>",
+            "role_id": "admin"
+          },
+          "expect": "reject"
+        },
+        {
+          "do": "check",
+          "who": "carol",
+          "op": "create",
+          "resource": "topics/chat/messages/",
+          "expect": true
+        },
+        {
+          "do": "check",
+          "who": "inv",
+          "op": "create",
+          "resource": "topics/chat/messages/",
+          "expect": false
+        }
+      ]
+    },
+    {
+      "name": "invitation_made_by_user_with_user_role",
+      "description": "Alice holds the user role (whose rights she must hold to grant it) plus direct rights to make tools and grant (capability grants are checked against direct rights only). Same setup as the next scenario except for the role.",
+      "principals": {
+        "alice": "user",
+        "inv": "tool",
+        "carol": "user",
+        "erin": "user"
+      },
+      "steps": [
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/roles/user/rights/chat",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "user",
+          "name": "alice",
+          "rights": {
+            "tools": {
+              "op": "create",
+              "path": "state/auth/tools/{...}"
+            },
+            "grant": {
+              "op": "create",
+              "path": "state/auth/users/{any}/rights/{...}"
+            },
+            "add": {
+              "op": "create",
+              "path": "state/auth/users/{any}"
+            },
+            "roles": {
+              "op": "create",
+              "path": "state/auth/users/{any}/roles/{...}"
+            }
+          }
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/users/<alice>/roles/user",
+          "value": {
+            "user_id": "<alice>",
+            "role_id": "user"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "tool",
+          "name": "inv",
+          "by": "alice",
+          "rights": {
+            "add": {
+              "op": "create",
+              "path": "state/auth/users/{any}"
+            },
+            "role": {
+              "op": "create",
+              "path": "state/auth/users/{any}/roles/user"
+            }
+          }
+        },
+        {
+          "do": "state",
+          "by": "inv",
+          "path": "auth/users/<carol>",
+          "value": {
+            "user_id": "<carol>"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "inv",
+          "path": "auth/users/<carol>/roles/user",
+          "value": {
+            "user_id": "<carol>",
+            "role_id": "user"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "check",
+          "who": "carol",
+          "op": "create",
+          "resource": "topics/chat/messages/",
+          "expect": true
+        },
+        {
+          "do": "delete",
+          "by": "owner",
+          "path": "auth/users/<alice>/roles/user",
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "inv",
+          "path": "auth/users/<erin>",
+          "value": {
+            "user_id": "<erin>"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "inv",
+          "path": "auth/users/<erin>/roles/user",
+          "value": {
+            "user_id": "<erin>",
+            "role_id": "user"
+          },
+          "expect": "reject"
+        }
+      ]
+    },
+    {
+      "name": "invitation_made_by_user_who_cannot_grant_user",
+      "principals": {
+        "dave": "user",
+        "inv": "tool",
+        "carol": "user"
+      },
+      "steps": [
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/roles/user/rights/chat",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "user",
+          "name": "dave",
+          "rights": {
+            "tools": {
+              "op": "create",
+              "path": "state/auth/tools/{...}"
+            },
+            "grant": {
+              "op": "create",
+              "path": "state/auth/users/{any}/rights/{...}"
+            },
+            "add": {
+              "op": "create",
+              "path": "state/auth/users/{any}"
+            },
+            "roles": {
+              "op": "create",
+              "path": "state/auth/users/{any}/roles/{...}"
+            }
+          }
+        },
+        {
+          "do": "tool",
+          "name": "inv",
+          "by": "dave",
+          "rights": {
+            "add": {
+              "op": "create",
+              "path": "state/auth/users/{any}"
+            },
+            "role": {
+              "op": "create",
+              "path": "state/auth/users/{any}/roles/user"
+            }
+          }
+        },
+        {
+          "do": "state",
+          "by": "inv",
+          "path": "auth/users/<carol>",
+          "value": {
+            "user_id": "<carol>"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "inv",
+          "path": "auth/users/<carol>/roles/user",
+          "value": {
+            "user_id": "<carol>",
+            "role_id": "user"
+          },
+          "expect": "reject"
+        },
+        {
+          "do": "check",
+          "who": "carol",
+          "op": "create",
+          "resource": "topics/chat/messages/",
+          "expect": false
+        }
+      ]
+    }
+  ]
+}

@@ -277,6 +277,9 @@ def firestore_space(firestore_emulator, unique_admin_keypair):
 @pytest.mark.parametrize("name", [
     "test_h5_latest_per_path_after_delete",
     "test_h6_tool_of_removed_creator_cannot_grant",
+    "test_h6_tool_registrations_need_a_user_sender",
+    "test_h6_tool_registered_by_a_tool_has_no_rights",
+    "test_h6_tool_of_creator_who_lost_a_right_or_role",
     "test_tool_cannot_launder_rights_its_creator_lacks",
     "test_unauthorized_tool_write_does_not_touch_usage_counter",
     "test_h9_unauthorized_create_does_not_reset_counter",
@@ -292,3 +295,17 @@ def test_audit_space_tests_on_firestore(firestore_space, name, monkeypatch):
         test(space, admin, monkeypatch)
     else:
         test(space, admin)
+
+
+def _h6_scenarios():
+    from .test_h6_shared_scenarios import SCENARIOS
+    return SCENARIOS
+
+
+@pytest.mark.parametrize("scenario", _h6_scenarios(), ids=[s["name"] for s in _h6_scenarios()])
+def test_h6_shared_scenarios_on_firestore(firestore_space, scenario, tmp_path):
+    """The shared H6 scenarios (shared-test-fixtures/h6_tool_scenarios.json) on Firestore stores."""
+    from filesystem_blob_store import FilesystemBlobStore
+    from .test_h6_shared_scenarios import run_scenario
+    space, admin = firestore_space
+    run_scenario(space, admin, scenario, FilesystemBlobStore(str(tmp_path)))

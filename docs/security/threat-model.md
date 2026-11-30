@@ -35,8 +35,10 @@ A server that follows the protocol correctly but reads everything it can.
 
 ### Privilege escalation through tool creation
 
-- A tool cannot be granted capabilities its creator doesn't have. The server enforces that the grantor's permissions are a superset of what they are granting.
-- Once created and granted powers, a tool *can* grant capabilities and roles that it itself does not have. Be very careful when creating tools and when sharing their private keys.
+- Only users can create tools. A tool registration sent by anything other than a user is rejected, and if one is present anyway it gives the tool no rights.
+- A tool acts on its creator's behalf with a subset of the creator's powers. Everything it does, including any grants it makes, must be allowed both by its own capabilities and by its creator's current rights. So no tool can ever do more than the user who created it.
+- If the creator loses a right or is removed, their tools lose it too, immediately.
+- A tool can still grant capabilities and roles that it doesn't hold itself, as long as its creator could grant them. That is how invitation tools work. Treat a tool's private key like a password for whatever its capabilities allow.
 
 ### Password interception (OPAQUE)
 

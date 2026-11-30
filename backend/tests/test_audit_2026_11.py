@@ -422,19 +422,24 @@ def test_h5_signatures_verified_once(unique_space, admin, monkeypatch):
 
 
 # ============================================================================
-# H6: a tool may only grant what its creator could grant
+# H6: tools borrow their creator's capabilities, E(T) = R(T) ∩ R(creator(T)),
+# and only users register tools. The cross-implementation cases are in
+# shared-test-fixtures/h6_tool_scenarios.json (test_h6_shared_scenarios.py);
+# these cover what only the backend can do.
 # ============================================================================
 
 GRANT_RIGHTS = {"op": "create", "path": "state/auth/users/{any}/rights/{...}"}
 GRANT_ROLES = {"op": "create", "path": "state/auth/users/{any}/roles/{...}"}
 MAKE_TOOLS = {"op": "create", "path": "state/auth/tools/{...}"}
+GRANT_TOOL_RIGHTS = {"op": "create", "path": "state/auth/tools/{any}/rights/{...}"}
+BLOBS_ALL = {"op": "write", "path": "blobs/{...}"}
 
 
-def user_made_tool(space, admin_kp, admin_token, tool_rights):
+def user_made_tool(space, admin_kp, admin_token, tool_rights, user_rights=None):
     """A user with tool-making and grant rights creates a tool and gives it rights they hold."""
     user = make_keypair()
     tool = make_keypair(tool=True)
-    add_user(space, admin_kp, admin_token, user,
+    add_user(space, admin_kp, admin_token, user, user_rights if user_rights is not None else
              {"tools": MAKE_TOOLS, "grant": GRANT_RIGHTS, "roles": GRANT_ROLES, "chat": CHAT_WRITE})
     token = authenticate_with_challenge(space, user["id"], user["private"])
     set_space_state(space, f"auth/tools/{tool['id']}", {"tool_id": tool["id"]}, token, user)
@@ -444,26 +449,132 @@ def user_made_tool(space, admin_kp, admin_token, tool_rights):
     return user, tool, tool_token
 
 
-def test_h6_tool_grant_within_creator_rights_allowed(unique_space, admin):
+def insert_signed_state(space, path, value, keypair):
+    """A correctly signed state message appended straight to the store, skipping every check."""
+    store, space_id = space.message_store, space.space_id
+    crypto = CryptoUtils()
+    data = CryptoUtils.base64_encode_object(value)
+    head = store.get_chain_head(space_id, "state")
+    prev_hash = head["message_hash"]
+    last_ts = store.get_message_by_hash(space_id, "state", prev_hash)["server_timestamp"]
+    message_hash = crypto.compute_message_hash(space_id, "state", path, prev_hash, data, keypair["id"])
+    signature = crypto.base64_encode(keypair["private"].sign(signatures.message_signing_input(message_hash)))
+    store.add_message(space_id, "state", message_hash, path, prev_hash, data, keypair["id"], signature,
+                      max(int(time.time() * 1000), last_ts + 1))
+
+
+def test_h6_tool_registrations_need_a_user_sender(unique_space, admin):
+    """A tool can't register or re-register a tool; its other auth/tools/ writes are ordinary, within E(T)."""
     admin_kp, admin_token = admin
-    user, tool, tool_token = user_made_tool(unique_space, admin_kp, admin_token, {"g": GRANT_RIGHTS})
-    bob = make_keypair()
-    add_user(unique_space, admin_kp, admin_token, bob, {})
-    set_space_state(unique_space, f"auth/users/{bob['id']}/rights/chat", CHAT_WRITE, tool_token, tool)
-    assert unique_space.check_permission(bob["id"], "create", "topics/chat/messages/")
+    user, maker, maker_token = user_made_tool(
+        unique_space, admin_kp, admin_token,
+        {"mk": {"op": "write", "path": "state/auth/tools/{...}"}, "g": GRANT_TOOL_RIGHTS, "c": CHAT_WRITE},
+        {"tools": {"op": "write", "path": "state/auth/tools/{...}"}, "grant": GRANT_RIGHTS, "chat": CHAT_WRITE})
+    inner = make_keypair(tool=True)
+    with pytest.raises(ValueError, match="sent by a user"):
+        set_space_state(unique_space, f"auth/tools/{inner['id']}", {"tool_id": inner["id"]}, maker_token, maker)
+    assert not unique_space.is_member(inner["id"])
+
+    # Re-registering a user-made tool (a modify) is rejected too, even with the rights for it
+    other = make_keypair(tool=True)
+    user_token = authenticate_with_challenge(unique_space, user["id"], user["private"])
+    set_space_state(unique_space, f"auth/tools/{other['id']}", {"tool_id": other["id"]}, user_token, user)
+    with pytest.raises(ValueError, match="sent by a user"):
+        set_space_state(unique_space, f"auth/tools/{other['id']}", {"tool_id": other["id"]}, maker_token, maker)
+    with pytest.raises(ValueError, match="sent by a user"):
+        set_space_state(unique_space, f"auth/tools/{maker['id']}", {"tool_id": maker["id"]}, maker_token, maker)
+
+    # Rights for a user-made tool are ordinary grants: allowed within the creator's rights
+    set_space_state(unique_space, f"auth/tools/{other['id']}/rights/chat", CHAT_WRITE, maker_token, maker)
+    with pytest.raises(ValueError, match="capability grant"):
+        set_space_state(unique_space, f"auth/tools/{other['id']}/rights/god", GOD, maker_token, maker)
+    other_token = authenticate_with_challenge(unique_space, other["id"], other["private"])
+    post_topic_message(unique_space, "chat", "alive", other_token, other)
 
 
-def test_h6_tool_role_grant_limited_to_creator_rights(unique_space, admin):
+def test_h6_tool_registered_by_a_tool_has_no_rights(unique_space, admin):
+    """A tool-made registration inserted straight into the database gives nothing either."""
+    admin_kp, admin_token = admin
+    user, maker, maker_token = user_made_tool(
+        unique_space, admin_kp, admin_token, {"mk": MAKE_TOOLS},
+        {"tools": MAKE_TOOLS, "grant": GRANT_RIGHTS, "tg": GRANT_TOOL_RIGHTS, "chat": CHAT_WRITE})
+    inner = make_keypair(tool=True)
+    insert_signed_state(unique_space, f"auth/tools/{inner['id']}", {"tool_id": inner["id"]}, maker)
+    user_token = authenticate_with_challenge(unique_space, user["id"], user["private"])
+    set_space_state(unique_space, f"auth/tools/{inner['id']}/rights/chat", CHAT_WRITE, user_token, user)
+    assert unique_space.authz.verify_chain_of_trust(unique_space.space_id, inner["id"])
+    assert unique_space.authz.tool_creator(unique_space.space_id, inner["id"]) is None
+    assert not unique_space.check_permission(inner["id"], "create", "topics/chat/messages/")
+    inner_token = authenticate_with_challenge(unique_space, inner["id"], inner["private"])
+    with pytest.raises(ValueError, match="permission"):
+        post_topic_message(unique_space, "chat", "hi", inner_token, inner)
+
+
+def test_h6_tool_actions_are_bounded_by_the_creator(unique_space, admin, temp_blob_dir):
+    """Topic, data and blob writes need the right in both the tool's and the creator's rights."""
+    from filesystem_blob_store import FilesystemBlobStore
+    unique_space.blob_store = unique_space.authz.blob_store = FilesystemBlobStore(temp_blob_dir)
+    admin_kp, admin_token = admin
+    user, tool, tool_token = user_made_tool(unique_space, admin_kp, admin_token, {},
+                                            {"tools": MAKE_TOOLS})
+    for cap_id, cap in (("c", CHAT_WRITE), ("d", DATA_NOTES_WRITE), ("b", BLOBS_ALL)):
+        set_space_state(unique_space, f"auth/tools/{tool['id']}/rights/{cap_id}", cap, admin_token, admin_kp)
+    blob = b"camera frame"
+    blob_id = CryptoUtils.compute_blob_id(blob)
+
+    with pytest.raises(ValueError, match="permission"):
+        post_topic_message(unique_space, "chat", "hi", tool_token, tool)
+    with pytest.raises(ValueError, match="permission"):
+        write_data(unique_space, "notes/a", {"a": 1}, tool_token, tool)
+    with pytest.raises(ValueError, match="permission"):
+        unique_space.upload_blob(tool["id"], tool_token, blob_id, blob)
+    with pytest.raises(ValueError, match="permission"):
+        unique_space.get_messages("chat", tool_token)
+
+    # Once the creator holds them, the tool may use them
+    for cap_id, cap in (("c", CHAT_WRITE), ("d", DATA_NOTES_WRITE), ("b", BLOBS_ALL)):
+        set_space_state(unique_space, f"auth/users/{user['id']}/rights/{cap_id}", cap, admin_token, admin_kp)
+    post_topic_message(unique_space, "chat", "hi", tool_token, tool)
+    write_data(unique_space, "notes/a", {"a": 1}, tool_token, tool)
+    unique_space.upload_blob(tool["id"], tool_token, blob_id, blob)
+    assert unique_space.download_blob(tool["id"], tool_token, blob_id) == blob
+    assert len(unique_space.get_messages("chat", tool_token)) == 1
+    assert unique_space.get_data("notes/a", tool_token)
+
+    # And the reverse: a right the creator has but the tool doesn't
+    set_space_state(unique_space, f"auth/users/{user['id']}/rights/other",
+                    {"op": "write", "path": "topics/other/{...}"}, admin_token, admin_kp)
+    with pytest.raises(ValueError, match="permission"):
+        post_topic_message(unique_space, "other", "hi", tool_token, tool)
+
+    # A tool with no blob capability can't touch blobs, though any user member can
+    bare = make_keypair(tool=True)
+    set_space_state(unique_space, f"auth/tools/{bare['id']}", {"tool_id": bare["id"]}, admin_token, admin_kp)
+    bare_token = authenticate_with_challenge(unique_space, bare["id"], bare["private"])
+    with pytest.raises(ValueError, match="permission"):
+        unique_space.download_blob(bare["id"], bare_token, blob_id)
+    with pytest.raises(ValueError, match="permission"):
+        unique_space.upload_blob(bare["id"], bare_token, blob_id, blob)
+
+    # Cascade: the creator loses blob rights, so the tool can't delete its blob
+    delete_space_state(unique_space, f"auth/users/{user['id']}/rights/b", admin_token, admin_kp)
+    with pytest.raises(ValueError, match="permission"):
+        unique_space.delete_blob(tool["id"], tool_token, blob_id)
+
+
+def test_h6_tool_grants_within_creator_rights(unique_space, admin):
     admin_kp, admin_token = admin
     set_space_state(unique_space, "auth/roles/chatter/rights/chat", CHAT_WRITE, admin_token, admin_kp)
     set_space_state(unique_space, "auth/roles/boss/rights/all", GOD, admin_token, admin_kp)
-    user, tool, tool_token = user_made_tool(unique_space, admin_kp, admin_token, {"g": GRANT_ROLES})
+    user, tool, tool_token = user_made_tool(unique_space, admin_kp, admin_token,
+                                            {"g": GRANT_RIGHTS, "r": GRANT_ROLES})
     bob = make_keypair()
     add_user(unique_space, admin_kp, admin_token, bob, {})
-
-    # The creator holds the chatter role's rights (the tool needn't)
+    set_space_state(unique_space, f"auth/users/{bob['id']}/rights/chat", CHAT_WRITE, tool_token, tool)
     set_space_state(unique_space, f"auth/users/{bob['id']}/roles/chatter",
                     {"user_id": bob["id"], "role_id": "chatter"}, tool_token, tool)
+    with pytest.raises(ValueError, match="capability grant"):
+        set_space_state(unique_space, f"auth/users/{bob['id']}/rights/god", GOD, tool_token, tool)
     with pytest.raises(ValueError, match="role grant"):
         set_space_state(unique_space, f"auth/users/{bob['id']}/roles/boss",
                         {"user_id": bob["id"], "role_id": "boss"}, tool_token, tool)
@@ -474,12 +585,15 @@ def test_h6_tool_of_removed_creator_cannot_grant(unique_space, admin):
     admin_kp, admin_token = admin
     set_space_state(unique_space, "auth/roles/chatter/rights/chat", CHAT_WRITE, admin_token, admin_kp)
     user, tool, tool_token = user_made_tool(unique_space, admin_kp, admin_token,
-                                            {"g": GRANT_RIGHTS, "r": GRANT_ROLES})
+                                            {"g": GRANT_RIGHTS, "r": GRANT_ROLES, "c": CHAT_WRITE})
     bob = make_keypair()
     add_user(unique_space, admin_kp, admin_token, bob, {})
+    post_topic_message(unique_space, "chat", "before", tool_token, tool)
     delete_space_state(unique_space, f"auth/users/{user['id']}", admin_token, admin_kp)
-    assert unique_space.is_member(tool["id"])  # Removal doesn't cascade
+    assert unique_space.is_member(tool["id"])  # The tool stays registered, but powerless
 
+    with pytest.raises(ValueError, match="permission"):
+        post_topic_message(unique_space, "chat", "after", tool_token, tool)
     with pytest.raises(ValueError, match="capability grant"):
         set_space_state(unique_space, f"auth/users/{bob['id']}/rights/chat", CHAT_WRITE, tool_token, tool)
     with pytest.raises(ValueError, match="role grant"):
@@ -488,32 +602,22 @@ def test_h6_tool_of_removed_creator_cannot_grant(unique_space, admin):
     assert not unique_space.check_permission(bob["id"], "create", "topics/chat/messages/")
 
 
-def test_h6_tool_of_creator_who_lost_the_right_cannot_grant(unique_space, admin):
+def test_h6_tool_of_creator_who_lost_a_right_or_role(unique_space, admin):
     admin_kp, admin_token = admin
-    user, tool, tool_token = user_made_tool(unique_space, admin_kp, admin_token, {"g": GRANT_RIGHTS})
+    set_space_state(unique_space, "auth/roles/chatter/rights/chat", CHAT_WRITE, admin_token, admin_kp)
+    user, tool, tool_token = user_made_tool(unique_space, admin_kp, admin_token, {"g": GRANT_RIGHTS, "c": CHAT_WRITE})
     bob = make_keypair()
     add_user(unique_space, admin_kp, admin_token, bob, {})
+    # The creator holds chat both directly and through a role
+    set_space_state(unique_space, f"auth/users/{user['id']}/roles/chatter",
+                    {"user_id": user["id"], "role_id": "chatter"}, admin_token, admin_kp)
     delete_space_state(unique_space, f"auth/users/{user['id']}/rights/chat", admin_token, admin_kp)
-    with pytest.raises(ValueError, match="capability grant"):
+    post_topic_message(unique_space, "chat", "via role", tool_token, tool)
+    with pytest.raises(ValueError, match="capability grant"):  # Grants need a direct right
         set_space_state(unique_space, f"auth/users/{bob['id']}/rights/chat", CHAT_WRITE, tool_token, tool)
-
-
-def test_h6_tool_made_by_tool_is_limited_by_the_chain(unique_space, admin):
-    """A tool created by a tool answers to the first tool's creator."""
-    admin_kp, admin_token = admin
-    user, maker, maker_token = user_made_tool(
-        unique_space, admin_kp, admin_token,
-        {"mk": MAKE_TOOLS, "g": {"op": "create", "path": "state/auth/tools/{any}/rights/{...}"},
-         "g2": GRANT_RIGHTS})
-    inner = make_keypair(tool=True)
-    set_space_state(unique_space, f"auth/tools/{inner['id']}", {"tool_id": inner["id"]}, maker_token, maker)
-    set_space_state(unique_space, f"auth/tools/{inner['id']}/rights/g", GRANT_RIGHTS, maker_token, maker)
-    inner_token = authenticate_with_challenge(unique_space, inner["id"], inner["private"])
-    with pytest.raises(ValueError, match="capability grant"):
-        set_space_state(unique_space, f"auth/users/{user['id']}/rights/god", GOD, inner_token, inner)
-    bob = make_keypair()
-    add_user(unique_space, admin_kp, admin_token, bob, {})
-    set_space_state(unique_space, f"auth/users/{bob['id']}/rights/chat", CHAT_WRITE, inner_token, inner)
+    delete_space_state(unique_space, f"auth/users/{user['id']}/roles/chatter", admin_token, admin_kp)
+    with pytest.raises(ValueError, match="permission"):
+        post_topic_message(unique_space, "chat", "no role", tool_token, tool)
 
 
 def test_h6_admin_made_invitation_tool_still_grants_roles(unique_space, admin):
@@ -531,6 +635,8 @@ def test_h6_admin_made_invitation_tool_still_grants_roles(unique_space, admin):
     set_space_state(unique_space, f"auth/users/{carol['id']}/roles/user",
                     {"user_id": carol["id"], "role_id": "user"}, tool_token, tool)
     assert unique_space.check_permission(carol["id"], "create", "topics/chat/messages/")
+    # The invitation itself can't use the rights it hands out
+    assert not unique_space.check_permission(tool["id"], "create", "topics/chat/messages/")
 
 
 # ============================================================================
