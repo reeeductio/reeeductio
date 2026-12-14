@@ -428,7 +428,9 @@ def _is_role_grant_path(path: str) -> bool:
     return len(parts) >= 5 and parts[0] == "auth" and parts[1] == "users" and parts[3] == "roles"
 
 
-def _capability_grant_ok(view: StateView, space_id: str, path: str, cap: dict, granted_by: str) -> bool:
+def _capability_grant_ok(
+    view: StateView, space_id: str, path: str, cap: dict, granted_by: str, at_time: int
+) -> bool:
     if not is_valid_capability(cap):
         return False
     if len(path.strip("/").split("/")) < 3:
@@ -441,8 +443,10 @@ def _capability_grant_ok(view: StateView, space_id: str, path: str, cap: dict, g
         creator = tool_creator(view, space_id, granted_by)
         if creator is None:
             return False
-        return _capability_grant_ok(view, space_id, path, cap, creator)
-    granter_caps = _user_caps(view, space_id, granted_by)
+        return _capability_grant_ok(view, space_id, path, cap, creator, at_time)
+    # The granter's effective rights: direct plus roles unexpired at the time
+    # of the grant (AUDIT_2026_11 L15), as for role grants
+    granter_caps = _user_caps(view, space_id, granted_by) + _role_caps(view, space_id, granted_by, at_time)
     if not any(capability_grants(c, "create", "state/auth/users/{any}/rights/", granted_by) for c in granter_caps):
         return False
     return _has_superset(granter_caps, [cap])
@@ -511,7 +515,7 @@ def _state_write_rejection(view: StateView, space_id: str, msg: Message) -> str 
             cap = json.loads(base64.b64decode(data))
         except Exception:
             return f"capability at {path} isn't JSON"
-        if not _capability_grant_ok(view, space_id, path, cap, sender):
+        if not _capability_grant_ok(view, space_id, path, cap, sender, at_time):
             return f"invalid capability grant at {path}"
 
     if not is_delete and _is_role_grant_path(path):

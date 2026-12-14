@@ -73,7 +73,7 @@ Tools have no permissions by default. Grant exactly what they need.
 
 A tool can only do what both its own capabilities *and* the user who created it allow. If you create a tool and later lose a right, or are removed from the space, the tool loses that right too. Only users can create tools; a tool can't create another tool.
 
-Tools also have no implicit access to blobs. If your bot uploads or downloads files, grant it a capability on `blobs/...`, for example `{'op': 'create', 'path': 'blobs/{any}'}` to upload.
+Blobs (file uploads) need capabilities, for users and tools alike: nobody gets blob access just by being a member. If your bot uploads or downloads files, grant it a capability on `blobs/...`, for example `{'op': 'create', 'path': 'blobs/{any}'}` to upload and `{'op': 'read', 'path': 'blobs/{any}'}` to download. Because a tool borrows its creator's rights, the user who created the tool needs the same blob capabilities too. Normally they already have them through the space's `user` role (see [Manage Permissions](manage-permissions.md#blobs-need-capabilities)).
 
 === "Python"
 

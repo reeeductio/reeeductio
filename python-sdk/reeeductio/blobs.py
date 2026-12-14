@@ -398,7 +398,8 @@ def delete_blob(
     """
     Delete blob from the space.
 
-    Only the uploader or space admin can delete a blob.
+    Needs delete on blobs/{blob_id} (for example the owner-only
+    {"op": "delete", "path": "blobs/{any}", "must_be_owner": true}); the space admin holds every right.
 
     Args:
         client: Authenticated httpx client

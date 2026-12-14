@@ -1,5 +1,5 @@
 {
-  "description": "Shared H6 scenarios: tools borrow their creator's capabilities, E(T) = R(T) ∩ R(creator(T)), and a tool registration is valid only if a user sends it. Run by backend/tests/test_h6_shared_scenarios.py, python-sdk/tests/test_h6_shared_scenarios.py and typescript-sdk/src/__tests__/h6SharedScenarios.test.ts, so the three implementations can't drift apart. See docs-internal/AUTHORIZATION.md (Tools) and AUDIT_2026_11.md (H6).",
+  "description": "Shared H6 scenarios: tools borrow their creator's capabilities, E(T) = R(T) ∩ R(creator(T)), and a tool registration is valid only if a user sends it. Run by backend/tests/test_h6_shared_scenarios.py, python-sdk/tests/test_h6_shared_scenarios.py and typescript-sdk/src/__tests__/h6SharedScenarios.test.ts, so the three implementations can't drift apart. Also covers blobs, which need capabilities for users and tools alike (a tool's own blob capability AND its creator's, as for everything else), and capability grants counting the grantor's roles. See docs-internal/AUTHORIZATION.md (Tools) and AUDIT_2026_11.md (H6, L15).",
   "format": {
     "principals": "name -> 'user' | 'tool'. 'owner' (the space admin, signing as its U id) always exists. '<name>' anywhere in a string is replaced by that principal's id.",
     "steps": {
@@ -10,7 +10,7 @@
       "insert": "a correctly signed state message from 'by' that skips every authorization check, as if inserted straight into the database (the backend appends it to the store; clients add it to the state they check against)",
       "message": "'by' posts to topic 'topic'; 'expect' as above",
       "data": "'by' writes a data entry at 'path' (a new path each time); 'expect' as above",
-      "blob": "'by' uploads a blob: the backend runs a real upload, clients check create on blobs/{blob_id} (blobs aren't in the state chain)",
+      "blob": "'by' uploads a blob: the backend runs a real upload; clients check create on blobs/{blob_id} (blobs aren't in the state chain). Users and tools alike need the capability; for a tool, E(T) as usual",
       "check": "check_permission('who', 'op', 'resource') must equal 'expect' (true/false)"
     }
   },
@@ -407,6 +407,7 @@
     },
     {
       "name": "intersection_blob_upload",
+      "description": "Blob uploads need create on blobs/{id}, for users and tools alike: members have no ambient blob access. A tool needs its own blob capability AND its creator needs the same one (E(T)); when the creator is removed, the tool can't upload.",
       "principals": {
         "alice": "user",
         "t": "tool",
@@ -422,6 +423,11 @@
               "path": "state/auth/tools/{...}"
             }
           }
+        },
+        {
+          "do": "blob",
+          "by": "alice",
+          "expect": "reject"
         },
         {
           "do": "tool",
@@ -450,8 +456,13 @@
           "path": "auth/users/<alice>/rights/blobs",
           "value": {
             "op": "create",
-            "path": "blobs/{...}"
+            "path": "blobs/{any}"
           },
+          "expect": "accept"
+        },
+        {
+          "do": "blob",
+          "by": "alice",
           "expect": "accept"
         },
         {
@@ -468,6 +479,22 @@
         {
           "do": "blob",
           "by": "u",
+          "expect": "reject"
+        },
+        {
+          "do": "blob",
+          "by": "owner",
+          "expect": "accept"
+        },
+        {
+          "do": "delete",
+          "by": "owner",
+          "path": "auth/users/<alice>",
+          "expect": "accept"
+        },
+        {
+          "do": "blob",
+          "by": "t",
           "expect": "reject"
         }
       ]
@@ -1154,7 +1181,7 @@
     },
     {
       "name": "invitation_made_by_user_with_user_role",
-      "description": "Alice holds the user role (whose rights she must hold to grant it) plus direct rights to make tools and grant (capability grants are checked against direct rights only). Same setup as the next scenario except for the role.",
+      "description": "Alice holds the user role (whose rights she must hold to grant it) plus direct rights to make tools and grant. Same setup as the next scenario except for the role. (invitation_made_by_user_with_role_only_rights has the same with every right from roles.)",
       "principals": {
         "alice": "user",
         "inv": "tool",
@@ -1352,6 +1379,406 @@
           "op": "create",
           "resource": "topics/chat/messages/",
           "expect": false
+        }
+      ]
+    },
+    {
+      "name": "capability_grant_right_from_a_role",
+      "description": "L15: capability grants are checked against the grantor's effective rights, direct capabilities plus unexpired roles at the time of the grant. Alice's right to grant comes only from a role; what she grants is bounded by role plus direct rights; once the role has expired it no longer counts.",
+      "principals": {
+        "alice": "user",
+        "bob": "user"
+      },
+      "steps": [
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/roles/granter/rights/grant",
+          "value": {
+            "op": "create",
+            "path": "state/auth/users/{any}/rights/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/roles/granter/rights/chat",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "user",
+          "name": "alice",
+          "rights": {
+            "notes": {
+              "op": "write",
+              "path": "data/notes/{...}"
+            }
+          }
+        },
+        {
+          "do": "user",
+          "name": "bob",
+          "rights": {}
+        },
+        {
+          "do": "state",
+          "by": "alice",
+          "path": "auth/users/<bob>/rights/chat",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "reject"
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/users/<alice>/roles/granter",
+          "value": {
+            "user_id": "<alice>",
+            "role_id": "granter"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "alice",
+          "path": "auth/users/<bob>/rights/chat",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "alice",
+          "path": "auth/users/<bob>/rights/notes",
+          "value": {
+            "op": "create",
+            "path": "data/notes/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "alice",
+          "path": "auth/users/<bob>/rights/god",
+          "value": {
+            "op": "write",
+            "path": "{...}"
+          },
+          "expect": "reject"
+        },
+        {
+          "do": "state",
+          "by": "alice",
+          "path": "auth/users/<bob>/rights/other",
+          "value": {
+            "op": "write",
+            "path": "topics/other/{...}"
+          },
+          "expect": "reject"
+        },
+        {
+          "do": "state",
+          "by": "alice",
+          "path": "auth/users/<alice>/rights/god",
+          "value": {
+            "op": "write",
+            "path": "{...}"
+          },
+          "expect": "reject"
+        },
+        {
+          "do": "check",
+          "who": "bob",
+          "op": "create",
+          "resource": "topics/chat/messages/",
+          "expect": true
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/users/<alice>/roles/granter",
+          "value": {
+            "user_id": "<alice>",
+            "role_id": "granter",
+            "expires_at": 1
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "alice",
+          "path": "auth/users/<bob>/rights/chat2",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "reject"
+        },
+        {
+          "do": "state",
+          "by": "alice",
+          "path": "auth/users/<bob>/rights/notes2",
+          "value": {
+            "op": "create",
+            "path": "data/notes/{...}"
+          },
+          "expect": "reject"
+        }
+      ]
+    },
+    {
+      "name": "tool_grants_count_the_creators_roles",
+      "description": "L15 with H6: a tool's capability grant is checked against its creator's effective rights, including the creator's unexpired roles. Alice's rights come only from a role.",
+      "principals": {
+        "alice": "user",
+        "bob": "user",
+        "t": "tool"
+      },
+      "steps": [
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/roles/granter/rights/grant",
+          "value": {
+            "op": "create",
+            "path": "state/auth/users/{any}/rights/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/roles/granter/rights/chat",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/roles/granter/rights/tools",
+          "value": {
+            "op": "create",
+            "path": "state/auth/tools/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "user",
+          "name": "alice",
+          "rights": {}
+        },
+        {
+          "do": "user",
+          "name": "bob",
+          "rights": {}
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/users/<alice>/roles/granter",
+          "value": {
+            "user_id": "<alice>",
+            "role_id": "granter"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "tool",
+          "name": "t",
+          "by": "alice",
+          "rights": {
+            "grant": {
+              "op": "create",
+              "path": "state/auth/users/{any}/rights/{...}"
+            }
+          }
+        },
+        {
+          "do": "state",
+          "by": "t",
+          "path": "auth/users/<bob>/rights/chat",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "t",
+          "path": "auth/users/<bob>/rights/god",
+          "value": {
+            "op": "write",
+            "path": "{...}"
+          },
+          "expect": "reject"
+        },
+        {
+          "do": "check",
+          "who": "bob",
+          "op": "create",
+          "resource": "topics/chat/messages/",
+          "expect": true
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/users/<alice>/roles/granter",
+          "value": {
+            "user_id": "<alice>",
+            "role_id": "granter",
+            "expires_at": 1
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "t",
+          "path": "auth/users/<bob>/rights/chat2",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "reject"
+        }
+      ]
+    },
+    {
+      "name": "invitation_made_by_user_with_role_only_rights",
+      "description": "L15: a non-admin whose rights all come from roles (inviter, plus the user role she hands out) makes an invitation. Giving the invitation its two capabilities is a capability grant checked against her role rights.",
+      "principals": {
+        "alice": "user",
+        "inv": "tool",
+        "carol": "user"
+      },
+      "steps": [
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/roles/user/rights/chat",
+          "value": {
+            "op": "write",
+            "path": "topics/chat/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/roles/inviter/rights/tools",
+          "value": {
+            "op": "create",
+            "path": "state/auth/tools/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/roles/inviter/rights/grant",
+          "value": {
+            "op": "create",
+            "path": "state/auth/users/{any}/rights/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/roles/inviter/rights/add",
+          "value": {
+            "op": "create",
+            "path": "state/auth/users/{any}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/roles/inviter/rights/roles",
+          "value": {
+            "op": "create",
+            "path": "state/auth/users/{any}/roles/{...}"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "user",
+          "name": "alice",
+          "rights": {}
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/users/<alice>/roles/inviter",
+          "value": {
+            "user_id": "<alice>",
+            "role_id": "inviter"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/users/<alice>/roles/user",
+          "value": {
+            "user_id": "<alice>",
+            "role_id": "user"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "tool",
+          "name": "inv",
+          "by": "alice",
+          "rights": {
+            "add": {
+              "op": "create",
+              "path": "state/auth/users/{any}"
+            },
+            "role": {
+              "op": "create",
+              "path": "state/auth/users/{any}/roles/user"
+            }
+          }
+        },
+        {
+          "do": "state",
+          "by": "inv",
+          "path": "auth/users/<carol>",
+          "value": {
+            "user_id": "<carol>"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "state",
+          "by": "inv",
+          "path": "auth/users/<carol>/roles/user",
+          "value": {
+            "user_id": "<carol>",
+            "role_id": "user"
+          },
+          "expect": "accept"
+        },
+        {
+          "do": "check",
+          "who": "carol",
+          "op": "create",
+          "resource": "topics/chat/messages/",
+          "expect": true
         }
       ]
     }

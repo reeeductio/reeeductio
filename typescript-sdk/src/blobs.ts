@@ -352,7 +352,8 @@ export async function downloadAndDecryptBlob(
 /**
  * Delete blob from the space.
  *
- * Only the uploader or space admin can delete a blob.
+ * Needs delete on blobs/{blobId} (for example the owner-only
+ * {"op": "delete", "path": "blobs/{any}", "must_be_owner": true}); the space admin holds every right.
  *
  * @param fetchFn - Fetch function
  * @param baseUrl - API base URL

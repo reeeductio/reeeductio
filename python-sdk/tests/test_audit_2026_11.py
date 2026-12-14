@@ -987,3 +987,77 @@ async def test_m1_stream_fills_gaps_and_caches_honest_messages(owner, tmp_path, 
     assert store.get_head(sid, "chat").message_hash == m3.message_hash
     # Streamed state isn't cached by the stream (sync_state caches it)
     assert store.get_head(sid, "state").message_hash == state.messages[-1].message_hash
+
+
+# ============================================================================
+# L15: capability grants count the grantor's roles (and blobs need capabilities)
+# ============================================================================
+
+from reeeductio import authz  # noqa: E402
+
+from .test_h6_shared_scenarios import Runner  # noqa: E402
+
+_GRANT = {"op": "create", "path": "state/auth/users/{any}/rights/{...}"}
+_CHAT = {"op": "write", "path": "topics/chat/{...}"}
+_TOOLS = {"op": "create", "path": "state/auth/tools/{...}"}
+
+
+def _role_granter(runner: Runner, user: str, expires_at: int | None = None) -> str:
+    grant = {"user_id": f"<{user}>", "role_id": "granter"}
+    if expires_at is not None:
+        grant["expires_at"] = expires_at
+    return runner.run_step(
+        {"do": "state", "by": "owner", "path": f"auth/users/<{user}>/roles/granter", "value": grant}
+    )
+
+
+def _setup_l15(principals: dict[str, str]) -> Runner:
+    runner = Runner(principals)
+    for cap_id, cap in (("grant", _GRANT), ("chat", _CHAT), ("tools", _TOOLS)):
+        assert runner.write("owner", f"auth/roles/granter/rights/{cap_id}", cap) == "accept"
+    for name, kind in principals.items():
+        if kind == "user":
+            runner.run_step({"do": "user", "name": name, "rights": {}})
+    return runner
+
+
+def test_l15_capability_grant_counts_the_grantors_roles():
+    r = _setup_l15({"alice": "user", "bob": "user"})
+    bob = r.ids["bob"]
+    assert r.write("alice", f"auth/users/{bob}/rights/chat", _CHAT) == "reject"
+    assert _role_granter(r, "alice") == "accept"
+    assert r.write("alice", f"auth/users/{bob}/rights/chat", _CHAT) == "accept"
+    assert r.write("alice", f"auth/users/{bob}/rights/god", {"op": "write", "path": "{...}"}) == "reject"
+    # Expiry is judged at the time of the grant (the message's server_timestamp)
+    assert _role_granter(r, "alice", expires_at=r.ts + 3) == "accept"
+    assert r.write("alice", f"auth/users/{bob}/rights/c2", _CHAT) == "accept"  # ts + 1
+    r.ts += 5
+    assert r.write("alice", f"auth/users/{bob}/rights/c3", _CHAT) == "reject"
+
+
+def test_l15_tool_grant_counts_the_creators_roles():
+    r = _setup_l15({"alice": "user", "bob": "user", "t": "tool"})
+    assert _role_granter(r, "alice") == "accept"
+    r.run_step({"do": "tool", "name": "t", "by": "alice", "rights": {"grant": _GRANT}})
+    bob = r.ids["bob"]
+    assert r.write("t", f"auth/users/{bob}/rights/chat", _CHAT) == "accept"
+    assert r.write("t", f"auth/users/{bob}/rights/god", {"op": "write", "path": "{...}"}) == "reject"
+    assert r.write("owner", f"auth/users/{r.ids['alice']}/roles/granter", None) == "accept"
+    assert r.write("t", f"auth/users/{bob}/rights/c2", _CHAT) == "reject"
+
+
+def test_blobs_need_a_capability_for_users_and_tools():
+    """Client model of the blob rule: plain check_permission on blobs/{id}, E(T) for tools."""
+    r = Runner({"alice": "user", "t": "tool"})
+    r.run_step({"do": "user", "name": "alice", "rights": {"tools": _TOOLS}})
+    r.run_step({"do": "tool", "name": "t", "by": "alice", "rights": {}})
+    alice, t = r.ids["alice"], r.ids["t"]
+    assert r.write("owner", f"auth/tools/{t}/rights/b", {"op": "create", "path": "blobs/{...}"}) == "accept"
+
+    def can(who):
+        return authz.check_permission(r.view, r.space_id, who, "create", "blobs/B1", r.ts)
+
+    assert not can(alice) and not can(t)
+    assert r.write("owner", "auth/roles/user/rights/blobs", {"op": "create", "path": "blobs/{any}"}) == "accept"
+    assert r.write("owner", f"auth/users/{alice}/roles/user", {"user_id": alice, "role_id": "user"}) == "accept"
+    assert can(alice) and can(t)

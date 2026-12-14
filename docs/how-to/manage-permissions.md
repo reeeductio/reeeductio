@@ -202,6 +202,10 @@ space.create_role('member')
 space.grant_capability_to_role('member', 'read-topics', {'op': 'read', 'path': 'topics/{any}'})
 space.grant_capability_to_role('member', 'post-topics', {'op': 'create', 'path': 'topics/{any}/messages/{any}'})
 space.grant_capability_to_role('member', 'own-data', {'op': 'write', 'path': 'data/user/{self}/{...}'})
+# Files: upload, download, delete own (see "Blobs need capabilities" below)
+space.grant_capability_to_role('member', 'upload-blobs', {'op': 'create', 'path': 'blobs/{any}'})
+space.grant_capability_to_role('member', 'download-blobs', {'op': 'read', 'path': 'blobs/{any}'})
+space.grant_capability_to_role('member', 'delete-own-blobs', {'op': 'delete', 'path': 'blobs/{any}', 'must_be_owner': True})
 ```
 
 ### Shared records, plus write-once submissions
@@ -217,6 +221,31 @@ space.grant_capability_to_role('member', 'file-receipts', {'op': 'create', 'path
 ```
 
 Because `file-receipts` grants only `create`, a receipt can be written once and never overwritten. See [Write-once records](../concepts/state-and-data.md#write-once-records).
+
+### Blobs need capabilities
+
+Blobs (encrypted files) need capabilities for everyone: a member with no capability on `blobs/...` can't upload, download or delete any. Add these to the role your ordinary members get (here `user`; use whatever role your space defines):
+
+=== "Python"
+
+    ```python
+    space.grant_capability_to_role('user', 'upload-blobs', {'op': 'create', 'path': 'blobs/{any}'})
+    space.grant_capability_to_role('user', 'download-blobs', {'op': 'read', 'path': 'blobs/{any}'})
+    space.grant_capability_to_role('user', 'delete-own-blobs',
+                                   {'op': 'delete', 'path': 'blobs/{any}', 'must_be_owner': True})
+    ```
+
+=== "CLI"
+
+    ```bash
+    reeeductio-admin role grant user --cap-id upload-blobs --op create --path "blobs/{any}"
+    reeeductio-admin role grant user --cap-id download-blobs --op read --path "blobs/{any}"
+    reeeductio-admin role grant user --cap-id delete-own-blobs --op delete --path "blobs/{any}" --must-be-owner
+    ```
+
+With `must_be_owner`, a member can delete only the blobs they uploaded. Give a moderator role `delete` on `blobs/{any}` without it to let them delete anyone's. Downloads also need the blob to belong to this space (to have been uploaded to it).
+
+Tools need their own blob capabilities, and because a tool borrows its creator's rights, the user who created it needs the same capabilities too (normally through the role above). See [Tool Accounts](tool-accounts.md).
 
 ### Moderator (read + post + delete messages)
 

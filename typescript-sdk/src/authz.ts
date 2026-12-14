@@ -415,7 +415,8 @@ function capabilityGrantOk(
   spaceId: string,
   path: string,
   cap: unknown,
-  grantedBy: string
+  grantedBy: string,
+  atTime: number
 ): boolean {
   if (!isValidCapability(cap)) return false;
   if (strip(path).split('/').length < 3) return false;
@@ -425,9 +426,11 @@ function capabilityGrantOk(
     // may only grant what its creator could grant now (H6)
     const creator = toolCreator(view, spaceId, grantedBy);
     if (creator === null) return false;
-    return capabilityGrantOk(view, spaceId, path, cap, creator);
+    return capabilityGrantOk(view, spaceId, path, cap, creator, atTime);
   }
-  const granterCaps = userCaps(view, spaceId, grantedBy);
+  // The granter's effective rights: direct plus roles unexpired at the time of
+  // the grant (AUDIT_2026_11 L15), as for role grants
+  const granterCaps = [...userCaps(view, spaceId, grantedBy), ...roleCaps(view, spaceId, grantedBy, atTime)];
   if (!granterCaps.some((c) => capabilityGrants(c, 'create', 'state/auth/users/{any}/rights/', grantedBy))) return false;
   return hasSuperset(granterCaps, [cap]);
 }
@@ -496,7 +499,7 @@ function stateWriteRejectionInner(view: StateView, spaceId: string, msg: Message
     } catch {
       return `capability at ${path} isn't JSON`;
     }
-    if (!capabilityGrantOk(view, spaceId, path, cap, sender)) return `invalid capability grant at ${path}`;
+    if (!capabilityGrantOk(view, spaceId, path, cap, sender, atTime)) return `invalid capability grant at ${path}`;
   }
 
   if (!isDelete && isRoleGrantPath(path)) {

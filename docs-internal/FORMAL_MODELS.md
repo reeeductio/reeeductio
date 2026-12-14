@@ -49,7 +49,7 @@ Every write by a non-admin principal `p` at time `t` that increases anyone's rig
 
 The grant bound is:
 
-- for a user, `B(u, t) = R(u, t)`;
+- for a user, `B(u, t) = R(u, t)`, direct and role rights alike (until AUDIT_2026_11 L15 was fixed, capability grants counted only direct rights, which was stricter than this bound);
 - for a tool, `B(T, t) = R(creator(T), t)`: the grant must pass the user check run against its creator, at the time of the grant. Separately, `T` needs permission on the grant's path from `E(T, t)`, like any write. `T` need not hold what it grants (an invitation tool grants the `user` role without having it).
 
   This is the rule H6 was missing: tools used to skip the check entirely. (An interim fix applied the same creator bound to grants only, recursing up chains of tools that created tools; a roles-only design checked once at delegation was also tried. Both were replaced by `E(T)`, see decision 2.)

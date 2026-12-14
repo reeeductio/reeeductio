@@ -1093,122 +1093,61 @@ class Space:
     # Blob Management
     # ========================================================================
 
-    def _check_tool_blob_permission(self, member_id: str, operation: str, blob_id: str) -> None:
+    def _authorize_blob(self, member_id: str, token: str, operation: str, blob_id: str, blob_metadata=None) -> bool:
         """
-        Tools have no ambient authority, so a tool's blob operation needs a
-        capability on blobs/{blob_id}, and goes through check_permission like
-        every other tool action (so it is bounded by the tool's creator, H6).
-        Users are still governed only by the membership rules below.
+        The one blob rule, for users and tools alike: a JWT for a current
+        member, and check_permission(member, operation, "blobs/{blob_id}").
+        There is no ambient blob authority (backend TODO 20). For a tool,
+        check_permission is E(T) = R(T) ∩ R(creator(T)) as for everything
+        else, so its creator needs the same blob capability. must_be_owner on
+        a blob capability means the member holds a reference to the blob in
+        this space (it uploaded it).
+
+        Download and delete also need the blob to be referenced in this space:
+        that decides which blobs belong to the space, not who may act on them.
         """
-        if self.authz._is_tool(member_id) and not self.check_permission(
-            member_id, operation, f"blobs/{blob_id}"
-        ):
+        self.verify_jwt(token)
+
+        if not self.is_member(member_id):
+            raise ValueError("Not a member of this space")
+
+        if operation != "create" and not blob_metadata.has_reference(self.space_id):
+            raise ValueError("Blob belongs to a different space")
+
+        if not self.check_permission(member_id, operation, f"blobs/{blob_id}"):
             raise ValueError(f"No {operation} permission for blobs/{blob_id}")
+        return True
 
     def authorize_blob_upload(self, user_id: str, token: str, blob_id: str) -> bool:
         """
-        Authorize a blob upload.
-
-        Any authenticated member of the space can upload blobs. A tool also
-        needs create permission on blobs/{blob_id}.
-
-        Args:
-            user_id: The user's public key
-            token: JWT token to verify
-            blob_id: The blob being uploaded
-
-        Returns:
-            True if authorized
+        Authorize a blob upload (direct, or a presigned upload URL): create
+        on blobs/{blob_id}.
 
         Raises:
             ValueError: If authorization fails
         """
-        # Verify token
-        self.verify_jwt(token)
-
-        # Check if user is a member
-        if not self.is_member(user_id):
-            raise ValueError("Not a member of this space")
-
-        self._check_tool_blob_permission(user_id, "create", blob_id)
-        return True
+        return self._authorize_blob(user_id, token, "create", blob_id)
 
     def authorize_blob_download(self, user_id: str, token: str, blob_metadata, blob_id: str) -> bool:
         """
-        Authorize a blob download.
-
-        Users can download blobs only if their space has a reference to the blob.
-
-        Args:
-            user_id: The user's public key
-            token: JWT token to verify
-            blob_metadata: BlobMetadata object with references list
-            blob_id: The blob (a tool needs a capability on blobs/{blob_id})
-
-        Returns:
-            True if authorized
+        Authorize a blob download (direct, or a presigned download URL): read
+        on blobs/{blob_id}, for a blob referenced in this space.
 
         Raises:
             ValueError: If authorization fails
         """
-        # Verify token
-        self.verify_jwt(token)
-
-        # Check if user is a member
-        if not self.is_member(user_id):
-            raise ValueError("Not a member of this space")
-
-        # Check if this space has a reference to the blob
-        if not blob_metadata.has_reference(self.space_id):
-            raise ValueError("Blob belongs to a different space")
-
-        # A tool also needs read permission on the blob
-        self._check_tool_blob_permission(user_id, "read", blob_id)
-        return True
+        return self._authorize_blob(user_id, token, "read", blob_id, blob_metadata)
 
     def authorize_blob_delete(self, user_id: str, token: str, blob_metadata, blob_id: str) -> bool:
         """
-        Authorize a blob deletion (reference removal).
-
-        Only the uploader or space admin can delete their space's reference to a blob.
-
-        Args:
-            user_id: The user's public key
-            token: JWT token to verify
-            blob_metadata: BlobMetadata object with references list
-            blob_id: The blob (a tool needs a capability on blobs/{blob_id})
-
-        Returns:
-            True if authorized
+        Authorize a blob deletion (removal of the caller's reference): delete
+        on blobs/{blob_id}, for a blob referenced in this space. An owner-only
+        delete is {"op": "delete", "path": "blobs/{any}", "must_be_owner": true}.
 
         Raises:
             ValueError: If authorization fails
         """
-        # Verify token
-        self.verify_jwt(token)
-
-        # Check if user is a member
-        if not self.is_member(user_id):
-            raise ValueError("Not a member of this space")
-
-        # Check if this space has a reference to the blob
-        if not blob_metadata.has_reference(self.space_id):
-            raise ValueError("Blob belongs to a different space")
-
-        # Get the specific reference for this space and user
-        reference = blob_metadata.get_reference(self.space_id, user_id)
-
-        # Check if user is uploader or admin
-        is_uploader = (reference is not None)
-        is_admin = self.is_space_admin(user_id)
-
-        if not (is_uploader or is_admin):
-            raise ValueError("Only the uploader or space admin can delete this blob")
-
-        # A tool also needs delete permission on the blob
-        self._check_tool_blob_permission(user_id, "delete", blob_id)
-
-        return True
+        return self._authorize_blob(user_id, token, "delete", blob_id, blob_metadata)
 
     def upload_blob(self, user_id: str, token: str, blob_id: str, blob_data: bytes) -> dict:
         """

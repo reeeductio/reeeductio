@@ -872,7 +872,9 @@ class AuthorizationEngine:
         Checks:
         1. Capability path pattern is valid (no unknown wildcards)
         2. The granter has the right to grant capabilities and holds a
-           superset of the capability (no escalation)
+           superset of the capability (no escalation), both judged on the
+           granter's effective rights: direct capabilities plus unexpired
+           roles as of at_time (L15)
 
         A tool grants on its creator's behalf (AUDIT_2026_11 H6): it needs
         permission on the grant's path from its effective rights
@@ -891,6 +893,8 @@ class AuthorizationEngine:
             path: State path where capability is being stored
             capability_data: The capability being granted
             granted_by: Typed user identifier or tool identifier of the writer
+            at_time: Time of the grant (ms), for the granter's role expiry.
+                Defaults to now.
 
         Returns:
             True if grant is valid
@@ -931,9 +935,14 @@ class AuthorizationEngine:
                 return False
             return self.verify_capability_grant(space_id, path, capability_data, creator, at_time)
 
-        # For users: verify they have superset of the capability they're granting
-        # Load granter's capabilities
-        granter_caps = self._load_user_capabilities(space_id, granted_by)
+        # For users: verify they have superset of the capability they're granting.
+        # The granter's effective rights count: direct capabilities plus those
+        # of roles unexpired at the time of the grant (AUDIT_2026_11 L15), as
+        # for every other permission check and for role grants.
+        granter_caps = (
+            self._load_user_capabilities(space_id, granted_by)
+            + self._load_role_capabilities(space_id, granted_by, at_time)
+        )
 
         # Check if granter has permission to grant capabilities
         can_grant = False

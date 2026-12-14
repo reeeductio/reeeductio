@@ -547,7 +547,7 @@ def test_h6_tool_actions_are_bounded_by_the_creator(unique_space, admin, temp_bl
     with pytest.raises(ValueError, match="permission"):
         post_topic_message(unique_space, "other", "hi", tool_token, tool)
 
-    # A tool with no blob capability can't touch blobs, though any user member can
+    # A tool with no blob capability can't touch blobs, even the admin's
     bare = make_keypair(tool=True)
     set_space_state(unique_space, f"auth/tools/{bare['id']}", {"tool_id": bare["id"]}, admin_token, admin_kp)
     bare_token = authenticate_with_challenge(unique_space, bare["id"], bare["private"])
@@ -613,11 +613,13 @@ def test_h6_tool_of_creator_who_lost_a_right_or_role(unique_space, admin):
                     {"user_id": user["id"], "role_id": "chatter"}, admin_token, admin_kp)
     delete_space_state(unique_space, f"auth/users/{user['id']}/rights/chat", admin_token, admin_kp)
     post_topic_message(unique_space, "chat", "via role", tool_token, tool)
-    with pytest.raises(ValueError, match="capability grant"):  # Grants need a direct right
-        set_space_state(unique_space, f"auth/users/{bob['id']}/rights/chat", CHAT_WRITE, tool_token, tool)
+    # Grants count the creator's roles too (L15)
+    set_space_state(unique_space, f"auth/users/{bob['id']}/rights/chat", CHAT_WRITE, tool_token, tool)
     delete_space_state(unique_space, f"auth/users/{user['id']}/roles/chatter", admin_token, admin_kp)
     with pytest.raises(ValueError, match="permission"):
         post_topic_message(unique_space, "chat", "no role", tool_token, tool)
+    with pytest.raises(ValueError, match="capability grant"):
+        set_space_state(unique_space, f"auth/users/{bob['id']}/rights/chat2", CHAT_WRITE, tool_token, tool)
 
 
 def test_h6_admin_made_invitation_tool_still_grants_roles(unique_space, admin):
@@ -637,6 +639,255 @@ def test_h6_admin_made_invitation_tool_still_grants_roles(unique_space, admin):
     assert unique_space.check_permission(carol["id"], "create", "topics/chat/messages/")
     # The invitation itself can't use the rights it hands out
     assert not unique_space.check_permission(tool["id"], "create", "topics/chat/messages/")
+
+
+# ----------------------------------------------------------------------------
+# Blobs need capabilities, for users and tools alike (backend TODO 20). A tool's
+# blob checks are ordinary checks of E(T) through check_permission.
+# ----------------------------------------------------------------------------
+
+BLOB_UPLOAD = {"op": "create", "path": "blobs/{any}"}
+BLOB_READ = {"op": "read", "path": "blobs/{any}"}
+BLOB_DELETE = {"op": "delete", "path": "blobs/{any}"}
+BLOB_DELETE_OWN = {"op": "delete", "path": "blobs/{any}", "must_be_owner": True}
+MEMBER_BLOBS = {"up": BLOB_UPLOAD, "get": BLOB_READ, "del": BLOB_DELETE_OWN}
+
+
+@pytest.fixture
+def blobs(unique_space, temp_blob_dir):
+    from filesystem_blob_store import FilesystemBlobStore
+    unique_space.blob_store = unique_space.authz.blob_store = FilesystemBlobStore(temp_blob_dir)
+    return unique_space.blob_store
+
+
+def blob_member(space, admin_kp, admin_token, rights):
+    member = make_keypair()
+    add_user(space, admin_kp, admin_token, member, rights)
+    return member, authenticate_with_challenge(space, member["id"], member["private"])
+
+
+def test_blobs_members_need_capabilities(unique_space, admin, blobs):
+    """A member with no blob capability can't upload, download or delete."""
+    admin_kp, admin_token = admin
+    alice, alice_token = blob_member(unique_space, admin_kp, admin_token, {})
+    data = b"no ambient blob access"
+    blob_id = CryptoUtils.compute_blob_id(data)
+    with pytest.raises(ValueError, match="No create permission"):
+        unique_space.upload_blob(alice["id"], alice_token, blob_id, data)
+    unique_space.upload_blob(admin_kp["user_id"], admin_token, blob_id, data)  # The admin holds everything
+    with pytest.raises(ValueError, match="No read permission"):
+        unique_space.download_blob(alice["id"], alice_token, blob_id)
+    with pytest.raises(ValueError, match="No read permission"):
+        unique_space.get_blob_download_url(alice["id"], alice_token, blob_id)
+    with pytest.raises(ValueError, match="No delete permission"):
+        unique_space.delete_blob(alice["id"], alice_token, blob_id)
+
+    # With the recommended member capabilities: upload, download, delete own
+    for cap_id, cap in MEMBER_BLOBS.items():
+        set_space_state(unique_space, f"auth/users/{alice['id']}/rights/{cap_id}", cap, admin_token, admin_kp)
+    mine = b"alice's own"
+    mine_id = CryptoUtils.compute_blob_id(mine)
+    unique_space.upload_blob(alice["id"], alice_token, mine_id, mine)
+    assert unique_space.download_blob(alice["id"], alice_token, blob_id) == data
+    with pytest.raises(ValueError, match="No delete permission"):  # Owner-only: not the admin's blob
+        unique_space.delete_blob(alice["id"], alice_token, blob_id)
+    assert unique_space.delete_blob(alice["id"], alice_token, mine_id) is True
+
+
+def test_blobs_capabilities_through_a_role(unique_space, admin, blobs):
+    """The recommended setup: blob capabilities on the space's user role."""
+    admin_kp, admin_token = admin
+    for cap_id, cap in MEMBER_BLOBS.items():
+        set_space_state(unique_space, f"auth/roles/user/rights/{cap_id}", cap, admin_token, admin_kp)
+    bob, bob_token = blob_member(unique_space, admin_kp, admin_token, {})
+    set_space_state(unique_space, f"auth/users/{bob['id']}/roles/user",
+                    {"user_id": bob["id"], "role_id": "user"}, admin_token, admin_kp)
+    data = b"via role"
+    blob_id = CryptoUtils.compute_blob_id(data)
+    unique_space.upload_blob(bob["id"], bob_token, blob_id, data)
+    assert unique_space.download_blob(bob["id"], bob_token, blob_id) == data
+    delete_space_state(unique_space, f"auth/users/{bob['id']}/roles/user", admin_token, admin_kp)
+    with pytest.raises(ValueError, match="No read permission"):
+        unique_space.download_blob(bob["id"], bob_token, blob_id)
+
+
+def test_blobs_unrestricted_delete_and_other_spaces(unique_space, admin, blobs):
+    """An unrestricted delete capability replaces "uploader or admin"; the space-reference check stays."""
+    admin_kp, admin_token = admin
+    alice, alice_token = blob_member(unique_space, admin_kp, admin_token, {"up": BLOB_UPLOAD})
+    mod, mod_token = blob_member(unique_space, admin_kp, admin_token, {"del": BLOB_DELETE, "get": BLOB_READ})
+    data = b"moderated"
+    blob_id = CryptoUtils.compute_blob_id(data)
+    unique_space.upload_blob(alice["id"], alice_token, blob_id, data)
+    unique_space.authorize_blob_delete(mod["id"], mod_token, blobs.get_blob_metadata(blob_id), blob_id)
+    # A blob referenced only by another space isn't this space's, whatever the rights
+    other = b"other space"
+    other_id = CryptoUtils.compute_blob_id(other)
+    blobs.add_blob(other_id, other, "S_other_space", alice["id"])
+    with pytest.raises(ValueError, match="different space"):
+        unique_space.download_blob(mod["id"], mod_token, other_id)
+    with pytest.raises(ValueError, match="different space"):
+        unique_space.delete_blob(mod["id"], mod_token, other_id)
+
+
+def test_blobs_tool_needs_its_own_and_its_creators_capability(unique_space, admin, blobs):
+    """E(T) as usual: own capability AND the creator's, including must_be_owner resolved per principal."""
+    admin_kp, admin_token = admin
+    user, tool, tool_token = user_made_tool(unique_space, admin_kp, admin_token, {}, {"tools": MAKE_TOOLS})
+    for cap_id, cap in MEMBER_BLOBS.items():
+        set_space_state(unique_space, f"auth/tools/{tool['id']}/rights/{cap_id}", cap, admin_token, admin_kp)
+    data = b"camera frame 1"
+    blob_id = CryptoUtils.compute_blob_id(data)
+    with pytest.raises(ValueError, match="No create permission"):  # The creator has no blob capability
+        unique_space.upload_blob(tool["id"], tool_token, blob_id, data)
+    for cap_id, cap in MEMBER_BLOBS.items():
+        set_space_state(unique_space, f"auth/users/{user['id']}/rights/{cap_id}", cap, admin_token, admin_kp)
+    unique_space.upload_blob(tool["id"], tool_token, blob_id, data)
+    assert unique_space.download_blob(tool["id"], tool_token, blob_id) == data
+    # Owner-only delete: the tool owns the blob, but its creator doesn't, so
+    # the creator's half of E(T) refuses
+    with pytest.raises(ValueError, match="No delete permission"):
+        unique_space.delete_blob(tool["id"], tool_token, blob_id)
+    set_space_state(unique_space, f"auth/users/{user['id']}/rights/del", BLOB_DELETE, admin_token, admin_kp)
+    assert unique_space.delete_blob(tool["id"], tool_token, blob_id) is True
+
+    delete_space_state(unique_space, f"auth/users/{user['id']}", admin_token, admin_kp)
+    with pytest.raises(ValueError, match="No create permission"):
+        unique_space.upload_blob(tool["id"], tool_token, blob_id, data)
+
+
+class _PresigningStoreMixin:
+    def get_upload_url(self, blob_id, max_size=None):
+        return f"https://s3.example/up/{blob_id}"
+
+    def get_download_url(self, blob_id):
+        return f"https://s3.example/down/{blob_id}"
+
+
+@pytest.fixture
+def presigning(unique_admin_keypair, temp_blob_dir, monkeypatch):
+    """The real app, with a blob store that hands out presigned URLs (as S3 does)."""
+    from fastapi.testclient import TestClient
+    from filesystem_blob_store import FilesystemBlobStore
+    import main
+
+    class PresigningStore(_PresigningStoreMixin, FilesystemBlobStore):
+        pass
+
+    store = PresigningStore(temp_blob_dir)
+    monkeypatch.setattr(main.space_manager, "auto_create_spaces", True)
+    monkeypatch.setattr(main, "blob_store", store)
+    space = main.space_manager.get_space(unique_admin_keypair["space_id"])
+    monkeypatch.setattr(space, "blob_store", store)
+    monkeypatch.setattr(space.authz, "blob_store", store)
+    admin_token = authenticate_with_challenge(space, unique_admin_keypair["user_id"], unique_admin_keypair["private"])
+    client = TestClient(main.app)
+    sid = unique_admin_keypair["space_id"]
+
+    def call(method, token, blob_id):
+        return client.request(method, f"/spaces/{sid}/blobs/{blob_id}", headers={"Authorization": f"Bearer {token}"})
+
+    return space, store, (unique_admin_keypair, admin_token), call
+
+
+def test_blobs_presigned_urls_use_the_same_checks(presigning):
+    """The presigned (S3) upload and download endpoints authorize exactly as the direct ones."""
+    space, store, (admin_kp, admin_token), call = presigning
+    alice, alice_token = blob_member(space, admin_kp, admin_token, {})
+    blob_id = CryptoUtils.compute_blob_id(b"presigned")
+
+    assert call("PUT", alice_token, blob_id).status_code == 403
+    assert store.get_blob_metadata(blob_id) is None  # No reference added on refusal
+    set_space_state(space, f"auth/users/{alice['id']}/rights/up", BLOB_UPLOAD, admin_token, admin_kp)
+    resp = call("PUT", alice_token, blob_id)
+    assert resp.status_code == 201 and resp.json()["upload_url"].endswith(blob_id)
+    assert call("GET", alice_token, blob_id).status_code == 403
+    set_space_state(space, f"auth/users/{alice['id']}/rights/get", BLOB_READ, admin_token, admin_kp)
+    resp = call("GET", alice_token, blob_id)
+    assert resp.status_code == 200 and resp.json()["download_url"].endswith(blob_id)
+
+
+def test_l16_presigned_upload_counts_a_tools_use(presigning):
+    """A presigned upload URL is a tool write: gated by expiry and use limit, and counted."""
+    space, store, (admin_kp, admin_token), call = presigning
+    tool = make_keypair(tool=True)
+    set_space_state(space, f"auth/tools/{tool['id']}", {"tool_id": tool["id"], "use_limit": 1}, admin_token, admin_kp)
+    set_space_state(space, f"auth/tools/{tool['id']}/rights/up", BLOB_UPLOAD, admin_token, admin_kp)
+    tool_token = authenticate_with_challenge(space, tool["id"], tool["private"])
+    first, second = (CryptoUtils.compute_blob_id(b) for b in (b"one", b"two"))
+    assert call("PUT", tool_token, first).status_code == 201
+    resp = call("PUT", tool_token, second)
+    assert resp.status_code == 403 and "use limit" in resp.json()["detail"]
+    assert store.get_blob_metadata(second) is None
+
+    expired = make_keypair(tool=True)
+    set_space_state(space, f"auth/tools/{expired['id']}", {"tool_id": expired["id"], "expires_at": 1},
+                    admin_token, admin_kp)
+    set_space_state(space, f"auth/tools/{expired['id']}/rights/up", BLOB_UPLOAD, admin_token, admin_kp)
+    expired_token = authenticate_with_challenge(space, expired["id"], expired["private"])
+    resp = call("PUT", expired_token, second)
+    assert resp.status_code == 403 and "expired" in resp.json()["detail"]
+
+
+# ----------------------------------------------------------------------------
+# L15: capability grants count the grantor's roles
+# ----------------------------------------------------------------------------
+
+def test_l15_capability_grant_counts_the_grantors_roles(unique_space, admin):
+    admin_kp, admin_token = admin
+    set_space_state(unique_space, "auth/roles/granter/rights/grant", GRANT_RIGHTS, admin_token, admin_kp)
+    set_space_state(unique_space, "auth/roles/granter/rights/chat", CHAT_WRITE, admin_token, admin_kp)
+    alice, bob = make_keypair(), make_keypair()
+    add_user(unique_space, admin_kp, admin_token, alice, {"notes": DATA_NOTES_WRITE})
+    add_user(unique_space, admin_kp, admin_token, bob, {})
+    set_space_state(unique_space, f"auth/users/{alice['id']}/roles/granter",
+                    {"user_id": alice["id"], "role_id": "granter"}, admin_token, admin_kp)
+    alice_token = authenticate_with_challenge(unique_space, alice["id"], alice["private"])
+
+    # The right to grant, and the right granted, both come from the role
+    set_space_state(unique_space, f"auth/users/{bob['id']}/rights/chat", CHAT_WRITE, alice_token, alice)
+    # A direct right, granted with the role's grant right
+    set_space_state(unique_space, f"auth/users/{bob['id']}/rights/notes", DATA_NOTES_WRITE, alice_token, alice)
+    with pytest.raises(ValueError, match="capability grant"):
+        set_space_state(unique_space, f"auth/users/{bob['id']}/rights/god", GOD, alice_token, alice)
+    assert unique_space.check_permission(bob["id"], "create", "topics/chat/messages/")
+
+    # The engine judges role expiry at the time of the grant
+    authz, sid = unique_space.authz, unique_space.space_id
+    path = f"auth/users/{bob['id']}/rights/x"
+    set_space_state(unique_space, f"auth/users/{alice['id']}/roles/granter",
+                    {"user_id": alice["id"], "role_id": "granter", "expires_at": 2_000_000_000_000},
+                    admin_token, admin_kp)
+    assert authz.verify_capability_grant(sid, path, CHAT_WRITE, alice["id"], at_time=1_999_999_999_999)
+    assert not authz.verify_capability_grant(sid, path, CHAT_WRITE, alice["id"], at_time=2_000_000_000_001)
+
+    # Once the role has expired, it no longer counts, for role or direct rights
+    set_space_state(unique_space, f"auth/users/{alice['id']}/roles/granter",
+                    {"user_id": alice["id"], "role_id": "granter", "expires_at": 1}, admin_token, admin_kp)
+    for cap_id, cap in (("chat2", CHAT_WRITE), ("notes2", DATA_NOTES_WRITE)):
+        with pytest.raises(ValueError, match="capability grant"):
+            set_space_state(unique_space, f"auth/users/{bob['id']}/rights/{cap_id}", cap, alice_token, alice)
+
+
+def test_l15_tool_grant_counts_the_creators_roles(unique_space, admin):
+    admin_kp, admin_token = admin
+    for cap_id, cap in (("grant", GRANT_RIGHTS), ("chat", CHAT_WRITE), ("tools", MAKE_TOOLS)):
+        set_space_state(unique_space, f"auth/roles/granter/rights/{cap_id}", cap, admin_token, admin_kp)
+    alice, bob, tool = make_keypair(), make_keypair(), make_keypair(tool=True)
+    add_user(unique_space, admin_kp, admin_token, alice, {})
+    add_user(unique_space, admin_kp, admin_token, bob, {})
+    set_space_state(unique_space, f"auth/users/{alice['id']}/roles/granter",
+                    {"user_id": alice["id"], "role_id": "granter"}, admin_token, admin_kp)
+    alice_token = authenticate_with_challenge(unique_space, alice["id"], alice["private"])
+    set_space_state(unique_space, f"auth/tools/{tool['id']}", {"tool_id": tool["id"]}, alice_token, alice)
+    set_space_state(unique_space, f"auth/tools/{tool['id']}/rights/grant", GRANT_RIGHTS, alice_token, alice)
+    tool_token = authenticate_with_challenge(unique_space, tool["id"], tool["private"])
+    set_space_state(unique_space, f"auth/users/{bob['id']}/rights/chat", CHAT_WRITE, tool_token, tool)
+    with pytest.raises(ValueError, match="capability grant"):
+        set_space_state(unique_space, f"auth/users/{bob['id']}/rights/god", GOD, tool_token, tool)
+    delete_space_state(unique_space, f"auth/users/{alice['id']}/roles/granter", admin_token, admin_kp)
+    with pytest.raises(ValueError):
+        set_space_state(unique_space, f"auth/users/{bob['id']}/rights/chat2", CHAT_WRITE, tool_token, tool)
 
 
 # ============================================================================

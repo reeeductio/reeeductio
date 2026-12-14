@@ -856,15 +856,23 @@ async def upload_blob(
     # Check if blob store supports pre-signed URLs
     upload_url = blob_store.get_upload_url(blob_id, max_size=max_blob_size)
     if upload_url:
-        # Authorize before returning pre-signed URL
+        # Authorize before returning pre-signed URL: the same checks as a
+        # direct upload (create on blobs/{blob_id}; for a tool, its expiry and
+        # use limit, with the use counted now, L16)
         try:
+            use_limit = space._tool_write_gate(user_id, int(time.time() * 1000))
             space.authorize_blob_upload(user_id, credentials.credentials, blob_id)
+            reserved = space._reserve_tool_use(user_id, use_limit)
         except ValueError as e:
             raise HTTPException(status_code=403, detail=str(e))
 
         # Create blob metadata reference before client uploads
         # This ensures the blob is tracked even if client uploads directly to S3
-        blob_store.add_blob_reference(blob_id, space_id, user_id)
+        try:
+            blob_store.add_blob_reference(blob_id, space_id, user_id)
+        except Exception:
+            space._release_tool_use(user_id, reserved)
+            raise
 
         # Note: For S3 presigned URLs, size limit cannot be enforced in the URL itself.
         # Clients should validate size before upload. Size will be checked when metadata
@@ -948,7 +956,7 @@ async def delete_blob(
     blob_id: str,
     credentials: HTTPAuthorizationCredentials = Depends(security)
 ):
-    """Delete a blob (only by uploader or space admin)"""
+    """Delete a blob reference (needs delete on blobs/{blob_id})"""
     # Get space and extract user from token
     space = space_manager.get_space(space_id)
     payload = space.verify_jwt(credentials.credentials)

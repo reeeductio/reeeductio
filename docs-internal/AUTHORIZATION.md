@@ -19,7 +19,7 @@ Each capability contains
 
 A new capability may be written to the state IFF
 1. The grantor public key is also a user in the space, or the space creator
-2. The grantor public key has at least as much power as is being granted (ie, a more powerful operation on a prefix of the granted prefix)
+2. The grantor public key has at least as much power as is being granted (ie, a more powerful operation on a prefix of the granted prefix), counting everything it holds at the time of the grant: its direct capabilities and the capabilities of its unexpired roles (AUDIT_2026_11 L15; role grants are checked the same way)
 3. The grantor public key is authorized to write or create under the prefix /auth/users/{u_p_k}/rights/
 
 The space creator key is the super-admin and is always implicitly authorized to perform any action in the space.
@@ -78,7 +78,7 @@ This is parallel to user storage:
 * User capabilities: `auth/users/{user_public_key}/rights/{cap_id}`
 
 The key differences between tools and users are:
-1. **No ambient authority** - Tools ONLY have the capabilities explicitly granted in `auth/tools/{id}/rights/`, and only as far as their creator also holds them. They cannot read messages, access user data, upload or download blobs, or perform any actions without explicit capabilities. However, tools CAN authenticate via challenge/verify to obtain JWT tokens for making API requests (e.g., security camera uploading photos).
+1. **No ambient authority** - Tools ONLY have the capabilities explicitly granted in `auth/tools/{id}/rights/`, and only as far as their creator also holds them. They cannot read messages, access user data, upload or download blobs (which needs a capability for users too, see [Blobs need capabilities](#blobs-need-capabilities)), or perform any actions without explicit capabilities. However, tools CAN authenticate via challenge/verify to obtain JWT tokens for making API requests (e.g., security camera uploading photos).
 2. **Use-count limiting** - Tools can have a `use_limit` field: the number of writes the tool may ever make (see [Tool use limits](#tool-use-limits))
 3. **Expiration** - Tools can have an `expires_at` timestamp (ms) after which the server refuses their writes
 
@@ -169,7 +169,7 @@ For example, if Alice holds `write state/profiles/{self}` and gives her tool the
 **Grants.** When a tool grants a capability (`auth/users/{id}/rights/…`, `auth/tools/{id}/rights/…`, `auth/roles/{id}/rights/…`) or a role (`auth/users/{id}/roles/{role}`):
 
 1. it needs `create` (or `write`) permission on the grant's path from `E(T)`, which is what limits an invitation tool to granting one role: `{"op": "create", "path": "state/auth/users/{any}/roles/user"}`; and
-2. what it grants must be within the creator's rights: the ordinary user grant check (the right to grant, plus a superset of what is granted) is run against the creator, as they stand at the time of the grant.
+2. what it grants must be within the creator's rights: the ordinary user grant check (the right to grant, plus a superset of what is granted) is run against the creator, as they stand at the time of the grant, counting the creator's direct capabilities and unexpired roles.
 
 The tool itself doesn't need to hold what it grants. Without rule 2, a user with tool-creation and grant rights could create a tool, give it the grant right, and have it grant the user anything (AUDIT_2026_11 H6).
 
@@ -178,7 +178,7 @@ The tool itself doesn't need to hold what it grants. Without rule 2, a user with
 **Invitations.** An invitation is a tool with `create state/auth/users/{any}` and `create state/auth/users/{any}/roles/user`, made by someone who could add the user themselves:
 
 - made by the space owner, it always works;
-- made by a non-admin user, it works as long as that user can add users and grant the `user` role: they need `create` on `auth/users/{any}` and the right to grant roles, and must hold every capability of the `user` role (normally because they have the role). To give the invitation its two capabilities they also need the right to grant capabilities and to hold those two directly (capability grants are checked against the grantor's direct rights, not their roles);
+- made by a non-admin user, it works as long as that user can add users and grant the `user` role: they need `create` on `auth/users/{any}` and the right to grant roles, and must hold every capability of the `user` role (normally because they have the role). To give the invitation its two capabilities they also need the right to grant capabilities and to hold those two. All of these may come from roles: grants count the grantor's direct capabilities and unexpired roles alike (before L15 was fixed, capability grants counted only direct ones);
 - made by a user who can't grant `user`, the invitation can add the new user entry but its role grant is rejected.
 
 If the creator later loses those rights, or is removed, the invitation stops working.
@@ -196,6 +196,36 @@ A tool with `"use_limit": N` in its registration may make at most N successful w
 - **Expiry:** once `expires_at` (ms) has passed, the server refuses all the tool's writes. Reads and logins by an expired tool aren't blocked yet (AUDIT_2026_11 M4).
 
 The count lives on the server (it's operational metadata, not state), so clients can't check it; see M4.
+
+### Blobs need capabilities
+
+Blob operations are ordinary capability checks, for users and tools alike, through `check_permission` on `blobs/{blob_id}`:
+
+- **upload** (direct, or requesting a presigned S3 upload URL): `create`;
+- **download** (direct, or a presigned download URL): `read`, and the blob must be referenced in this space (that decides which blobs belong to the space, not who may act on them);
+- **delete** (removes the caller's reference): `delete`, and the blob must be referenced in this space.
+
+`must_be_owner` on a blob capability means the holder has a reference to the blob in this space, i.e. uploaded it to the space. Every case also needs a JWT for a current member. There is no ambient blob access: a member with no blob capability can do nothing with blobs (this replaced "any member may upload and download; the uploader or the admin may delete"). The recommended capabilities for whatever role a space gives its ordinary members (say `user`):
+
+```
+auth/roles/user/rights/upload-blobs     → {"op": "create", "path": "blobs/{any}"}
+auth/roles/user/rights/download-blobs   → {"op": "read",   "path": "blobs/{any}"}
+auth/roles/user/rights/delete-own-blobs → {"op": "delete", "path": "blobs/{any}", "must_be_owner": true}
+```
+
+A moderator gets `delete` on `blobs/{any}` without `must_be_owner`. The space owner holds everything.
+
+A tool's blob checks are the same checks of `E(T)`: it needs its own capability on `blobs/…`, and its creator needs the same capability (borrowing). Note that `must_be_owner` is resolved per principal, like `{self}`: a tool that uploaded a blob owns it, but its creator doesn't, so an owner-only delete held by both doesn't let the tool delete its own upload; the creator needs an unrestricted `delete`.
+
+Blobs aren't in the state chain, so clients don't replay these checks; the shared scenarios check blob uploads as plain `create blobs/{id}` permission checks.
+
+### What isn't capability-based
+
+Everything a member does to a resource is a capability check (for a tool, of `E(T)`), except these membership rules, which are about who belongs to the space rather than about acting on a resource:
+
+- login (challenge/verify) and connecting to the WebSocket stream: any current member, users and tools (a tool whose creator is gone can still log in, but has no rights);
+- reading the `state` topic (`GET /topics/state/messages`, its alias `GET /state`, and `state` messages on the stream): any valid JWT for the space over REST, a current member on the stream (L2 is open; this includes tools). Reading one state path (`GET /state/{path}`) and reading a state message by hash are capability checks;
+- OPAQUE: only the space admin may create the OPAQUE setup, and only members may register OPAQUE usernames.
 
 ### Real-time stream (WebSocket)
 

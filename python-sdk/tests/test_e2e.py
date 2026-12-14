@@ -8,6 +8,7 @@ import pytest
 import json
 
 from reeeductio import Space, Ed25519KeyPair, generate_keypair, NotFoundError
+from reeeductio.exceptions import ReeeductioError
 
 pytestmark = pytest.mark.e2e
 
@@ -191,6 +192,33 @@ class TestPlaintextBlobs:
         created = space.upload_plaintext_blob(data)
         downloaded = space.download_plaintext_blob(created.blob_id)
         assert downloaded == data
+
+
+class TestMemberBlobs:
+    """Blobs need capabilities: a member has no ambient blob access (the owner holds every right)."""
+
+    def test_member_needs_blob_capabilities(self, space):
+        member = generate_keypair()
+        member_id = member.to_user_id()
+        space.add_user(member_id)
+        with Space(space.space_id, member_id, member.private_key, space.symmetric_root, space.base_url) as m:
+            with pytest.raises(ReeeductioError):
+                m.upload_plaintext_blob(b"no blob capability")
+            owners = space.upload_plaintext_blob(b"uploaded by the owner")
+            with pytest.raises(ReeeductioError):
+                m.download_plaintext_blob(owners.blob_id)
+
+            # The recommended member capabilities: upload, download, delete own
+            space.grant_capability_to_user(member_id, "blob_up", {"op": "create", "path": "blobs/{any}"})
+            space.grant_capability_to_user(member_id, "blob_get", {"op": "read", "path": "blobs/{any}"})
+            space.grant_capability_to_user(
+                member_id, "blob_del", {"op": "delete", "path": "blobs/{any}", "must_be_owner": True}
+            )
+            mine = m.upload_plaintext_blob(b"uploaded by the member")
+            assert m.download_plaintext_blob(owners.blob_id) == b"uploaded by the owner"
+            with pytest.raises(ReeeductioError):
+                m.delete_blob(owners.blob_id)  # Owner-only: not theirs
+            m.delete_blob(mine.blob_id)
 
 
 class TestEncryptedBlobs:

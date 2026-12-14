@@ -38,9 +38,23 @@ A **capability** is a single permission: one operation on one resource path. Eve
 - `{...}` — matches any number of segments at any depth
 - `{self}` — matches the authenticated user's own ID (useful for "each user can only write their own profile")
 
+### Blobs need capabilities
+
+Uploading, downloading and deleting blobs (encrypted files) needs a capability on `blobs/...`, like everything else. Being a member of the space doesn't give blob access on its own. Most spaces add these to whatever role their ordinary members get (for example a `user` role):
+
+| Capability | Allows |
+|------------|--------|
+| `{"op": "create", "path": "blobs/{any}"}` | uploading blobs |
+| `{"op": "read", "path": "blobs/{any}"}` | downloading the space's blobs |
+| `{"op": "delete", "path": "blobs/{any}", "must_be_owner": true}` | deleting blobs you uploaded |
+
+A moderator who may delete anyone's blobs gets `delete` on `blobs/{any}` without `must_be_owner`. See [Manage Permissions](../how-to/manage-permissions.md#blobs-need-capabilities).
+
 ### Tool accounts
 
 **Tools** are bot or service accounts. They authenticate just like users but have no ambient authority — every operation must be covered by an explicit capability. This makes them safe to use for automation without risking accidental privilege escalation.
+
+A tool also borrows its creator's rights: it can only do what both its own capabilities *and* the user who created it allow. So a tool that uploads blobs needs `create` on `blobs/...`, and so does its creator.
 
 ---
 

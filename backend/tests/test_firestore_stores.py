@@ -286,6 +286,8 @@ def firestore_space(firestore_emulator, unique_admin_keypair):
     "test_h9_recreating_a_tool_keeps_its_count",
     "test_h9_data_writes_are_counted",
     "test_h9_concurrent_tool_data_writes_never_exceed_limit",
+    "test_l15_capability_grant_counts_the_grantors_roles",
+    "test_l15_tool_grant_counts_the_creators_roles",
 ])
 def test_audit_space_tests_on_firestore(firestore_space, name, monkeypatch):
     from . import test_audit_2026_11 as audit

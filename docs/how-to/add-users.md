@@ -73,7 +73,7 @@ The `symmetric_root` is the shared secret that unlocks encryption for the space.
 
 ### Step 3 — Assign a role (optional but recommended)
 
-Without a role, a newly added user has no capabilities and can't read or write anything. Assign them a role:
+Without a role, a newly added user has no capabilities and can't read or write anything, or upload or download files (blobs need capabilities too; see [Blobs need capabilities](manage-permissions.md#blobs-need-capabilities)). Assign them a role:
 
 === "Python"
 
