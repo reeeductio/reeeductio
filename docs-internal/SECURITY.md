@@ -89,6 +89,12 @@ Roles provide reusable permission sets for users
 - Users inherit all capabilities from their assigned roles
 - Role grants can have optional expiration times
 
+### Expiry trust boundary (accepted risk)
+
+Where implemented, clock-based role, capability, tool and invitation `expires_at` checks are retained as a defense for an **honest server against malicious clients**, including backdated writes within the accepted clock-skew rules. They provide **no guarantee against a compromised or malicious server**. The server controls unsigned `server_timestamp` values and can replay old signed messages and state; a signed `state_head` identifies a chain position, not a trusted wall-clock time.
+
+This risk was explicitly accepted on 2026-12-26 and is decoupled from M2's signed-authorization work. Do not rely on `expires_at` as a compromised-server security boundary or describe signed state anchors as solving expiry. See [M2_DESIGN.md](M2_DESIGN.md#5-clock-based-expiry-is-decoupled-and-risk-accepted).
+
 
 ## Authentication
 

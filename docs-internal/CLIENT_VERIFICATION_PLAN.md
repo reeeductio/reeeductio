@@ -17,7 +17,7 @@ The key fact behind the whole plan: **a valid signature proves nothing unless th
 
 ### Out of scope
 
-A removed member working with a malicious server can still backdate data writes. See the known limit under step 3.
+A removed member working with a malicious server can still backdate data writes. See the known limit under step 3. Protection against a compromised server for clock-based authorization expiry is also risk-accepted; see the expiry rule below.
 
 For state and messages, the goal is **fork detection**, not fork prevention. A malicious server can always drop the end of a chain, and a member working with it can then append a different history. A client with a local store has a head it has already seen, so a chain that doesn't contain that head proves a fork or rollback. That is a hard failure. The head is stored explicitly per topic and never chosen by timestamp; see "Local store: fork anchors" below. A brand-new client can't detect this. Closing that gap would need clients to compare heads with each other (for example signed checkpoints passed between them), which is future work.
 
@@ -112,7 +112,7 @@ The backend didn't enforce member removal: a delete (empty data) still counted a
 - **No cascade.** A member is trusted (active) if their registration currently exists and says `"enabled": true` (AUDIT_2026_11 M9), and its signer was active when it was written. Removing someone doesn't remove the members they added. Otherwise, deleting a used invitation tool would lock out everyone who joined with it.
 - **Server checks current state; clients look into the past.** Every incoming write is checked against current state. The server's only look at history is a tampering guard: it walks a registration's signers back to the space admin, each as of when they signed. That answer never changes, so it's cached per registration message. It isn't perfect, but it catches records inserted straight into the database.
 - **Timestamps strictly increase along each topic's chain.** Each message gets a timestamp later than the one it links to, so "state as of time T" is never ambiguous.
-- **Role expiry is compared with the event's own time:** the new message's `server_timestamp`, or a data entry's `signed_at`. The server and replaying clients get the same answer.
+- **Clock-based authorization expiry is an honest-server defense only (risk accepted 2026-12-26).** Where implemented, an honest backend compares role, capability, tool or invitation `expires_at` with the event's own time: the new message's `server_timestamp`, or a data entry's `signed_at`. This defends against malicious clients within the accepted clock-skew rules. A malicious server controls unsigned timestamps and can replay old signed messages and state, so clients get no compromised-server expiry guarantee. This is decoupled from M2's signed-authorization work.
 - **Port what's enforced, not what's written.** `verify_tool_creation` is never called. Tool creation is authorized by `create` on `state/auth/tools/{id}`, plus the usual capability-grant checks. Granting an individual capability counts only the granter's direct rights, while role grants also count rights held through roles. That difference is unchanged for now.
 - Removed: the chain-of-trust cache (never cleared), the defensive signer checks (they read `signed_by`, a field state messages don't have, so they never ran), and the self-signed check (it would have revoked members who edit their own registration).
 
@@ -123,7 +123,7 @@ Tests: [test_member_removal.py](../backend/tests/test_member_removal.py).
 - The client replays the `state` topic forward from `prev_hash = null`, never from a starting point the server picks. It keeps the result in its local store. The only starting trust is the root key, which is `space_id`. The first message needs no special rule: the general rule below applies to the empty state, in which only the root key has any rights, so only the root key can write it.
 - Each new state message is checked against the state just before it: valid hash and signature, a trusted sender, and the capability for that operation (`create`, `modify` or `delete` on `state/{path}`).
 - The rules are ported from the backend's [authorization.py](../backend/authorization.py): the chain of trust back to the creator's public key, plus capability and role evaluation. They must match exactly. An honest server applies the same rules on write, so any message the client rejects means the server misbehaved. That is a hard failure, not a fork to resolve.
-- Order comes from the hash chain only. `server_timestamp` is not covered by the hash, so it is never used to decide anything.
+- **M2 target:** order and the selected authorization context come from the hash chain and signed `state_head`, not from `server_timestamp`. Until M2 lands, timestamp-based authorization-context selection remains a known limitation. `server_timestamp` is unsigned; its use in clock-based expiry is only the accepted honest-server behavior described above.
 - This is state resolution, but done once and only forward. Nothing ever re-resolves the past.
 - The same replayed state is used to authorize message senders on other topics.
 

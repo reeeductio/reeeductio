@@ -209,7 +209,7 @@ A tool with `"use_limit": N` in its registration may make at most N successful w
 - **Atomicity:** the use is counted after the write has been authorized and just before it is committed, with one atomic "increment if below limit" step (a conditional `UPDATE` on SQL, a transaction on Firestore), and given back if the commit fails. Parallel requests, on any number of server instances, can't exceed the limit.
 - **The counter** is created (at 0) when the tool's registration is created by an authorized write, only if no counter exists. Nothing resets it: deleting and re-creating the tool keeps its count.
 - **Malformed limits fail closed:** a `use_limit` that isn't a non-negative integer, or an `expires_at` that isn't a number, stops the tool writing.
-- **Expiry:** once `expires_at` (ms) has passed, the server refuses all the tool's writes. Reads and logins by an expired tool aren't blocked yet (AUDIT_2026_11 M4).
+- **Expiry:** once `expires_at` (ms) has passed, an honest server refuses all the tool's writes. Reads and logins by an expired tool aren't blocked yet (AUDIT_2026_11 M4). This is a defense against malicious clients, not a compromised-server guarantee; that risk is accepted (see [SECURITY.md](SECURITY.md#expiry-trust-boundary-accepted-risk)).
 
 The count lives on the server (it's operational metadata, not state), so clients can't check it; see M4.
 

@@ -1,12 +1,12 @@
 # M2 design baseline — unsigned `server_timestamp`
 
-Status: design baseline agreed 2026-12-26; not implemented. The exact signed-byte layout/signature version, wall-clock expiry trust model, and cross-topic state-head atomicity design on SQL and Firestore remain decisions to settle before implementation.
+Status: design baseline agreed 2026-12-26; not implemented. Clock-based expiry is decoupled and risk-accepted as described in section 5. The exact signed-byte layout/signature version and cross-topic state-head atomicity design on SQL and Firestore remain decisions to settle before implementation.
 
-This note records the implementation constraints for audit finding M2. It is intentionally narrower than a freshness or collusion-defense protocol. reeeductio prioritizes simplicity over perfection, and collusion between a malicious server and a user is out of scope.
+This note records the implementation constraints for audit finding M2. It is intentionally narrower than a freshness or collusion-defense protocol. reeeductio prioritizes simplicity over perfection, and collusion between a malicious server and a user is out of scope. Clock-based authorization expiry is also decoupled: it remains an honest-server defense against malicious clients, with no guarantee against a compromised or malicious server (section 5).
 
 ## 1. Goal and non-goals
 
-**Goal:** stop the server from changing a client's authorization decision by editing an unsigned `server_timestamp`. A signed state anchor selects the authorization context; the timestamp remains useful as untrusted transport and query metadata.
+**Goal:** stop the server from changing which signed state context authorizes a message by editing an unsigned `server_timestamp`. A signed state anchor selects the authorization context; the timestamp remains useful as untrusted transport and query metadata.
 
 **Non-goals:**
 
@@ -14,9 +14,9 @@ This note records the implementation constraints for audit finding M2. It is int
 - preventing replay or omission of old signed messages;
 - protecting an offline victim from a server working with a user;
 - providing a global order between independent topic chains; or
-- providing a trusted wall clock for role and capability expiry.
+- providing a trusted wall clock for role, capability, tool or invitation expiry.
 
-A server alone cannot forge a new user signature. The server-only case is therefore manipulation of a signature it already possesses, including a signature captured from a post attempt, and the resulting false acceptance or rejection.
+A server alone cannot forge a new user signature. The server-only case is therefore manipulation of a signature it already possesses, including a signature captured from a post attempt, and the resulting false acceptance or rejection of the authorization context. Risk-accepted expiry outcomes are excluded from this goal as described in section 5.
 
 ## 2. Message format and signature version
 
@@ -51,16 +51,15 @@ For every message received from the server:
 
 Historical anchors remain valid on reads. Requiring the current head on every read would make old messages unreadable after every subsequent state change. The signed anchor prevents the server from silently substituting a different authorization context; it does not prevent replay of the complete old signed message.
 
-## 5. Wall-clock expiry is an explicit remaining decision
+## 5. Clock-based expiry is decoupled and risk-accepted
 
-A state hash identifies a chain position, not trusted wall-clock time. Consequently, this baseline does **not** by itself solve role or capability `expires_at` semantics.
+A state hash identifies a chain position, not trusted wall-clock time. Consequently, signed state-head authorization does **not** solve role, capability, tool or invitation `expires_at` semantics.
 
-The recommended first increment is to leave the existing expiry behavior unchanged and document it as a remaining M2 limitation, rather than adding another signed time field in the same change. M2 must not be marked fully fixed until one of these follow-up designs is chosen:
+**Decision (2026-12-26):** retain the existing clock-based expiry checks as a defense for an **honest server against malicious clients**, including backdated writes within the accepted clock-skew rules. Risk-accept that they provide **no protection when the server is compromised or malicious**. A malicious server controls unsigned `server_timestamp` values and can replay old signed messages and state; clients cannot derive a trusted wall clock from `state_head`.
 
-- add a signed writer-time field with backend clock-skew checks and explicitly accept its residual malicious-writer limitations; or
-- change expiry semantics to use a different, explicitly specified trust model.
+No signed writer-time field or alternative expiry protocol is part of M2. The existing expiry behavior may remain unchanged, but its outcome is outside M2's client-side guarantee and test claims. Do not describe signed anchors as fixing expiry or rely on `expires_at` as a compromised-server security boundary. This accepted risk is stated in SECURITY.md and CLIENT_VERIFICATION_PLAN.md.
 
-This exception must be stated in SECURITY.md and CLIENT_VERIFICATION_PLAN.md. It is not hidden by the signed-anchor work.
+Expiry is therefore not an M2 implementation blocker. M2's done criteria cover the signed authorization context and live WebSocket watermark only; they do not include a compromised-server expiry guarantee.
 
 ## 6. Live WebSocket high-water mark
 
@@ -81,12 +80,12 @@ The baseline live rule still authorizes at the signed historical anchor. If old-
 ## 7. Required tests before calling the work done
 
 - Cross-codebase hash/signature vectors for the new field and version, including null anchors and state messages.
-- Changing `server_timestamp` does not change the authorization result; changing `state_head` invalidates the signature.
+- For REST history, gap fills and replay, changing `server_timestamp` does not change the state view or authorization context selected for a message; changing `state_head` invalidates the signature. Live-watermark acceptance and expiry outcomes are separate rules (sections 5 and 6).
 - Unknown anchors are rejected; valid historical anchors remain accepted; regular messages cannot use an anchor outside the verified chain.
 - State messages with `state_head != prev_hash` are rejected.
 - Backend stale-head conflicts and concurrent state/append cases on SQL and Firestore.
 - Live older-than-watermark messages fail explicitly; invalid future messages do not advance the mark; history and gap fills remain exempt.
 - Reconnect and subscription-change re-baselining, plus Python sync/async parity and TS stream coverage.
-- Documentation tests or review checks confirm that no document claims freshness, global ordering, or collusion protection.
+- Documentation tests or review checks confirm that no document claims freshness, global ordering, collusion protection, or compromised-server expiry protection.
 
 The existing TS backdated-removal `it.fails` test encodes the retired server–user collusion goal. Replace it with the applicable tests above when implementation starts; do not leave it as a permanent expected failure or claim that a signed anchor alone makes it pass.
