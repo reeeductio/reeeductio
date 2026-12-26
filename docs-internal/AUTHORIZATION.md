@@ -6,7 +6,7 @@ The basic idea is to use some sub-tree of the space's state space to store authe
 
 ## The Basic Scheme
 
-In the most basic version of this scheme, we store user keys under /auth/users/{user_public_key} with the user's capabilities in /auth/users/{u_p_k}/rights/{cap_id}.  Each capability (like every state entry) must be signed by a valid public key that is authorized to write there.
+In the most basic version of this scheme, we store user keys under /auth/users/{user_public_key} with the user's capabilities in /auth/users/{u_p_k}/rights/{cap_id}.  Each capability (like every state entry) must be signed by a valid public key that is authorized to write there.  A user counts only while their entry says `"enabled": true` (see [Active members](#active-members-enabled-disabled-removed)).
 
 Each capability contains
 * The public key for the subject (ie the user)
@@ -18,8 +18,8 @@ Each capability contains
 * The public key that granted the capability
 
 A new capability may be written to the state IFF
-1. The grantor public key is also a user in the space, or the space creator
-2. The grantor public key has at least as much power as is being granted (ie, a more powerful operation on a prefix of the granted prefix)
+1. The grantor public key is also an active user in the space, or the space creator
+2. The grantor public key has at least as much power as is being granted (ie, a more powerful operation on a prefix of the granted prefix), counting everything it holds at the time of the grant: its direct capabilities and the capabilities of its unexpired roles (AUDIT_2026_11 L15; role grants are checked the same way)
 3. The grantor public key is authorized to write or create under the prefix /auth/users/{u_p_k}/rights/
 
 The space creator key is the super-admin and is always implicitly authorized to perform any action in the space.
@@ -51,6 +51,22 @@ In order to grant a role to a user, the grantor must
 * Have power that dominates the role's power
 * Have write or create access to /auth/users/{u_p_k}/roles/
 
+## Active members: enabled, disabled, removed
+
+User and tool registrations (`auth/users/{id}`, `auth/tools/{id}`) carry an `enabled` field. A member is **active** only if their registration in force is a JSON object with `"enabled": true` (the JSON boolean), and its signer was active when they wrote it (checked back through history to the space owner). A missing registration, a missing field, `false`, any non-boolean value, or data that isn't a JSON object all read as **disabled**: the check fails closed. The space owner is always active.
+
+There is one active-membership check in each codebase, used for everything: login, every write (the signer must be active, for member creation and everything else), loading a member's rights and roles, a tool's creator, capability and role grants, blobs, and the WebSocket stream; and, on the client side, the state replay. `is_active_member` in `backend/authorization.py` (with `Space.is_active_member`) and `python-sdk/reeeductio/authz.py`, `isActiveMember` in `typescript-sdk/src/authz.ts`. A disabled member's rights and role grants stay in the state but are inert.
+
+**Removing someone means disabling them** (AUDIT_2026_11 M9). The SDK helpers `remove_user` / `removeUser` and `remove_tool` / `removeTool` write `{"user_id": …, "enabled": false}` (or `tool_id`) instead of deleting the entry. Because a disabled entry still exists, writing it again is a `modify`, not a `create`:
+
+- **Re-enabling needs `modify`** (or `write`) on `state/auth/users/{id}` (or `auth/tools/{id}`). Invitation tools hold only `create`, so an invitation (whose key may have been seen by many people) can't re-admit someone who was removed, or re-create them.
+- **Re-enabling restores the old rights.** Rights and role grants survive a plain removal, so they come back with the member. To remove them for good, `remove_user(…, purge=True)` / `removeUser(…, {purge: true})` disables the user *first*, then deletes their `auth/users/{id}/rights/…` and `…/roles/…` entries (for tools, `…/rights/…`). Disabling first means there's no point at which they are active with their rights in place. Re-enabling is just `add_user` / `createUser` again (for tools, re-writing the registration with `"enabled": true`).
+- **Deleting a registration outright is still allowed** (an accepted risk). A deleted path reads as absent, so it can then be re-created by anyone with `create` rights, invitation tools included, and the member comes back with whatever rights and role grants survived. The SDK helpers never delete registrations, so the safe path is the default.
+
+Disabling doesn't cascade, like removal: what a member granted, and the members they added, while active stay in place. The one exception is a tool's effective rights, which follow its creator: a tool whose creator is disabled has no rights (see [Tools borrow their creator's capabilities](#tools-borrow-their-creators-capabilities)).
+
+The cross-implementation cases (each non-`true` value, a disabled tool, an invitation trying to re-enable, a `modify` holder re-enabling, delete then re-create, a disabled creator, the purge order) are in `shared-test-fixtures/m9_enabled_scenarios.json`, run by all three test suites.
+
 ## Limited Use Tools
 
 It would be nice if we could give out limited "API key" style keys.
@@ -62,27 +78,29 @@ Another example is for "bot" accounts where I want to give limited access to som
 The big motivating example is letting users join the space from a text message.  This is *almost* like joining from a QR code.  In either case, we want to create some special key that can create new users in the room.  But we *do not* want the key itself to be usable as a user key.  We don't want it posting messages, and we definitely don't want it downloading and decrypting everything that's already in the room.  The naive version would be to include the symmetric root key in the invite / QR code.  But then if we are not careful, if the join key is a full user key, then anyone who learns the invite can connect to the space as the join key, download all of our messages (and our state) and decrypt everything, all without ever being detected.  So we definitely don't want that.  It seems the solution is to make the join key *not* a full regular user in the space.  So then a new user (either legitimate or a bad guy who saw the invite) must create a new user key in the space WHERE WE CAN SEE THEM, and only then can they download our data and use the symmetric root to decrypt it.  An incremental improvement above and beyond that would be to encrypt the symmetric root with a key-wrap key (KWK) and save it somewhere in the state.  We include the KWK in the invite instead of the root key.  Then the new users can connect, download the wrapped key, and unwrap with the KWK to recover the root secret.  It doesn't prevent a malicious chat platform from stealing all of our stuff, but it does prevent them from doing it without our notice.
 
 I think the critical factor for tools must be that a tool has different authorization requirements from those of a user.
-* A tool can create users and tools, and can grant rights.  Unlike a user, it is not required to have all of the powers that it itself is granting.  So for example we can have a tool that can create new users, and can grant them the "user" role even though it does not have that role itself.  It can only create users (and grant the role if we want to make it explicit).
+* A tool acts on behalf of the user who created it, and borrows that user's capabilities: it can do only what *both* its own capabilities and its creator's current rights allow (see [Tools borrow their creator's capabilities](#tools-borrow-their-creators-capabilities)). So a tool is a narrowing of its creator, never an extension.
+* A tool can create users and grant rights and roles. Unlike a user, it is not required to *hold* what it grants: an invitation tool grants the "user" role without having it. But everything it grants must be within its creator's rights.
+* Only users create tools: a tool registration is valid only if a user sends it, so a tool can never register (or re-register) a tool. Other writes by tools under `auth/tools/` (tool rights) are ordinary writes, bounded like everything else a tool does.
 * A tool does not inherit any rights other than those it is explicitly granted in the state
 
 As an extra step, it would be cool if each tool could have a limited number of uses.  (Like in Minecraft, ha!) This requires the space to keep track of the use count for each tool, but oh well that's not *too* much extra work.  All we need is one more table in the database.
 
-Tools are stored in the space state just like users, but under a different prefix:
-* Tool metadata: `auth/tools/{tool_public_key}`
+Tools are stored in the space state just like users, but under a different prefix, and are active only while enabled, like users:
+* Tool metadata: `auth/tools/{tool_public_key}` (with `"enabled": true`)
 * Tool capabilities: `auth/tools/{tool_public_key}/rights/{cap_id}`
 
 This is parallel to user storage:
-* User metadata: `auth/users/{user_public_key}`
+* User metadata: `auth/users/{user_public_key}` (with `"enabled": true`)
 * User capabilities: `auth/users/{user_public_key}/rights/{cap_id}`
 
 The key differences between tools and users are:
-1. **No ambient authority** - Tools ONLY have the capabilities explicitly granted in `auth/tools/{id}/rights/`. They cannot read messages, access user data, or perform any actions without explicit capabilities. However, tools CAN authenticate via challenge/verify to obtain JWT tokens for making API requests (e.g., security camera uploading photos).
-2. **Use-count limiting** - Tools can have a `use_limit` field that decrements with each use
-3. **Expiration** - Tools can have an `expires_at` timestamp for auto-revocation
+1. **No ambient authority** - Tools ONLY have the capabilities explicitly granted in `auth/tools/{id}/rights/`, and only as far as their creator also holds them. They cannot read messages, access user data, upload or download blobs (which needs a capability for users too, see [Blobs need capabilities](#blobs-need-capabilities)), or perform any actions without explicit capabilities. However, tools CAN authenticate via challenge/verify to obtain JWT tokens for making API requests (e.g., security camera uploading photos).
+2. **Use-count limiting** - Tools can have a `use_limit` field: the number of writes the tool may ever make (see [Tool use limits](#tool-use-limits))
+3. **Expiration** - Tools can have an `expires_at` timestamp (ms) after which the server refuses their writes
 
 ### Tool Permission Model
 
-Tools use the same path-based capability system as regular users. Their capabilities are stored in the state at `auth/tools/{tool_public_key}/rights/{cap_id}` just like user capabilities are stored at `auth/users/{user_public_key}/rights/{cap_id}`.
+Tools use the same path-based capability system as regular users. Their capabilities are stored in the state at `auth/tools/{tool_public_key}/rights/{cap_id}` just like user capabilities are stored at `auth/users/{user_public_key}/rights/{cap_id}`. What a tool can actually do is further limited by its creator's rights (see [Tools borrow their creator's capabilities](#tools-borrow-their-creators-capabilities)).
 
 **Why tools grant roles, not arbitrary capabilities:**
 
@@ -103,14 +121,14 @@ auth/roles/camera → {"role_id": "camera", "description": "Upload photos only"}
 auth/roles/camera/rights/cap_001 → {"op": "create", "path": "photos/{...}", ...}
 
 // Tool definition
-auth/tools/T_camera_tool → {"tool_id": "T_camera_tool", "use_limit": 50, ...}
+auth/tools/T_camera_tool → {"tool_id": "T_camera_tool", "enabled": true, "use_limit": 50, ...}
 
 // Tool's capabilities
 auth/tools/T_camera_tool/rights/cap_001 → {"op": "create", "path": "auth/users/{any}"}
 auth/tools/T_camera_tool/rights/cap_002 → {"op": "create", "path": "auth/users/{any}/roles/camera"}
 ```
 
-This tool can create new users and grant them the "camera" role, but cannot grant any other role.
+This tool can create new users and grant them the "camera" role, but cannot grant any other role. Its creator must be able to do both too, and to grant every capability of the "camera" role: if they lose that, so does the tool.
 
 ### Path-Content Consistency Enforcement
 
@@ -130,16 +148,109 @@ This prevents attacks where a tool with permission to write `auth/users/U123/rol
 
 ### Tool Creation Requirements
 
-A tool can only be created if:
+A tool is created by writing its registration at `auth/tools/{tool_id}`, then its rights at `auth/tools/{tool_id}/rights/{cap_id}`. Each is an ordinary state write:
 
-1. Creator has `create` or `write` permission on `auth/tools/{tool_id}`
-2. **Creator has superset permission for each capability being granted to the tool**
-3. Tool definition is properly signed by creator
-4. Path-content consistency rules are satisfied (tool_id in data matches path)
+1. **Only users register tools.** A write that sets a tool registration (`auth/tools/{tool_id}` itself, create or modify) is rejected unless its sender is a user (a `U…` ID). The server rejects it, and a client replaying the state chain raises `UnauthorizedWriteError` on one, as for any write an honest server would reject.
+2. The registration needs `create` or `write` permission on `state/auth/tools/{tool_id}`, and the writer must be an active member (like every write).
+3. **Each right given to the tool goes through the grant check**: the writer must hold a superset of the capability (and the right to grant capabilities), exactly as when granting to a user.
+4. Every state write is signed by its writer.
 
-The critical security property is #2: you cannot create a tool more powerful than yourself. For example, if you only have the "user" role, you cannot create a tool with the capability `{"op": "create", "path": "auth/users/*/roles/admin"}` because you lack that capability yourself.
+The sender of the registration in force is the tool's **creator**. Rule 1 is also applied on read, failing closed: a registration whose sender isn't an active user gives that tool no rights at all, on the server and in client replay. That covers registrations left by older code, which let tools create tools, and any inserted straight into the database. (The space owner signs as its `U…` ID, so tools it creates are fine.)
 
-This prevents privilege escalation through tool creation.
+Other writes by tools under `auth/tools/` are ordinary writes. A tool with the right path permission in `E(T)` may write or delete rights for a tool, or delete a registration, and each such write goes through the usual checks; rights it writes for a tool are grants, so they must be within the writing tool's creator's rights, and they only take effect within the receiving tool's own creator's rights. There is no blanket ban, because the system's safety comes from `E(T) = R(T) ∩ R(creator(T))`, and no rule is needed that doesn't protect that property. The rule that the creator is a user is what keeps the model flat: no chains of tools, so no recursion and no cycles.
+
+Rule 3 means you cannot create a tool more powerful than yourself when you create it. The borrowing rule below keeps it that way afterwards.
+
+(The `tool_id` path-content consistency rule above is documented but not yet enforced on write. There used to be a `verify_tool_creation` check for these rules, but it was never called and has been removed.)
+
+### Tools borrow their creator's capabilities
+
+A tool's **effective rights** are the intersection of its own capabilities and its creator's current rights:
+
+```
+E(T) = R(T) ∩ R(creator(T))
+```
+
+`R(T)` is what is granted at `auth/tools/{T}/rights/`. `creator(T)` is the sender of the current `auth/tools/{T}` registration, and must be a currently active user (registered and enabled); otherwise `E(T)` is empty. `R(creator)` is everything the creator holds right now: their direct capabilities and their unexpired roles, or everything if the creator is the space owner.
+
+This applies to **every permission check a tool makes**, through the same `check_permission`: state writes and reads, topic messages and reads, data reads and writes, blob uploads, downloads and deletes, and the WebSocket read filter.
+
+**Intersection on concrete actions.** The intersection is not computed on capability patterns. Each concrete action `(op, path)` the tool attempts is allowed if and only if both of these hold:
+
+1. the tool's own capabilities allow it, with wildcards resolved against the tool: `{self}` is the tool's ID, `{other}` is anyone but the tool, and `must_be_owner` means the tool owns the resource; and
+2. the creator would be allowed to do the same action themselves, with wildcards resolved against the creator (the tool acts on the creator's behalf): `{self}` is the creator's ID, `{other}` is anyone but the creator, `must_be_owner` means the creator owns the resource, and role expiry is judged at the time of the action.
+
+For example, if Alice holds `write state/profiles/{self}` and gives her tool the same capability, the tool can write neither `profiles/{tool}` (Alice's `{self}` is Alice) nor `profiles/{alice}` (the tool's `{self}` is the tool). If Alice also holds `write state/profiles/{other}`, the tool can write `profiles/{tool}`.
+
+**Grants.** When a tool grants a capability (`auth/users/{id}/rights/…`, `auth/tools/{id}/rights/…`, `auth/roles/{id}/rights/…`) or a role (`auth/users/{id}/roles/{role}`):
+
+1. it needs `create` (or `write`) permission on the grant's path from `E(T)`, which is what limits an invitation tool to granting one role: `{"op": "create", "path": "state/auth/users/{any}/roles/user"}`; and
+2. what it grants must be within the creator's rights: the ordinary user grant check (the right to grant, plus a superset of what is granted) is run against the creator, as they stand at the time of the grant, counting the creator's direct capabilities and unexpired roles.
+
+The tool itself doesn't need to hold what it grants. Without rule 2, a user with tool-creation and grant rights could create a tool, give it the grant right, and have it grant the user anything (AUDIT_2026_11 H6).
+
+**Revocation cascades for tools, not for users.** Because `E(T)` is computed from the creator's rights at every check, a tool loses a right the moment its creator does, and loses everything if its creator is disabled or removed. The tool stays registered and enabled, but powerless. Grants made by *users* don't cascade (see "Removal doesn't cascade" in `is_active_member`): users are principals in their own right, and a user's rights stand on their own once granted. A tool is a delegation, a way for its creator to act with less than their full authority, so it can never be worth more than its creator. (What a tool already granted stays granted, like any user's grant: the users an invitation added remain members after its creator leaves.)
+
+**Invitations.** An invitation is a tool with `create state/auth/users/{any}` and `create state/auth/users/{any}/roles/user`, made by someone who could add the user themselves:
+
+- made by the space owner, it always works;
+- made by a non-admin user, it works as long as that user can add users and grant the `user` role: they need `create` on `auth/users/{any}` and the right to grant roles, and must hold every capability of the `user` role (normally because they have the role). To give the invitation its two capabilities they also need the right to grant capabilities and to hold those two. All of these may come from roles: grants count the grantor's direct capabilities and unexpired roles alike (before L15 was fixed, capability grants counted only direct ones);
+- made by a user who can't grant `user`, the invitation can add the new user entry but its role grant is rejected.
+
+If the creator later loses those rights, or is disabled or removed, the invitation stops working. An invitation can never re-enable a disabled user: that is a `modify` (see [Active members](#active-members-enabled-disabled-removed)).
+
+The rule is in one small place in each codebase: `invalid_tool_registration`, `tool_creator` and `_tool_permission` in `backend/authorization.py` (with the grant checks in `verify_capability_grant` / `verify_role_grant`); the same three in `python-sdk/reeeductio/authz.py`; `invalidToolRegistration`, `toolCreator` and `toolPermission` in `typescript-sdk/src/authz.ts`. The shared scenarios in `shared-test-fixtures/h6_tool_scenarios.json` are run by all three test suites.
+
+### Tool use limits
+
+A tool with `"use_limit": N` in its registration may make at most N successful writes, ever:
+
+- **What counts:** every write by the tool: a message post on any topic (including state writes, so a grant or a member creation is one use), a data write or delete, and a blob upload. Reads and logins don't count. A write that is rejected, or fails, doesn't count.
+- **Atomicity:** the use is counted after the write has been authorized and just before it is committed, with one atomic "increment if below limit" step (a conditional `UPDATE` on SQL, a transaction on Firestore), and given back if the commit fails. Parallel requests, on any number of server instances, can't exceed the limit.
+- **The counter** is created (at 0) when the tool's registration is created by an authorized write, only if no counter exists. Nothing resets it: deleting and re-creating the tool keeps its count.
+- **Malformed limits fail closed:** a `use_limit` that isn't a non-negative integer, or an `expires_at` that isn't a number, stops the tool writing.
+- **Expiry:** once `expires_at` (ms) has passed, the server refuses all the tool's writes. Reads and logins by an expired tool aren't blocked yet (AUDIT_2026_11 M4).
+
+The count lives on the server (it's operational metadata, not state), so clients can't check it; see M4.
+
+### Blobs need capabilities
+
+Blob operations are ordinary capability checks, for users and tools alike, through `check_permission` on `blobs/{blob_id}`:
+
+- **upload** (direct, or requesting a presigned S3 upload URL): `create`;
+- **download** (direct, or a presigned download URL): `read`, and the blob must be referenced in this space (that decides which blobs belong to the space, not who may act on them);
+- **delete** (removes the caller's reference): `delete`, and the blob must be referenced in this space.
+
+`must_be_owner` on a blob capability means the holder has a reference to the blob in this space, i.e. uploaded it to the space. Every case also needs a JWT for an active member. There is no ambient blob access: a member with no blob capability can do nothing with blobs (this replaced "any member may upload and download; the uploader or the admin may delete"). The recommended capabilities for whatever role a space gives its ordinary members (say `user`):
+
+```
+auth/roles/user/rights/upload-blobs     → {"op": "create", "path": "blobs/{any}"}
+auth/roles/user/rights/download-blobs   → {"op": "read",   "path": "blobs/{any}"}
+auth/roles/user/rights/delete-own-blobs → {"op": "delete", "path": "blobs/{any}", "must_be_owner": true}
+```
+
+A moderator gets `delete` on `blobs/{any}` without `must_be_owner`. The space owner holds everything.
+
+A tool's blob checks are the same checks of `E(T)`: it needs its own capability on `blobs/…`, and its creator needs the same capability (borrowing). Note that `must_be_owner` is resolved per principal, like `{self}`: a tool that uploaded a blob owns it, but its creator doesn't, so an owner-only delete held by both doesn't let the tool delete its own upload; the creator needs an unrestricted `delete`.
+
+Blobs aren't in the state chain, so clients don't replay these checks; the shared scenarios check blob uploads as plain `create blobs/{id}` permission checks.
+
+### What isn't capability-based
+
+Everything a member does to a resource is a capability check (for a tool, of `E(T)`), except these membership rules, which are about who belongs to the space rather than about acting on a resource:
+
+- login (challenge/verify) and connecting to the WebSocket stream: any active member, users and tools (a tool whose creator is disabled or gone can still log in, but has no rights);
+- reading the `state` topic (`GET /topics/state/messages`, its alias `GET /state`, and `state` messages on the stream): any valid JWT for the space over REST, an active member on the stream (L2 is open; this includes tools). Reading one state path (`GET /state/{path}`) and reading a state message by hash are capability checks;
+- OPAQUE: only the space admin may create the OPAQUE setup, and only members may register OPAQUE usernames.
+
+### Real-time stream (WebSocket)
+
+`/spaces/{space_id}/stream` sends a member each new message only if that member may read it through the REST API:
+
+- a message on topic `t` needs `read` on `topics/{t}/messages/`, the same check as `GET /topics/{t}/messages`;
+- a `state` message goes to any member, as `GET /topics/state/messages` allows (the stream additionally requires the member to still be active).
+
+Tools follow the same rules, so a tool only receives topics its effective rights let it read: it needs the read capability, and so does its creator. Membership is checked when the socket connects (a disabled or removed member's still-valid JWT is refused), at each keep-alive, and at each broadcast; a write that disables or deletes `auth/users/{id}` or `auth/tools/{id}` closes that member's open sockets. Each broadcast is checked against current state, so revoking a right or a role, or a role expiring, takes effect from the next message. (Decisions are cached per member and topic only until the state chain head moves or a relevant role expiry passes.)
 
 ### Path Syntax
 

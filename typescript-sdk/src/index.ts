@@ -97,11 +97,26 @@ export {
   createApiError,
 } from './exceptions.js';
 
+// Domain-separated signatures (see docs-internal/SIGNATURES.md)
+export {
+  AUTH_LABEL,
+  MESSAGE_LABEL,
+  DATA_LABEL,
+  SPACE_REGISTRATION_LABEL,
+  CHALLENGE_BYTES,
+  isCanonicalChallenge,
+  authSigningInput,
+  messageSigningInput,
+  dataSigningInput,
+  spaceRegistrationSigningInput,
+  sign,
+  verify,
+} from './signatures.js';
+export { signChallenge } from './auth.js';
+
 // Crypto utilities
 export {
   generateKeyPair,
-  signData,
-  verifySignature,
   computeHash,
   deriveKey,
   encryptAesGcm,
@@ -138,20 +153,21 @@ export {
   validateMessageChainWithAnchor,
   verifyMessageHash,
   verifyMessage,
+  validateMessageFields,
 } from './messages.js';
 
 // State operations
 export { getState, setState, getStateHistory } from './state.js';
 
 // Data operations
-export { computeDataSignature, verifyDataEntry, fetchStateHead, getData, setData } from './kvdata.js';
+export { computeDataSignature, verifyDataEntry, validateDataEntryFields, fetchStateHead, getData, setData } from './kvdata.js';
 
 // Blob operations
-export { computeBlobId, uploadBlob, downloadBlob, deleteBlob } from './blobs.js';
+export { computeBlobId, uploadBlob, downloadBlob, deleteBlob, checkPresignedUrl, verifyBlobContent } from './blobs.js';
 
 // Local message store
-export type { MessageStore, MessageStoreQuery } from './local_store.js';
-export { InMemoryMessageStore } from './local_store.js';
+export type { MessageStore, MessageStoreQuery, ChainHead } from './local_store.js';
+export { InMemoryMessageStore, advancesHead } from './local_store.js';
 export { IndexedDBMessageStore } from './local_store_idb.js';
 
 // Debug logging

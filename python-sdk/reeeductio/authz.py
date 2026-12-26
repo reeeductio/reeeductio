@@ -12,7 +12,8 @@ anything these reject means the server misbehaved. Where the backend
 documents a rule it doesn't actually enforce, these follow what it enforces.
 
 Known gaps compared to the server:
-- Tool use limits are counted by the server across all topics; not checked.
+- Tool use limits (counted by the server across every kind of write) and
+  tool expires_at are enforced by the server only; not checked (M4).
 - For data, the client can't see earlier versions of an entry, so it can't
   tell create from modify, or check must_be_owner on modify.
 """
@@ -21,6 +22,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import re
 from collections.abc import Iterable
 from typing import Any, Protocol
@@ -100,16 +102,44 @@ def _is_tool(member_id: str) -> bool:
         return False
 
 
+def _is_user(member_id: str) -> bool:
+    try:
+        return get_identifier_type(member_id) == "USER"
+    except Exception:
+        return False
+
+
 def _registration_path(member_id: str) -> str:
     return f"auth/tools/{member_id}" if _is_tool(member_id) else f"auth/users/{member_id}"
 
 
-def is_trusted(view: StateView, space_id: str, member_id: str) -> bool:
+def registration_enabled(msg: Message | None) -> bool:
     """
-    The admin, or a member with a current (not deleted) registration.
+    Whether a user or tool registration (auth/users/{id} or auth/tools/{id})
+    is enabled (AUDIT_2026_11 M9).
 
-    Every registration in the view was checked when it was written, so its
-    signer was trusted then. Removal doesn't cascade.
+    Only a JSON object whose "enabled" is the boolean true counts. A missing
+    registration or field, false, any non-boolean value, or data that isn't a
+    JSON object all read as disabled, so the check fails closed. Mirrors
+    registration_enabled in backend/authorization.py.
+    """
+    if msg is None:
+        return False
+    try:
+        record = _decode_json(msg)
+    except Exception:
+        return False
+    return isinstance(record, dict) and record.get("enabled") is True
+
+
+def is_active_member(view: StateView, space_id: str, member_id: str) -> bool:
+    """
+    The admin, or a member whose current registration is enabled (M9).
+
+    The one membership check, as on the server (is_active_member): writes,
+    capability loading, tool creators and grants all go through it. Every
+    registration in the view was checked when it was written, so its signer
+    was active then. Removal doesn't cascade.
     """
     if is_admin(space_id, member_id):
         return True
@@ -117,7 +147,7 @@ def is_trusted(view: StateView, space_id: str, member_id: str) -> bool:
         Ed25519KeyPair.from_typed_public_key(member_id)
     except Exception:
         return False
-    return view.get(_registration_path(member_id)) is not None
+    return registration_enabled(view.get(_registration_path(member_id)))
 
 
 # ------------------------------------------------------------------
@@ -125,49 +155,101 @@ def is_trusted(view: StateView, space_id: str, member_id: str) -> bool:
 # ------------------------------------------------------------------
 
 
+_CAPABILITY_OPS = ("read", "create", "modify", "delete", "write")
+
+
+def is_valid_capability(cap: Any) -> bool:
+    """
+    Whether a decoded capability has the structure the rules expect.
+
+    A JSON object with "op" one of read/create/modify/delete/write, "path" a
+    valid capability path pattern, and "must_be_owner" absent, null or a
+    boolean. Checked on write and again on load, as the backend does.
+    """
+    if not isinstance(cap, dict):
+        return False
+    if cap.get("op") not in _CAPABILITY_OPS:
+        return False
+    path = cap.get("path")
+    if not isinstance(path, str) or not valid_capability_path(path):
+        return False
+    owner = cap.get("must_be_owner")
+    return owner is None or isinstance(owner, bool)
+
+
+def _is_direct_child(prefix: str, path: str) -> bool:
+    """Whether path is exactly prefix (ending in "/") plus one non-empty segment."""
+    if not prefix.endswith("/") or not path.startswith(prefix):
+        return False
+    rest = path[len(prefix) :]
+    return rest != "" and "/" not in rest
+
+
+def _valid_role_grant(grant: Any, user_id: str, role_id: str) -> bool:
+    """A role grant whose ids match its path and whose expires_at is absent, null or a finite number."""
+    if not isinstance(grant, dict):
+        return False
+    if grant.get("user_id") != user_id or grant.get("role_id") != role_id:
+        return False
+    expires_at = grant.get("expires_at")
+    if expires_at is None:
+        return True
+    if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)):
+        return False
+    return math.isfinite(expires_at)
+
+
 def _decode_json(msg: Message) -> Any:
     return json.loads(base64.b64decode(msg.data))
 
 
-def _decode_all(messages: Iterable[Message]) -> list[dict]:
+def _load_caps(view: StateView, prefix: str) -> list[dict]:
+    """Well-formed capabilities stored exactly one segment below prefix (".../rights/")."""
     caps = []
-    for msg in messages:
+    for msg in view.list(prefix):
+        if not _is_direct_child(prefix, msg.type):
+            continue
         try:
-            caps.append(_decode_json(msg))
+            cap = _decode_json(msg)
         except Exception:
             continue  # The server skips entries it can't decode
+        if is_valid_capability(cap):
+            caps.append(cap)
     return caps
 
 
 def _user_caps(view: StateView, space_id: str, user_id: str) -> list[dict]:
-    if not is_trusted(view, space_id, user_id):
+    if not is_active_member(view, space_id, user_id):
         return []
-    return _decode_all(view.list(f"auth/users/{user_id}/rights"))
+    return _load_caps(view, f"auth/users/{user_id}/rights/")
 
 
 def _role_caps(view: StateView, space_id: str, user_id: str, at_time: int) -> list[dict]:
-    if not is_trusted(view, space_id, user_id):
+    if not is_active_member(view, space_id, user_id):
         return []
     caps: list[dict] = []
-    for grant_msg in view.list(f"auth/users/{user_id}/roles/"):
+    prefix = f"auth/users/{user_id}/roles/"
+    for grant_msg in view.list(prefix):
+        if not _is_direct_child(prefix, grant_msg.type):
+            continue
+        role_id = grant_msg.type[len(prefix) :]
         try:
             grant = _decode_json(grant_msg)
-            role_id = grant.get("role_id")
-            if not role_id:
-                continue
-            expires_at = grant.get("expires_at")
-            if expires_at and expires_at < at_time:
-                continue  # Expired as of the event
-            caps.extend(_decode_all(view.list(f"auth/roles/{role_id}/rights/")))
         except Exception:
             continue
+        if not _valid_role_grant(grant, user_id, role_id):
+            continue
+        expires_at = grant.get("expires_at")
+        if expires_at and expires_at < at_time:
+            continue  # Expired as of the event
+        caps.extend(_load_caps(view, f"auth/roles/{role_id}/rights/"))
     return caps
 
 
 def _tool_caps(view: StateView, space_id: str, tool_id: str) -> list[dict]:
-    if not is_trusted(view, space_id, tool_id):
+    if not is_active_member(view, space_id, tool_id):
         return []
-    return _decode_all(view.list(f"auth/tools/{tool_id}/rights/"))
+    return _load_caps(view, f"auth/tools/{tool_id}/rights/")
 
 
 def path_matches(pattern: str, path: str, member_id: str | None = None) -> bool:
@@ -236,14 +318,79 @@ def check_permission(
 ) -> bool:
     """Whether member_id may perform operation on resource_path, as of view and at_time."""
     if _is_tool(member_id):
-        caps = _tool_caps(view, space_id, member_id)
-    else:
-        if is_admin(space_id, member_id):
-            return True
-        caps = _user_caps(view, space_id, member_id) + _role_caps(view, space_id, member_id, at_time)
+        return _tool_permission(view, space_id, member_id, operation, resource_path, at_time, owner_unknown_ok)
+    if is_admin(space_id, member_id):
+        return True
+    caps = _user_caps(view, space_id, member_id) + _role_caps(view, space_id, member_id, at_time)
     return any(
         _cap_with_ownership(view, cap, operation, resource_path, member_id, owner_unknown_ok) for cap in caps
     )
+
+
+# ------------------------------------------------------------------
+# Tools borrow their creator's capabilities (AUDIT_2026_11 H6)
+#
+# The whole tool rule is these three functions (backend: the methods of the
+# same names in backend/authorization.py; TS: authz.ts):
+# - invalid_tool_registration: on write, a tool registration must be sent by a user;
+# - tool_creator: creator(T), valid only if a currently active user, else None
+#   (the tool is dead);
+# - _tool_permission: E(T) = R(T) ∩ R(creator(T)), for every action a tool takes.
+# Grants by a tool are also checked against the creator (_capability_grant_ok,
+# _role_grant_ok).
+# ------------------------------------------------------------------
+
+
+def tool_creator(view: StateView, space_id: str, tool_id: str) -> str | None:
+    """
+    The sender of the tool's registration in force (auth/tools/{tool_id}), if
+    that sender is a user (U-prefixed) who is still active (registered and
+    enabled); else None, and the tool has no rights. Writes of such a registration are rejected
+    (invalid_tool_registration); this fails closed for any that got into the
+    state anyway. So there are no chains of tools.
+    """
+    entry = view.get(f"auth/tools/{tool_id}")
+    if entry is None or not entry.sender or not _is_user(entry.sender):
+        return None
+    if not is_active_member(view, space_id, entry.sender):
+        return None
+    return entry.sender
+
+
+def invalid_tool_registration(sender: str, state_path: str, data: str) -> bool:
+    """
+    True for a write that registers a tool (sets auth/tools/{id} itself, create
+    or modify) when the sender isn't a user. Deletes, and other paths under
+    auth/tools/, are left to the ordinary checks.
+    """
+    parts = state_path.strip("/").split("/")
+    is_registration = len(parts) == 3 and parts[0] == "auth" and parts[1] == "tools"
+    return is_registration and data != "" and not _is_user(sender)
+
+
+def _tool_permission(
+    view: StateView,
+    space_id: str,
+    tool_id: str,
+    operation: str,
+    resource_path: str,
+    at_time: int,
+    owner_unknown_ok: bool,
+) -> bool:
+    """
+    The tool's own capabilities must allow the action (wildcards resolved
+    against the tool) AND its creator must be allowed to do it themselves
+    (wildcards resolved against the creator, on whose behalf it acts).
+    """
+    creator = tool_creator(view, space_id, tool_id)
+    if creator is None:
+        return False
+    if not any(
+        _cap_with_ownership(view, cap, operation, resource_path, tool_id, owner_unknown_ok)
+        for cap in _tool_caps(view, space_id, tool_id)
+    ):
+        return False
+    return check_permission(view, space_id, creator, operation, resource_path, at_time, owner_unknown_ok)
 
 
 # ------------------------------------------------------------------
@@ -302,16 +449,25 @@ def _is_role_grant_path(path: str) -> bool:
     return len(parts) >= 5 and parts[0] == "auth" and parts[1] == "users" and parts[3] == "roles"
 
 
-def _capability_grant_ok(view: StateView, space_id: str, path: str, cap: dict, granted_by: str) -> bool:
-    if not valid_capability_path(cap.get("path", "")):
+def _capability_grant_ok(
+    view: StateView, space_id: str, path: str, cap: dict, granted_by: str, at_time: int
+) -> bool:
+    if not is_valid_capability(cap):
         return False
     if len(path.strip("/").split("/")) < 3:
         return False
     if is_admin(space_id, granted_by):
         return True
     if _is_tool(granted_by):
-        return True  # Tools need only write permission on the path, checked separately
-    granter_caps = _user_caps(view, space_id, granted_by)
+        # A tool needs permission on the path from E(T) (checked separately)
+        # and may only grant what its creator could grant now (H6)
+        creator = tool_creator(view, space_id, granted_by)
+        if creator is None:
+            return False
+        return _capability_grant_ok(view, space_id, path, cap, creator, at_time)
+    # The granter's effective rights: direct plus roles unexpired at the time
+    # of the grant (AUDIT_2026_11 L15), as for role grants
+    granter_caps = _user_caps(view, space_id, granted_by) + _role_caps(view, space_id, granted_by, at_time)
     if not any(capability_grants(c, "create", "state/auth/users/{any}/rights/", granted_by) for c in granter_caps):
         return False
     return _has_superset(granter_caps, [cap])
@@ -325,8 +481,14 @@ def _role_grant_ok(view: StateView, space_id: str, path: str, granted_by: str, a
     if is_admin(space_id, granted_by):
         return True
     if _is_tool(granted_by):
-        return True  # Limited by permission on the role path, checked separately
-    role_caps = _decode_all(view.list(f"auth/roles/{role_id}/rights/"))
+        # Limited by permission on the role path from E(T) (checked
+        # separately) and by what its creator could grant now (H6); it
+        # needn't hold the role itself
+        creator = tool_creator(view, space_id, granted_by)
+        if creator is None:
+            return False
+        return _role_grant_ok(view, space_id, path, creator, at_time)
+    role_caps = _load_caps(view, f"auth/roles/{role_id}/rights/")
     if not role_caps:
         return True
     granter_caps = _user_caps(view, space_id, granted_by) + _role_caps(view, space_id, granted_by, at_time)
@@ -360,20 +522,24 @@ def _state_write_rejection(view: StateView, space_id: str, msg: Message) -> str 
         return f"invalid state path {path!r}"
 
     parts = path.strip("/").split("/")
-    # Member creation and every other write alike: the signer must be trusted
-    if not is_trusted(view, space_id, sender):
-        return f"{sender} isn't a trusted member"
+    # A tool registration is valid only if a user sends it (H6)
+    if invalid_tool_registration(sender, path, data):
+        return f"tool registration {path} wasn't sent by a user"
+    # Member creation and every other write alike: the signer must be active
+    if not is_active_member(view, space_id, sender):
+        return f"{sender} isn't an active member"
 
     # A delete (empty data) revokes a grant, so it needs only delete permission
-    if data and _is_capability_path(path):
+    is_delete = data == ""
+    if not is_delete and _is_capability_path(path):
         try:
             cap = json.loads(base64.b64decode(data))
         except Exception:
             return f"capability at {path} isn't JSON"
-        if not _capability_grant_ok(view, space_id, path, cap, sender):
+        if not _capability_grant_ok(view, space_id, path, cap, sender, at_time):
             return f"invalid capability grant at {path}"
 
-    if data and _is_role_grant_path(path):
+    if not is_delete and _is_role_grant_path(path):
         try:
             grant = json.loads(base64.b64decode(data))
         except Exception:
@@ -383,10 +549,10 @@ def _state_write_rejection(view: StateView, space_id: str, msg: Message) -> str 
         if not _role_grant_ok(view, space_id, path, sender, at_time):
             return f"invalid role grant at {path}"
 
-    if data:
-        operation = "modify" if view.get(path) is not None else "create"
-    else:
+    if is_delete:
         operation = "delete"
+    else:
+        operation = "modify" if view.get(path) is not None else "create"
     if not check_permission(view, space_id, sender, operation, f"state/{path}", at_time):
         return f"{sender} has no {operation} permission on state/{path}"
     return None

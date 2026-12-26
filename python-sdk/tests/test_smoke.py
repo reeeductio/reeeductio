@@ -15,8 +15,7 @@ def test_imports():
     from reeeductio import (
         Ed25519KeyPair,
         generate_keypair,
-        sign_data,
-        verify_signature,
+        signatures,
         compute_hash,
         to_message_id,
         to_blob_id,
@@ -76,8 +75,9 @@ def test_imports():
 
     # Test signing
     data = b"test data"
-    signature = sign_data(data, keypair.private_key)
-    assert verify_signature(data, signature, keypair.public_key)
+    signed = signatures.data_signing_input(space_id, "p", "ZA==", 1, None)
+    signature = signatures.sign(signed, keypair.private_key)
+    assert signatures.verify(signed, signature, keypair.public_key)
     print("✓ Signing and verification working")
 
     # Test hashing

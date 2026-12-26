@@ -57,6 +57,16 @@ class SqlMessageStore(MessageStore):
         """Initialize the SQL message store"""
         super().__init__()
 
+    def _begin_write(self, cursor) -> None:
+        """
+        Start a write transaction that holds the database's write lock from its
+        first statement, so a read-check-write sequence (the chain head check,
+        the use-limit check) is atomic. Subclasses override this with their
+        database's syntax; the default relies on the driver's implicit
+        transaction, which is only safe for a single writer.
+        """
+        pass
+
     def _init_db(self):
         """Initialize database schema"""
         ph = self._get_placeholder
@@ -113,7 +123,74 @@ class SqlMessageStore(MessageStore):
                 ON tool_usage(space_id)
             """)
 
+            # Current state index: the most recent "state" topic message for
+            # each path, deletes included (data = ''). Written in the same
+            # transaction as the chain append, so it always matches a replay
+            # of the chain. The primary key orders rows by path for prefix
+            # listings.
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS state_current (
+                    space_id TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    message_hash TEXT NOT NULL,
+                    prev_hash TEXT,
+                    data TEXT NOT NULL,
+                    sender TEXT NOT NULL,
+                    signature TEXT NOT NULL,
+                    server_timestamp INTEGER NOT NULL,
+                    PRIMARY KEY (space_id, path)
+                )
+            """)
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS store_meta (
+                    key TEXT NOT NULL PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+            """)
+
             conn.commit()
+
+        self._backfill_state_index()
+
+    STATE_INDEX_VERSION = "1"
+
+    def _backfill_state_index(self) -> None:
+        """
+        Build the current-state index from the messages table, once.
+
+        Databases created before the index existed have state messages but no
+        index rows. This fills in the latest message per path, in one write
+        transaction, and records that it's done. Rows already present were
+        written by add_message and are at least as new, so they're kept.
+        """
+        ph = self._get_placeholder
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            self._begin_write(cursor)
+            cursor.execute(
+                f"SELECT value FROM store_meta WHERE key = {ph(0)}",
+                ("state_index_version",)
+            )
+            row = cursor.fetchone()
+            if row and row["value"] == self.STATE_INDEX_VERSION:
+                return
+            cursor.execute("""
+                INSERT INTO state_current
+                (space_id, path, message_hash, prev_hash, data, sender, signature, server_timestamp)
+                SELECT m.space_id, m.type, m.message_hash, m.prev_hash, m.data,
+                       m.sender, m.signature, m.server_timestamp
+                FROM messages m
+                WHERE m.topic_id = 'state' AND m.server_timestamp = (
+                    SELECT MAX(m2.server_timestamp) FROM messages m2
+                    WHERE m2.space_id = m.space_id AND m2.topic_id = 'state' AND m2.type = m.type
+                )
+                ON CONFLICT (space_id, path) DO NOTHING
+            """)
+            cursor.execute(f"""
+                INSERT INTO store_meta (key, value) VALUES ({ph(0)}, {ph(1)})
+                ON CONFLICT (key) DO UPDATE SET value = excluded.value
+            """, ("state_index_version", self.STATE_INDEX_VERSION))
 
     def add_message(
         self,
@@ -141,6 +218,8 @@ class SqlMessageStore(MessageStore):
 
         with self.get_connection() as conn:
             cursor = conn.cursor()
+            # Hold the write lock from the head check to the insert
+            self._begin_write(cursor)
 
             # Get current chain head (within transaction for atomicity)
             cursor.execute(f"""
@@ -186,13 +265,26 @@ class SqlMessageStore(MessageStore):
                 data, sender, signature, server_timestamp
             ))
 
-            # Transaction commits on context exit
+            # Keep the current-state index in step, in the same transaction
+            if topic_id == "state":
+                values = ", ".join([ph(i) for i in range(8)])
+                cursor.execute(f"""
+                    INSERT INTO state_current
+                    (space_id, path, message_hash, prev_hash, data, sender, signature, server_timestamp)
+                    VALUES ({values})
+                    ON CONFLICT (space_id, path) DO UPDATE SET
+                        message_hash = excluded.message_hash,
+                        prev_hash = excluded.prev_hash,
+                        data = excluded.data,
+                        sender = excluded.sender,
+                        signature = excluded.signature,
+                        server_timestamp = excluded.server_timestamp
+                """, (
+                    space_id, msg_type, message_hash, prev_hash,
+                    data, sender, signature, server_timestamp
+                ))
 
-        # Invalidate cache if present
-        if self._cache is not None:
-            # Invalidate chain head for this topic
-            chain_head_key = f"chain_head:{space_id}:{topic_id}"
-            self._cache.pop(chain_head_key, None)
+            # Transaction commits on context exit
 
     def get_messages(
         self,
@@ -310,14 +402,11 @@ class SqlMessageStore(MessageStore):
         space_id: str,
         topic_id: str
     ) -> Optional[Dict[str, Any]]:
-        """Get the most recent message in a topic (chain head)"""
-        # Check cache if present
-        if self._cache is not None:
-            cache_key = f"chain_head:{space_id}:{topic_id}"
-            cached = self._cache.get(cache_key)
-            if cached is not None:
-                return cached
+        """
+        Get the most recent message in a topic (chain head).
 
+        Never cached: another process or instance may have moved it.
+        """
         ph = self._get_placeholder
 
         with self.get_connection() as conn:
@@ -334,16 +423,9 @@ class SqlMessageStore(MessageStore):
             if not row:
                 return None
 
-            result = {
+            return {
                 "message_hash": row["message_hash"]
             }
-
-            # Store in cache if present
-            if self._cache is not None:
-                cache_key = f"chain_head:{space_id}:{topic_id}"
-                self._cache.set(cache_key, result)
-
-            return result
 
     def get_most_recent_message(
         self,
@@ -387,11 +469,60 @@ class SqlMessageStore(MessageStore):
                 "server_timestamp": row["server_timestamp"]
             }
 
+    @staticmethod
+    def _row_to_message(row) -> Dict[str, Any]:
+        return {
+            "message_hash": row["message_hash"],
+            "topic_id": "state",
+            "type": row["path"],
+            "prev_hash": row["prev_hash"],
+            "data": row["data"],
+            "sender": row["sender"],
+            "signature": row["signature"],
+            "server_timestamp": row["server_timestamp"]
+        }
+
+    def get_current_state(
+        self,
+        space_id: str,
+        path: str
+    ) -> Optional[Dict[str, Any]]:
+        """Current state at a path, from the state index (None if absent or deleted)"""
+        ph = self._get_placeholder
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(f"""
+                SELECT path, message_hash, prev_hash, data, sender, signature, server_timestamp
+                FROM state_current
+                WHERE space_id = {ph(0)} AND path = {ph(1)} AND data != ''
+            """, (space_id, path))
+            row = cursor.fetchone()
+            return self._row_to_message(row) if row else None
+
+    def list_current_state(
+        self,
+        space_id: str,
+        prefix: str
+    ) -> List[Dict[str, Any]]:
+        """Current state of every path under prefix, ordered by path (deletes left out)"""
+        ph = self._get_placeholder
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            # Paths are ASCII slugs, so every path starting with prefix sorts
+            # in [prefix, prefix + U+FFFF). The range uses the primary key.
+            cursor.execute(f"""
+                SELECT path, message_hash, prev_hash, data, sender, signature, server_timestamp
+                FROM state_current
+                WHERE space_id = {ph(0)} AND path >= {ph(1)} AND path < {ph(2)} AND data != ''
+                ORDER BY path
+            """, (space_id, prefix, prefix + "\uffff"))
+            return [
+                self._row_to_message(row) for row in cursor.fetchall()
+                if row["path"].startswith(prefix)
+            ]
+
     def initialize_tool_usage(self, space_id: str, tool_id: str) -> None:
-        """
-        Initialize tool usage tracking for a use-limited tool.
-        Creates a row with use_count=0.
-        """
+        """Create the usage record (use_count=0) if there isn't one; never resets"""
         ph = self._get_placeholder
 
         with self.get_connection() as conn:
@@ -401,50 +532,46 @@ class SqlMessageStore(MessageStore):
                 INSERT INTO tool_usage
                 (space_id, tool_id, use_count)
                 VALUES ({placeholders})
+                ON CONFLICT (space_id, tool_id) DO NOTHING
             """, (space_id, tool_id, 0))
 
-    def increment_tool_usage(self, space_id: str, tool_id: str, timestamp: int) -> int:
-        """
-        Increment tool use count and return new count.
-
-        This is operational metadata (NOT part of space state).
-        Used to track and enforce use_limit for tools.
-
-        NOTE: Assumes initialize_tool_usage has been called for this tool.
-
-        Args:
-            space_id: Space identifier
-            tool_id: Tool identifier (T_*)
-            timestamp: Current timestamp in milliseconds
-
-        Returns:
-            New use count after increment
-        """
+    def try_consume_tool_use(
+        self,
+        space_id: str,
+        tool_id: str,
+        use_limit: int,
+        timestamp: int
+    ) -> bool:
+        """Atomically count one use if below use_limit (conditional UPDATE)"""
         ph = self._get_placeholder
 
         with self.get_connection() as conn:
             cursor = conn.cursor()
-
-            # Update existing row (should always exist for use-limited tools)
-            # Note: Parameters must be in order they appear in SQL, not by ph() number
+            self._begin_write(cursor)
+            cursor.execute(f"""
+                INSERT INTO tool_usage (space_id, tool_id, use_count)
+                VALUES ({ph(0)}, {ph(1)}, 0)
+                ON CONFLICT (space_id, tool_id) DO NOTHING
+            """, (space_id, tool_id))
+            # Parameters must be in the order they appear in the SQL
             cursor.execute(f"""
                 UPDATE tool_usage
                 SET use_count = use_count + 1, last_used_at = {ph(0)}
-                WHERE space_id = {ph(1)} AND tool_id = {ph(2)}
-            """, (timestamp, space_id, tool_id))
+                WHERE space_id = {ph(1)} AND tool_id = {ph(2)} AND use_count < {ph(3)}
+            """, (timestamp, space_id, tool_id, use_limit))
+            return cursor.rowcount == 1
 
-            if cursor.rowcount == 0:
-                raise ValueError(f"Tool {tool_id} not initialized for space {space_id}")
+    def release_tool_use(self, space_id: str, tool_id: str) -> None:
+        """Give back one counted use (never below 0)"""
+        ph = self._get_placeholder
 
-            # Get updated count
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
             cursor.execute(f"""
-                SELECT use_count
-                FROM tool_usage
-                WHERE space_id = {ph(0)} AND tool_id = {ph(1)}
+                UPDATE tool_usage
+                SET use_count = use_count - 1
+                WHERE space_id = {ph(0)} AND tool_id = {ph(1)} AND use_count > 0
             """, (space_id, tool_id))
-
-            row = cursor.fetchone()
-            return row["use_count"]
 
     def get_tool_usage(self, space_id: str, tool_id: str) -> Optional[Dict[str, Any]]:
         """

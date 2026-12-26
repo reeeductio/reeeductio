@@ -108,7 +108,7 @@ for msg in msgs:
 
 ### `get_messages(topic_id, from_timestamp=None, to_timestamp=None, limit=100) → list[Message]`
 
-Retrieve messages from a topic. Results are ordered by `server_timestamp` ascending.
+Retrieve messages from a topic. Results are ordered by `server_timestamp` ascending. They must form one chain with strictly increasing timestamps, or `ChainError` is raised. With a `local_store`, new messages must also extend the topic's cached head, so a server that forks or rolls back a cached topic is caught; messages are cached only after they're authorized. `get_messages('state')` is answered from the verified state (see `sync_state`).
 
 ```python
 msgs = space.get_messages('general', limit=50)
@@ -247,11 +247,19 @@ Read and decrypt a value written with `set_encrypted_user_data`. `path` is relat
 
 ### `add_user(user_id, description=None) → MessageCreated`
 
-Register a user in the space (writes to `auth/users/{user_id}`).
+Register a user in the space (writes `{"user_id": …, "enabled": true}` to `auth/users/{user_id}`). For a user who was removed (disabled), this re-enables them, which needs `modify` rights on the entry.
+
+### `remove_user(user_id, purge=False) → MessageCreated`
+
+Remove a user by disabling them (`"enabled": false`), not deleting the entry, so that nobody with only `create` rights (an invitation, say) can re-admit them. With `purge=True`, the user is disabled first and then their `rights/…` and `roles/…` entries are deleted.
 
 ### `create_tool(tool_id, description=None) → MessageCreated`
 
-Register a tool account.
+Register a tool account (enabled).
+
+### `remove_tool(tool_id, purge=False) → MessageCreated`
+
+Remove a tool by disabling it, as `remove_user`. With `purge=True`, its `rights/…` entries are deleted after it is disabled.
 
 ### `create_role(role_name, description=None) → MessageCreated`
 

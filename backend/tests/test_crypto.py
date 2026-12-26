@@ -5,6 +5,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from identifiers import encode_user_id, decode_identifier
+import signatures
 
 
 def test_signature_verification(crypto):
@@ -14,12 +15,12 @@ def test_signature_verification(crypto):
     public_key = private_key.public_key()
     public_key_bytes = public_key.public_bytes_raw()
 
-    # Sign message
-    message = b"Hello, world!"
+    # Sign a labelled input
+    message = signatures.data_signing_input("S", "p", "ZA==", 1, None)
     signature = private_key.sign(message)
 
     # Verify signature
-    assert crypto.verify_signature(message, signature, public_key_bytes)
+    assert signatures.verify(message, signature, public_key_bytes)
 
 
 def test_invalid_signature_rejection(crypto):
@@ -28,11 +29,12 @@ def test_invalid_signature_rejection(crypto):
     public_key = private_key.public_key()
     public_key_bytes = public_key.public_bytes_raw()
 
-    message = b"Hello, world!"
+    message = signatures.data_signing_input("S", "p", "ZA==", 1, None)
     signature = private_key.sign(message)
 
     # Wrong message should fail verification
-    assert not crypto.verify_signature(b"Wrong message", signature, public_key_bytes)
+    wrong = signatures.data_signing_input("S", "p", "ZQ==", 1, None)
+    assert not signatures.verify(wrong, signature, public_key_bytes)
 
 
 def test_base64_encoding(crypto):
@@ -79,9 +81,9 @@ def test_message_signature_verification(crypto):
         sender_id
     )
 
-    # Sign the full typed identifier bytes
+    # Sign the labelled typed identifier bytes
     msg_tid = decode_identifier(msg_hash)
-    msg_signature = private_key.sign(msg_tid.to_bytes())
+    msg_signature = private_key.sign(signatures.message_signing_input(msg_tid.to_bytes()))
 
     assert crypto.verify_message_signature(msg_hash, msg_signature, public_key_bytes)
 

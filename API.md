@@ -12,9 +12,16 @@ POST /spaces/{space_id}/auth/refresh
 ```
 
 Authentication uses challenge-response with Ed25519 signatures:
-1. Client requests challenge with their public key
-2. Client signs the challenge with their private key
+1. Client requests challenge with their public key. The response is
+   `{challenge, expires_at, space_id}`, where `challenge` is the standard base64
+   (with padding) of exactly 32 random bytes.
+2. Client checks the challenge is in exactly that format (refusing to sign
+   anything else), then signs the UTF-8 string
+   `reeeductio auth v1|{space_id}|{public_key}|{challenge}`
 3. Server verifies signature and issues JWT token
+
+Every signature in the protocol starts with a label naming what is signed; see
+[docs-internal/SIGNATURES.md](docs-internal/SIGNATURES.md).
 
 `challenge` and `verify` are unauthenticated; `refresh` exchanges a valid token
 for a new one.
@@ -91,7 +98,9 @@ OPAQUE server setup and per-user password files.
 
 Each data entry includes:
 - `data` - Base64-encoded content
-- `signature` - Ed25519 signature over `space_id|path|data|signed_at`
+- `signature` - Ed25519 signature over `reeeductio data v1|space_id|path|data|signed_at|state_head`
+  (`state_head` is `null` if the state chain was empty)
+- `state_head` - The state chain head the writer saw
 - `signed_by` - Typed user/tool identifier of the signer
 - `signed_at` - Unix timestamp in milliseconds
 
@@ -114,7 +123,8 @@ Messages form a blockchain-style chain:
 - `limit` defaults to 100, max 1000; responses carry a `has_more` flag
 
 A posted message has `type`, optional `prev_hash`, base64 `data` (max 100 KiB),
-`message_hash`, and `signature` (Ed25519 over `message_hash`). Stored messages
+`message_hash`, and `signature` (Ed25519 over the bytes `reeeductio message v1|`
+followed by the 33 decoded bytes of `message_hash`). Stored messages
 additionally carry `topic_id`, `sender`, and `server_timestamp`. `POST` returns
 `201` with `{message_hash, server_timestamp}`.
 
@@ -172,7 +182,8 @@ DELETE /admin/blobs/{blob_id}
 
 Convenience endpoints for the server's configured admin space, so clients need
 not know its space ID up front. `auth/challenge` and `auth/verify` mirror the
-per-space equivalents; `GET /admin/space` returns `{space_id}`, after which
+per-space equivalents (the challenge response's `space_id` tells the client
+which space ID to put in the signed auth input); `GET /admin/space` returns `{space_id}`, after which
 clients perform admin operations through the normal `/spaces/{space_id}/*`
 state and message endpoints.
 

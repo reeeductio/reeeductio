@@ -60,8 +60,8 @@ sequenceDiagram
     participant S as Server
 
     C->>S: POST /spaces/{spaceId}/auth/challenge {public_key: "U..."}
-    S-->>C: {challenge: "<random string>", expires_at: ...}
-    C->>C: signature = Ed25519.sign(challenge, privateKey)
+    S-->>C: {challenge: "<base64 of 32 random bytes>", expires_at: ..., space_id: ...}
+    C->>C: check challenge format; signature = Ed25519.sign("reeeductio auth v1|spaceId|userId|challenge", privateKey)
     C->>S: POST /spaces/{spaceId}/auth/verify {public_key, challenge, signature}
     S->>S: Verify signature against public key
     S-->>C: {token: "<JWT>", expires_at: ...}

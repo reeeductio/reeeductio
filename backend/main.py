@@ -179,13 +179,14 @@ class ChallengeRequest(BaseModel):
 
 
 class ChallengeResponse(BaseModel):
-    challenge: str = Field(..., description="Base64-encoded random nonce")
+    challenge: str = Field(..., description="Standard base64 (with padding) of 32 random bytes")
     expires_at: int = Field(..., description="Unix timestamp")
+    space_id: str = Field(..., description="Space the challenge is for; part of the signed auth input")
 
 
 class VerifyRequest(BaseModel):
     public_key: str
-    signature: str = Field(..., description="Base64-encoded signature of challenge")
+    signature: str = Field(..., description="Base64-encoded Ed25519 signature over 'reeeductio auth v1|{space_id}|{public_key}|{challenge}'")
     challenge: str
 
 
@@ -197,7 +198,7 @@ class TokenResponse(BaseModel):
 class KVData(BaseModel):
     """Data item for use with /data endpoints."""
     data: str = Field(..., description="Base64-encoded state data")
-    signature: str = Field(..., description="Ed25519 signature over (space_id|path|data|signed_at|state_head), with state_head 'null' if empty")
+    signature: str = Field(..., description="Ed25519 signature over 'reeeductio data v1|' + (space_id|path|data|signed_at|state_head), with state_head 'null' if empty")
     signed_by: str = Field(..., description="Typed user/tool identifier of signer")
     signed_at: int = Field(..., description="Unix timestamp in milliseconds when entry was signed")
     state_head: Optional[str] = Field(
@@ -212,7 +213,7 @@ class MessagePost(BaseModel):
     prev_hash: Optional[str] = Field(None, description="SHA256 of previous message")
     data: str = Field(..., description="Base64-encoded message content", max_length=102_400)
     message_hash: str = Field(..., description="SHA256 hash of this message")
-    signature: str = Field(..., description="Base64-encoded Ed25519 signature over message_hash")
+    signature: str = Field(..., description="Base64-encoded Ed25519 signature over 'reeeductio message v1|' + the 33 typed message_hash bytes")
 
 
 class Message(BaseModel):
@@ -310,7 +311,8 @@ async def auth_challenge(
 
     return ChallengeResponse(
         challenge=result["challenge"],
-        expires_at=result["expires_at"]
+        expires_at=result["expires_at"],
+        space_id=space.space_id,
     )
 
 
@@ -854,15 +856,23 @@ async def upload_blob(
     # Check if blob store supports pre-signed URLs
     upload_url = blob_store.get_upload_url(blob_id, max_size=max_blob_size)
     if upload_url:
-        # Authorize before returning pre-signed URL
+        # Authorize before returning pre-signed URL: the same checks as a
+        # direct upload (create on blobs/{blob_id}; for a tool, its expiry and
+        # use limit, with the use counted now, L16)
         try:
-            space.authorize_blob_upload(user_id, credentials.credentials)
+            use_limit = space._tool_write_gate(user_id, int(time.time() * 1000))
+            space.authorize_blob_upload(user_id, credentials.credentials, blob_id)
+            reserved = space._reserve_tool_use(user_id, use_limit)
         except ValueError as e:
             raise HTTPException(status_code=403, detail=str(e))
 
         # Create blob metadata reference before client uploads
         # This ensures the blob is tracked even if client uploads directly to S3
-        blob_store.add_blob_reference(blob_id, space_id, user_id)
+        try:
+            blob_store.add_blob_reference(blob_id, space_id, user_id)
+        except Exception:
+            space._release_tool_use(user_id, reserved)
+            raise
 
         # Note: For S3 presigned URLs, size limit cannot be enforced in the URL itself.
         # Clients should validate size before upload. Size will be checked when metadata
@@ -946,7 +956,7 @@ async def delete_blob(
     blob_id: str,
     credentials: HTTPAuthorizationCredentials = Depends(security)
 ):
-    """Delete a blob (only by uploader or space admin)"""
+    """Delete a blob reference (needs delete on blobs/{blob_id})"""
     # Get space and extract user from token
     space = space_manager.get_space(space_id)
     payload = space.verify_jwt(credentials.credentials)
@@ -994,6 +1004,9 @@ async def websocket_stream(
     WebSocket endpoint for streaming real-time messages from a space.
 
     Authentication: Provide JWT token via query parameter ?token=<jwt>
+
+    The stream only carries messages on topics the member may read through
+    the REST API, and closes when the member is removed (AUDIT_2026_11 H7).
     """
     # Authenticate the connection
     try:
@@ -1004,8 +1017,9 @@ async def websocket_stream(
 
     space = space_manager.get_space(space_id)
 
-    # Handle the WebSocket connection (accept, keep-alive, broadcast, cleanup)
-    await space.handle_websocket(websocket)
+    # Handle the WebSocket connection (membership check, accept, keep-alive,
+    # per-member filtered broadcasts, cleanup)
+    await space.handle_websocket(websocket, current_user["id"])
 
 
 # ============================================================================
@@ -1039,9 +1053,12 @@ async def admin_auth_challenge(request: ChallengeRequest):
     logger.debug(f"Admin challenge requested: user={request.public_key[:16]}...")
     result = admin_space.create_challenge(request.public_key, CHALLENGE_EXPIRY_SECONDS)
 
+    # The admin client doesn't know the admin space ID yet, but the signed
+    # auth input includes it, so tell the client which space this is for.
     return ChallengeResponse(
         challenge=result["challenge"],
-        expires_at=result["expires_at"]
+        expires_at=result["expires_at"],
+        space_id=admin_space.space_id,
     )
 
 

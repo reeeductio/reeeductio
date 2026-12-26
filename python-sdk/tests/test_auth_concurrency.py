@@ -10,6 +10,7 @@ exactly, so these tests fail against an unsynchronized session.
 """
 
 import asyncio
+import base64
 import json
 import threading
 import time
@@ -24,6 +25,7 @@ from reeeductio.crypto import generate_keypair
 from reeeductio.exceptions import AuthenticationError
 
 TOKEN_TTL_MS = 3_600_000
+ADMIN_SPACE_ID = generate_keypair().to_space_id()
 
 
 def _now_ms() -> int:
@@ -65,9 +67,12 @@ class FakeServer:
                 self.fail_next_challenge = False
                 return self._response(url, 401, text="unauthorized")
             self._counter += 1
-            self.challenge = f"challenge-{self._counter}"
+            # Canonical format: standard base64 of 32 bytes (clients refuse anything else)
+            self.challenge = base64.b64encode(self._counter.to_bytes(32, "big")).decode()
             return self._response(
-                url, 200, {"challenge": self.challenge, "expires_at": _now_ms() + 300_000}
+                url,
+                200,
+                {"challenge": self.challenge, "expires_at": _now_ms() + 300_000, "space_id": ADMIN_SPACE_ID},
             )
 
         if url.endswith("/auth/verify"):

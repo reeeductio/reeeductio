@@ -10,9 +10,57 @@ from datetime import datetime, timezone
 
 import httpx
 
-from .crypto import encode_base64, sign_data
+from . import signatures
+from .crypto import decode_urlsafe_base64, encode_base64
 from .exceptions import AuthenticationError
 from .models import AuthChallenge, AuthToken
+
+
+def sign_challenge(space_id: str, member_id: str, challenge: object, private_key: bytes) -> bytes:
+    """
+    Sign a login challenge, refusing anything that isn't a real challenge.
+
+    The challenge must be the canonical standard base64 of exactly 32 bytes
+    (what the server issues). The signature covers
+    ``"reeeductio auth v1|{space_id}|{member_id}|{challenge}"``, so it can't
+    be reused as a message, data-entry or registration signature, or for
+    another space or member. See docs-internal/SIGNATURES.md.
+
+    Raises:
+        AuthenticationError: If the challenge isn't in the canonical format.
+            Nothing is signed in that case.
+    """
+    if not signatures.is_canonical_challenge(challenge):
+        raise AuthenticationError("Server sent a malformed login challenge; refusing to sign it")
+    assert isinstance(challenge, str)
+    return signatures.sign(signatures.auth_signing_input(space_id, member_id, challenge), private_key)
+
+
+def sign_admin_challenge(challenge_data: dict, member_id: str, private_key: bytes) -> bytes:
+    """
+    Sign an ``/admin/auth/challenge`` response.
+
+    The admin client doesn't know the admin space ID before logging in, so the
+    server reports it alongside the challenge, and it goes into the signed
+    auth input. The challenge format is checked as in :func:`sign_challenge`.
+
+    Raises:
+        AuthenticationError: If the challenge or space ID is malformed.
+    """
+    space_id = challenge_data.get("space_id") if isinstance(challenge_data, dict) else None
+    if not _is_space_id(space_id):
+        raise AuthenticationError("Admin challenge response has no valid space_id; refusing to sign it")
+    assert isinstance(space_id, str)
+    return sign_challenge(space_id, member_id, challenge_data.get("challenge"), private_key)
+
+
+def _is_space_id(value: object) -> bool:
+    if not isinstance(value, str) or len(value) != 44 or not value.startswith("S"):
+        return False
+    try:
+        return len(decode_urlsafe_base64(value)) == 33
+    except Exception:
+        return False
 
 
 class AuthSession:
@@ -103,9 +151,10 @@ class AuthSession:
             except Exception as e:
                 raise AuthenticationError(f"Failed to get challenge: {e}") from e
 
-            # Step 2: Sign the challenge string (UTF-8 encoded, not base64-decoded)
-            challenge_bytes = challenge.challenge.encode("utf-8")
-            signature = sign_data(challenge_bytes, self.private_key)
+            # Step 2: Check the challenge's format and sign the labelled auth input
+            signature = sign_challenge(
+                self.space_id, self.public_key_typed, challenge.challenge, self.private_key
+            )
 
             # Step 3: Verify signature and get token
             try:
@@ -311,9 +360,10 @@ class AsyncAuthSession:
             except Exception as e:
                 raise AuthenticationError(f"Failed to get challenge: {e}") from e
 
-            # Step 2: Sign the challenge string (UTF-8 encoded, not base64-decoded)
-            challenge_bytes = challenge.challenge.encode("utf-8")
-            signature = sign_data(challenge_bytes, self.private_key)
+            # Step 2: Check the challenge's format and sign the labelled auth input
+            signature = sign_challenge(
+                self.space_id, self.public_key_typed, challenge.challenge, self.private_key
+            )
 
             # Step 3: Verify signature and get token
             try:

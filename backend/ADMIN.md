@@ -58,7 +58,7 @@ When user U1 wants to create a new space:
        "space_signature": "base64_signature_proving_ownership"
    }
    ```
-3. **Sign with space key**: The `space_signature` is the space's private key signing over `{space_id}|{created_by}|{created_at}`
+3. **Sign with space key**: The `space_signature` is the space's private key signing over `reeeductio space-registration v1|{space_id}|{created_by}|{created_at}` (see docs-internal/SIGNATURES.md)
 4. **Write to admin space**: User writes to `spaces/{space_id}` via the normal state API
 5. **Index the space**: User writes to `users/{user_id}/spaces/{space_id}` for their own index
 
@@ -66,7 +66,7 @@ When user U1 wants to create a new space:
 
 The `AdminSpace` class validates space registrations by:
 1. Extracting the public key from `space_id`
-2. Verifying `space_signature` over the canonical message `"{space_id}|{created_by}|{created_at}"`
+2. Verifying `space_signature` over the canonical message `"reeeductio space-registration v1|{space_id}|{created_by}|{created_at}"`
 3. Ensuring `created_by` matches the authenticated user
 
 This proves the user has control of the space's private key.
@@ -129,6 +129,10 @@ The admin API's authentication scheme is the same as for regular spaces. Any mem
 The admin API exposes convenience endpoints so clients don't need to know the admin space ID:
 - `GET /admin/auth/challenge` - Get authentication challenge
 - `POST /admin/auth/verify` - Verify signature and get JWT
+
+The challenge response includes `space_id` (the admin space ID). The client signs
+`reeeductio auth v1|{space_id}|{user_id}|{challenge}`, the same auth input as for
+any other space, so it needs that ID before logging in.
 
 ## The /admin API Endpoints
 

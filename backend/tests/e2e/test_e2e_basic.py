@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', '..'))
 
 from crypto import CryptoUtils
 from identifiers import decode_identifier
+import signatures
 
 
 pytestmark = pytest.mark.e2e
@@ -55,7 +56,7 @@ class TestAuthentication:
 
         # Sign challenge
         challenge = challenge_data['challenge']
-        signature_bytes = private_key.sign(challenge.encode('utf-8'))
+        signature_bytes = private_key.sign(signatures.auth_signing_input(space_id, user_id, challenge))
         signature = base64.b64encode(signature_bytes).decode('utf-8')
 
         # Verify and get token
@@ -114,7 +115,7 @@ class TestDataStore:
         signed_at = int(time.time() * 1000)
 
         # Create signature
-        message = f"{space_id}|{path}|{data_b64}|{signed_at}".encode('utf-8')
+        message = signatures.data_signing_input(space_id, path, data_b64, signed_at, None)
         signature_bytes = keypair['private'].sign(message)
         signature = base64.b64encode(signature_bytes).decode('utf-8')
 
@@ -175,7 +176,7 @@ class TestMessages:
         # Sign the message hash
         message_tid = decode_identifier(message_hash)
         message_bytes = message_tid.to_bytes()
-        signature_bytes = keypair['private'].sign(message_bytes)
+        signature_bytes = keypair['private'].sign(signatures.message_signing_input(message_bytes))
         signature = base64.b64encode(signature_bytes).decode('utf-8')
 
         # Post message
@@ -243,7 +244,7 @@ class TestState:
         # Sign the message hash
         message_tid = decode_identifier(message_hash)
         message_bytes = message_tid.to_bytes()
-        signature_bytes = keypair['private'].sign(message_bytes)
+        signature_bytes = keypair['private'].sign(signatures.message_signing_input(message_bytes))
         signature = base64.b64encode(signature_bytes).decode('utf-8')
 
         # Set state

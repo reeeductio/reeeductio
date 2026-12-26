@@ -63,7 +63,7 @@ Every message in a topic has:
 
 - `message_hash`: SHA-256 of `{spaceId}|{topicId}|{type}|{prevHash}|{data}|{sender}`, where `prevHash` is `null` for the first message
 - `prev_hash`: the `message_hash` of the previous message (or `null` for the first)
-- `signature`: Ed25519 signature by the sender over the message hash
+- `signature`: Ed25519 signature by the sender over `reeeductio message v1|` followed by the message hash bytes
 
 This forms a **tamper-evident append-only log**:
 
@@ -102,11 +102,25 @@ Capabilities are stored as signed state entries. The authorization chain works a
 
 ```
 Client → Server: POST /spaces/{spaceId}/auth/challenge  {public_key: "U..."}
-Server → Client: {challenge: "<random nonce>", expires_at: ...}
-Client: signature = Ed25519.sign(challenge.encode("utf-8"), privateKey)
+Server → Client: {challenge: base64(32 random bytes), expires_at: ..., space_id: ...}
+Client: check challenge is exactly the standard base64 of 32 bytes, else refuse
+Client: signature = Ed25519.sign("reeeductio auth v1|{spaceId}|{userId}|{challenge}", privateKey)
 Client → Server: POST /spaces/{spaceId}/auth/verify  {public_key, challenge, signature}
 Server: verifies signature; issues JWT
 ```
+
+### Domain-separated signatures
+
+The same Ed25519 key signs login challenges, messages, state updates and data entries. So that a signature made for one purpose can never be passed off as another, every signed input starts with a label naming its kind:
+
+| Signed object | Signed bytes |
+|---|---|
+| Login | `reeeductio auth v1\|{spaceId}\|{memberId}\|{challenge}` |
+| Message / state update | `reeeductio message v1\|` followed by the 33-byte typed message hash |
+| Data entry | `reeeductio data v1\|{spaceId}\|{path}\|{data}\|{signedAt}\|{stateHead}` |
+| Admin-space registration | `reeeductio space-registration v1\|{spaceId}\|{createdBy}\|{createdAt}` |
+
+Clients also refuse to sign a login challenge that isn't exactly what the server issues (standard base64 of 32 bytes), as a second check. Without these two measures a malicious server could send a data entry or message hash as the "challenge" and get it signed.
 
 The JWT is a standard HS256 token signed with the server's `jwt_secret`. It expires after `jwt_expiry_hours` (default 24h). The server validates it on every subsequent request.
 

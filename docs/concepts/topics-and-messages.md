@@ -29,7 +29,7 @@ Each message on the wire looks like:
 | `type` | Application-defined string, e.g. `"chat.text"`, `"file.upload"` |
 | `data` | Base64-encoded AES-GCM ciphertext |
 | `sender` | User ID of the author |
-| `signature` | Ed25519 signature over the message content |
+| `signature` | Ed25519 signature over `reeeductio message v1\|` + the message hash |
 | `server_timestamp` | When the server received the message (milliseconds UTC) |
 
 ## Encryption

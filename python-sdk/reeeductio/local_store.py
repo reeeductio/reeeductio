@@ -10,22 +10,46 @@ from __future__ import annotations
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, NamedTuple
 
 from .models import Message
+
+# Schema version, kept in PRAGMA user_version. Version 2 added the heads table
+# and stopped overwriting rows (audit 2026-11 H4); older caches are emptied on
+# open, since their rows may have been rewritten by a malicious server.
+_SCHEMA_VERSION = 2
+
+
+class ChainHead(NamedTuple):
+    """The newest message of a topic's cached chain: the client's fork anchor."""
+
+    message_hash: str
+    server_timestamp: int
 
 
 class LocalMessageStore:
     """
     Local SQLite cache for messages.
 
-    This is a read-through cache for messages fetched from the server.
-    It does not perform chain validation (the server is authoritative).
+    This is a cache of messages the client has already verified. The client
+    (Space / AsyncSpace) writes only messages that extend what it has cached,
+    after checking them, so each topic's rows form one contiguous piece of its
+    hash chain.
+
+    Rows are never overwritten: putting a message whose hash is already stored
+    keeps the stored row. (``server_timestamp`` isn't covered by the hash or
+    signature, so a server could otherwise rewrite it.)
+
+    Each topic also has a head row: the newest message of the cached chain.
+    A put advances it only when the message links to it (``prev_hash`` is the
+    head and the timestamp is later), or sets it when the topic has none. The
+    head is the client's fork anchor: anything the server sends later must
+    extend it. It is never chosen by timestamp.
 
     Usage:
         store = LocalMessageStore("~/.reeeductio/cache.db")
 
-        # Store messages fetched from server
+        # Store messages the client has verified
         store.put_message(space_id, message)
 
         # Retrieve cached messages
@@ -92,39 +116,46 @@ class LocalMessageStore:
                 ON messages(space_id, topic_id, type)
             """)
 
+            # The newest message of each topic's cached chain (the fork anchor)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS heads (
+                    space_id TEXT NOT NULL,
+                    topic_id TEXT NOT NULL,
+                    message_hash TEXT NOT NULL,
+                    server_timestamp INTEGER NOT NULL,
+                    PRIMARY KEY (space_id, topic_id)
+                )
+            """)
+
+            version = cursor.execute("PRAGMA user_version").fetchone()[0]
+            if version < _SCHEMA_VERSION:
+                # Rows from older versions could have been overwritten by the server
+                cursor.execute("DELETE FROM messages")
+                cursor.execute("DELETE FROM heads")
+                cursor.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+
     def put_message(self, space_id: str, message: Message) -> None:
         """
         Store a message in the local cache.
+
+        A message that is already stored is left as it is. The topic's head
+        advances to this message if it links to the head (see put_messages).
 
         Args:
             space_id: Space the message belongs to
             message: Message to store
         """
-        with self._connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                """
-                INSERT OR REPLACE INTO messages
-                (message_hash, space_id, topic_id, type, prev_hash,
-                 data, sender, signature, server_timestamp)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    message.message_hash,
-                    space_id,
-                    message.topic_id,
-                    message.type,
-                    message.prev_hash,
-                    message.data,
-                    message.sender,
-                    message.signature,
-                    message.server_timestamp,
-                ),
-            )
+        self.put_messages(space_id, [message])
 
     def put_messages(self, space_id: str, messages: list[Message]) -> None:
         """
         Store multiple messages in the local cache.
+
+        Messages already stored (by hash) are left as they are, never
+        overwritten. Taken in order, each message that links to its topic's
+        head (``prev_hash`` equal to the head, with a later timestamp) becomes
+        the new head; the first message of a topic with no head becomes its
+        head. Pass a chain segment oldest first.
 
         Args:
             space_id: Space the messages belong to
@@ -137,7 +168,7 @@ class LocalMessageStore:
             cursor = conn.cursor()
             cursor.executemany(
                 """
-                INSERT OR REPLACE INTO messages
+                INSERT OR IGNORE INTO messages
                 (message_hash, space_id, topic_id, type, prev_hash,
                  data, sender, signature, server_timestamp)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -157,6 +188,46 @@ class LocalMessageStore:
                     for msg in messages
                 ],
             )
+
+            heads: dict[str, ChainHead | None] = {}
+            for msg in messages:
+                if msg.topic_id not in heads:
+                    heads[msg.topic_id] = self._read_head(cursor, space_id, msg.topic_id)
+                head = heads[msg.topic_id]
+                if head is None or (
+                    msg.prev_hash == head.message_hash and msg.server_timestamp > head.server_timestamp
+                ):
+                    new_head = ChainHead(msg.message_hash, msg.server_timestamp)
+                    cursor.execute(
+                        """
+                        INSERT OR REPLACE INTO heads (space_id, topic_id, message_hash, server_timestamp)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (space_id, msg.topic_id, new_head.message_hash, new_head.server_timestamp),
+                    )
+                    heads[msg.topic_id] = new_head
+
+    @staticmethod
+    def _read_head(cursor: sqlite3.Cursor, space_id: str, topic_id: str) -> ChainHead | None:
+        cursor.execute(
+            "SELECT message_hash, server_timestamp FROM heads WHERE space_id = ? AND topic_id = ?",
+            (space_id, topic_id),
+        )
+        row = cursor.fetchone()
+        return ChainHead(row["message_hash"], row["server_timestamp"]) if row else None
+
+    def get_head(self, space_id: str, topic_id: str) -> ChainHead | None:
+        """
+        Get the head of a topic's cached chain: the newest message the client has verified.
+
+        This is the client's fork anchor. It survives restarts, and is kept
+        even if older messages are deleted with ``delete_messages(before_timestamp=...)``.
+
+        Returns:
+            The head's hash and timestamp, or None if nothing is cached for the topic
+        """
+        with self._connection() as conn:
+            return self._read_head(conn.cursor(), space_id, topic_id)
 
     def get_message(
         self, space_id: str, topic_id: str, message_hash: str
@@ -272,7 +343,10 @@ class LocalMessageStore:
         self, space_id: str, topic_id: str, msg_type: str | None = None
     ) -> Message | None:
         """
-        Get the most recent message in a topic.
+        Get the cached message with the latest timestamp in a topic.
+
+        The client doesn't use this: its fork anchor is get_head, which isn't
+        chosen by timestamp.
 
         Args:
             space_id: Space identifier
@@ -327,9 +401,7 @@ class LocalMessageStore:
 
     def get_latest_timestamp(self, space_id: str, topic_id: str) -> int | None:
         """
-        Get the timestamp of the most recent cached message.
-
-        Useful for fetching only newer messages from the server.
+        Get the latest timestamp among a topic's cached messages.
 
         Args:
             space_id: Space identifier
@@ -360,6 +432,10 @@ class LocalMessageStore:
         """
         Delete cached messages.
 
+        Deleting only older messages (``before_timestamp``) keeps each topic's
+        head, so fork detection still works. Deleting without it discards the
+        heads too.
+
         Args:
             space_id: Space identifier
             topic_id: Optional topic filter (delete all topics if None)
@@ -370,6 +446,12 @@ class LocalMessageStore:
         """
         with self._connection() as conn:
             cursor = conn.cursor()
+
+            if before_timestamp is None:
+                if topic_id is None:
+                    cursor.execute("DELETE FROM heads WHERE space_id = ?", (space_id,))
+                else:
+                    cursor.execute("DELETE FROM heads WHERE space_id = ? AND topic_id = ?", (space_id, topic_id))
 
             query = "DELETE FROM messages WHERE space_id = ?"
             params: list = [space_id]
@@ -386,10 +468,11 @@ class LocalMessageStore:
             return cursor.rowcount
 
     def clear(self) -> None:
-        """Delete all cached messages."""
+        """Delete all cached messages and heads."""
         with self._connection() as conn:
             cursor = conn.cursor()
             cursor.execute("DELETE FROM messages")
+            cursor.execute("DELETE FROM heads")
 
     def count_messages(self, space_id: str | None = None) -> int:
         """

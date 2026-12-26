@@ -4,20 +4,17 @@
  * Provides utilities for reading and writing signed data entries.
  */
 
+import { dataSigningInput, sign, verify } from './signatures.js';
 import {
-  signData,
-  verifySignature,
   extractPublicKey,
   encodeBase64,
   decodeBase64,
-  stringToBytes,
 } from './crypto.js';
 import { debugLog, errorLog } from './debug.js';
 import type {
   DataEntry,
   DataSetResponse,
   ApiError,
-  MessagesResponse,
 } from './types.js';
 
 /** Attempts at a data write whose state head moves on before it lands */
@@ -43,18 +40,19 @@ export async function fetchStateHead(
   if (!response.ok) {
     throw createApiError(response.status, await parseError(response));
   }
-  const result = (await response.json()) as MessagesResponse;
+  const result: unknown = await response.json();
+  validateMessagesResponse(result);
   if (result.messages.length === 0) return null;
   await verifyMessage(spaceId, result.messages[0], { topicId: 'state' });
   return result.messages[0].message_hash;
 }
-import { createApiError, NotFoundError, SignatureError, ChainConflictError } from './exceptions.js';
-import { verifyMessage } from './messages.js';
+import { createApiError, NotFoundError, SignatureError, ChainConflictError, ValidationError } from './exceptions.js';
+import { verifyMessage, validateMessagesResponse } from './messages.js';
 
 /**
  * Compute signature for data entry.
  *
- * Signature is over: space_id|path|base64(data)|signed_at|state_head,
+ * Signature is over: "reeeductio data v1|" + space_id|path|base64(data)|signed_at|state_head,
  * with state_head "null" if the state chain was empty.
  *
  * @param spaceId - Typed space identifier
@@ -76,17 +74,32 @@ export async function computeDataSignature(
   // The server verifies against the base64-encoded data string from the JSON body,
   // so we must sign over the same base64 representation.
   const dataB64 = encodeBase64(data);
-  return signData(dataSigInput(spaceId, path, dataB64, signedAt, stateHead), privateKey);
+  return sign(dataSigningInput(spaceId, path, dataB64, signedAt, stateHead), privateKey);
 }
 
-function dataSigInput(
-  spaceId: string,
-  path: string,
-  dataB64: string,
-  signedAt: number,
-  stateHead: string | null | undefined
-): Uint8Array {
-  return stringToBytes(`${spaceId}|${path}|${dataB64}|${signedAt}|${stateHead ?? 'null'}`);
+/**
+ * Check that a data entry from the server has the field types the protocol uses:
+ * data, signature and signed_by strings, signed_at a safe integer, and
+ * state_head a string, null or absent.
+ *
+ * @throws ValidationError if any field has the wrong type
+ */
+export function validateDataEntryFields(entry: unknown, path: string): asserts entry is DataEntry {
+  let problem: string | null = null;
+  if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+    problem = 'is not an object';
+  } else {
+    const e = entry as Record<string, unknown>;
+    for (const field of ['data', 'signature', 'signed_by'] as const) {
+      if (problem === null && typeof e[field] !== 'string') problem = `has a non-string ${field}`;
+    }
+    if (problem === null && !Number.isSafeInteger(e.signed_at)) problem = 'has a signed_at that is not a safe integer';
+    // A missing state_head signs as null (see dataSigningInput), so it's allowed
+    if (problem === null && e.state_head !== null && e.state_head !== undefined && typeof e.state_head !== 'string') {
+      problem = 'has a state_head that is neither a string nor null';
+    }
+  }
+  if (problem !== null) throw new ValidationError(`Data entry at ${path} from the server ${problem}`);
 }
 
 /**
@@ -100,6 +113,7 @@ function dataSigInput(
  * @param path - Data path the entry was requested from
  * @param entry - Entry returned by the server
  * @param expectedSigner - If given, the entry must be signed by this typed ID
+ * @throws ValidationError if a field has the wrong type
  * @throws SignatureError if the signature is invalid or the signer is unexpected
  */
 export async function verifyDataEntry(
@@ -108,6 +122,7 @@ export async function verifyDataEntry(
   entry: DataEntry,
   expectedSigner?: string
 ): Promise<void> {
+  validateDataEntryFields(entry, path);
   if (expectedSigner !== undefined && entry.signed_by !== expectedSigner) {
     throw new SignatureError(
       `Data at ${path} was signed by ${entry.signed_by}, expected ${expectedSigner}`
@@ -122,8 +137,8 @@ export async function verifyDataEntry(
     throw new SignatureError(`Data at ${path} has a malformed signer or signature: ${e}`);
   }
   // Sign input uses the base64 data string exactly as stored (see computeDataSignature)
-  const sigInput = dataSigInput(spaceId, path, entry.data, entry.signed_at, entry.state_head);
-  if (!(await verifySignature(sigInput, signature, publicKey))) {
+  const sigInput = dataSigningInput(spaceId, path, entry.data, entry.signed_at, entry.state_head);
+  if (!(await verify(sigInput, signature, publicKey))) {
     throw new SignatureError(`Data at ${path} failed signature verification`);
   }
 }
@@ -169,7 +184,8 @@ export async function getData(
     throw createApiError(response.status, error);
   }
 
-  const entry = (await response.json()) as DataEntry;
+  const entry: unknown = await response.json();
+  validateDataEntryFields(entry, path);
   await verifyDataEntry(spaceId, path, entry, expectedSigner);
   debugLog('data', 'GET data ok', { status: response.status, spaceId, path });
   return entry;

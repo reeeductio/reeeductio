@@ -4,6 +4,7 @@ Simple LRU (Least Recently Used) cache implementation
 Provides a bounded cache with automatic eviction of least recently used items.
 """
 
+import threading
 from collections import OrderedDict
 from typing import Any, Optional
 
@@ -27,7 +28,10 @@ class LRUCache:
             raise ValueError("max_size must be positive")
 
         self.max_size = max_size
-        self._cache: OrderedDict[str, Any] = OrderedDict()
+        self._cache: OrderedDict[Any, Any] = OrderedDict()
+        # Sync endpoints run in a thread pool, so several threads can use one
+        # cache at once; OrderedDict reordering isn't safe without a lock.
+        self._lock = threading.RLock()
 
     def get(self, key: str) -> Optional[Any]:
         """
@@ -39,12 +43,13 @@ class LRUCache:
         Returns:
             Cached value if present, None otherwise
         """
-        if key not in self._cache:
-            return None
+        with self._lock:
+            if key not in self._cache:
+                return None
 
-        # Move to end (mark as recently used)
-        self._cache.move_to_end(key)
-        return self._cache[key]
+            # Move to end (mark as recently used)
+            self._cache.move_to_end(key)
+            return self._cache[key]
 
     def set(self, key: str, value: Any) -> None:
         """
@@ -54,14 +59,15 @@ class LRUCache:
             key: Cache key
             value: Value to cache
         """
-        if key in self._cache:
-            # Update existing key and move to end
-            self._cache.move_to_end(key)
-        elif len(self._cache) >= self.max_size:
-            # Evict least recently used (first item)
-            self._cache.popitem(last=False)
+        with self._lock:
+            if key in self._cache:
+                # Update existing key and move to end
+                self._cache.move_to_end(key)
+            elif len(self._cache) >= self.max_size:
+                # Evict least recently used (first item)
+                self._cache.popitem(last=False)
 
-        self._cache[key] = value
+            self._cache[key] = value
 
     def delete(self, key: str) -> bool:
         """
@@ -73,10 +79,11 @@ class LRUCache:
         Returns:
             True if key was present and deleted, False otherwise
         """
-        if key in self._cache:
-            del self._cache[key]
-            return True
-        return False
+        with self._lock:
+            if key in self._cache:
+                del self._cache[key]
+                return True
+            return False
 
     def pop(self, key: str, default: Any = None) -> Any:
         """
@@ -89,11 +96,13 @@ class LRUCache:
         Returns:
             Cached value or default
         """
-        return self._cache.pop(key, default)
+        with self._lock:
+            return self._cache.pop(key, default)
 
     def clear(self) -> None:
         """Clear all items from the cache."""
-        self._cache.clear()
+        with self._lock:
+            self._cache.clear()
 
     def __len__(self) -> int:
         """Return number of items in cache."""
@@ -105,12 +114,15 @@ class LRUCache:
 
     def values(self):
         """Return an iterator over cached values."""
-        return self._cache.values()
+        with self._lock:
+            return list(self._cache.values())
 
     def keys(self):
         """Return an iterator over cached keys."""
-        return self._cache.keys()
+        with self._lock:
+            return list(self._cache.keys())
 
     def items(self):
         """Return an iterator over cached (key, value) pairs."""
-        return self._cache.items()
+        with self._lock:
+            return list(self._cache.items())

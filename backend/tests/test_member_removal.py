@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 sys.path.insert(0, str(Path(__file__).parent))
 
 import conftest
+import signatures
 from crypto import CryptoUtils
 from identifiers import decode_identifier, encode_tool_id, encode_user_id
 
@@ -40,7 +41,7 @@ def post_topic_message(space, topic_id, text, token, keypair):
     prev_hash = head["message_hash"] if head else None
     data = base64.b64encode(text.encode()).decode()
     message_hash = crypto.compute_message_hash(space.space_id, topic_id, "chat.text", prev_hash, data, keypair["id"])
-    signature = crypto.base64_encode(keypair["private"].sign(decode_identifier(message_hash).to_bytes()))
+    signature = crypto.base64_encode(keypair["private"].sign(signatures.message_signing_input(message_hash)))
     return asyncio.run(space.post_message(topic_id, message_hash, "chat.text", prev_hash, data, signature, token))
 
 
@@ -52,7 +53,7 @@ def admin(unique_space, unique_admin_keypair):
 
 def add_user(space, admin_kp, admin_token, user_kp, rights=None):
     uid = user_kp["id"]
-    set_space_state(space, f"auth/users/{uid}", {"user_id": uid}, admin_token, admin_kp)
+    set_space_state(space, f"auth/users/{uid}", {"enabled": True, "user_id": uid}, admin_token, admin_kp)
     for cap_id, cap in (rights or {}).items():
         set_space_state(space, f"auth/users/{uid}/rights/{cap_id}", cap, admin_token, admin_kp)
 
@@ -66,15 +67,15 @@ def test_removed_user_loses_trust_and_rights(unique_space, admin):
     add_user(unique_space, admin_kp, admin_token, user, {"chat": CHAT_WRITE})
     sid = unique_space.space_id
 
-    assert unique_space.authz.verify_chain_of_trust(sid, user["id"])
-    assert unique_space.is_member(user["id"])
+    assert unique_space.authz.is_active_member(sid, user["id"])
+    assert unique_space.is_active_member(user["id"])
     user_token = authenticate_with_challenge(unique_space, user["id"], user["private"])
     post_topic_message(unique_space, "chat", "before removal", user_token, user)
 
     delete_space_state(unique_space, f"auth/users/{user['id']}", admin_token, admin_kp)
 
-    assert not unique_space.authz.verify_chain_of_trust(sid, user["id"])
-    assert not unique_space.is_member(user["id"])
+    assert not unique_space.authz.is_active_member(sid, user["id"])
+    assert not unique_space.is_active_member(user["id"])
     assert not unique_space.check_permission(user["id"], "create", "topics/chat/messages/")
     # Existing token can't post any more
     with pytest.raises(ValueError):
@@ -108,7 +109,7 @@ def test_user_can_be_re_added_after_removal(unique_space, admin):
     delete_space_state(unique_space, f"auth/users/{user['id']}", admin_token, admin_kp)
     add_user(unique_space, admin_kp, admin_token, user)
 
-    assert unique_space.authz.verify_chain_of_trust(unique_space.space_id, user["id"])
+    assert unique_space.authz.is_active_member(unique_space.space_id, user["id"])
 
 
 def test_removal_does_not_cascade(unique_space, admin):
@@ -117,7 +118,7 @@ def test_removal_does_not_cascade(unique_space, admin):
     sid = unique_space.space_id
     tool = make_keypair(tool=True)
     tid = tool["id"]
-    set_space_state(unique_space, f"auth/tools/{tid}", {"tool_id": tid}, admin_token, admin_kp)
+    set_space_state(unique_space, f"auth/tools/{tid}", {"enabled": True, "tool_id": tid}, admin_token, admin_kp)
     set_space_state(
         unique_space, f"auth/tools/{tid}/rights/add_users",
         {"op": "create", "path": "state/auth/users/{any}"}, admin_token, admin_kp,
@@ -125,17 +126,17 @@ def test_removal_does_not_cascade(unique_space, admin):
 
     user = make_keypair()
     tool_token = authenticate_with_challenge(unique_space, tid, tool["private"])
-    set_space_state(unique_space, f"auth/users/{user['id']}", {"user_id": user["id"]}, tool_token, tool)
-    assert unique_space.authz.verify_chain_of_trust(sid, user["id"])
+    set_space_state(unique_space, f"auth/users/{user['id']}", {"enabled": True, "user_id": user["id"]}, tool_token, tool)
+    assert unique_space.authz.is_active_member(sid, user["id"])
 
     delete_space_state(unique_space, f"auth/tools/{tid}", admin_token, admin_kp)
 
-    assert not unique_space.authz.verify_chain_of_trust(sid, tid)
-    assert unique_space.authz.verify_chain_of_trust(sid, user["id"])
+    assert not unique_space.authz.is_active_member(sid, tid)
+    assert unique_space.authz.is_active_member(sid, user["id"])
     # The removed tool can't add anyone else
     other = make_keypair()
     with pytest.raises(ValueError):
-        set_space_state(unique_space, f"auth/users/{other['id']}", {"user_id": other["id"]}, tool_token, tool)
+        set_space_state(unique_space, f"auth/users/{other['id']}", {"enabled": True, "user_id": other["id"]}, tool_token, tool)
 
 
 def test_trust_as_of_a_time(unique_space, admin):
@@ -146,10 +147,10 @@ def test_trust_as_of_a_time(unique_space, admin):
     added_at = unique_space.state_store.get_state(sid, f"auth/users/{user['id']}")["server_timestamp"]
     removed_at = delete_space_state(unique_space, f"auth/users/{user['id']}", admin_token, admin_kp)
 
-    assert not unique_space.authz.verify_chain_of_trust(sid, user["id"], at_time=added_at - 1)
-    assert unique_space.authz.verify_chain_of_trust(sid, user["id"], at_time=added_at)
-    assert unique_space.authz.verify_chain_of_trust(sid, user["id"], at_time=removed_at - 1)
-    assert not unique_space.authz.verify_chain_of_trust(sid, user["id"], at_time=removed_at)
+    assert not unique_space.authz.is_active_member(sid, user["id"], at_time=added_at - 1)
+    assert unique_space.authz.is_active_member(sid, user["id"], at_time=added_at)
+    assert unique_space.authz.is_active_member(sid, user["id"], at_time=removed_at - 1)
+    assert not unique_space.authz.is_active_member(sid, user["id"], at_time=removed_at)
 
 
 def test_member_rewriting_own_registration_stays_trusted(unique_space, admin):
@@ -160,10 +161,10 @@ def test_member_rewriting_own_registration_stays_trusted(unique_space, admin):
     add_user(unique_space, admin_kp, admin_token, user,
              {"self": {"op": "modify", "path": f"state/auth/users/{uid}"}})
     user_token = authenticate_with_challenge(unique_space, uid, user["private"])
-    set_space_state(unique_space, f"auth/users/{uid}", {"user_id": uid, "description": "me"}, user_token, user)
+    set_space_state(unique_space, f"auth/users/{uid}", {"enabled": True, "user_id": uid, "description": "me"}, user_token, user)
 
     assert unique_space.state_store.get_state(sid, f"auth/users/{uid}")["sender"] == uid
-    assert unique_space.authz.verify_chain_of_trust(sid, uid)
+    assert unique_space.authz.is_active_member(sid, uid)
 
 
 def test_timestamps_strictly_increase_along_a_chain(unique_space, admin):
@@ -183,7 +184,7 @@ def test_capability_can_be_revoked_by_deleting_it(unique_space, admin):
 
     delete_space_state(unique_space, f"auth/users/{user['id']}/rights/chat", admin_token, admin_kp)
 
-    assert unique_space.authz.verify_chain_of_trust(unique_space.space_id, user["id"])
+    assert unique_space.authz.is_active_member(unique_space.space_id, user["id"])
     assert not unique_space.check_permission(user["id"], "create", "topics/chat/messages/")
 
 
@@ -208,7 +209,7 @@ def test_invitation_tool_can_grant_a_role_with_rights(unique_space, admin):
     tool = make_keypair(tool=True)
     tid = tool["id"]
     set_space_state(unique_space, "auth/roles/user/rights/chat", CHAT_WRITE, admin_token, admin_kp)
-    set_space_state(unique_space, f"auth/tools/{tid}", {"tool_id": tid}, admin_token, admin_kp)
+    set_space_state(unique_space, f"auth/tools/{tid}", {"enabled": True, "tool_id": tid}, admin_token, admin_kp)
     set_space_state(unique_space, f"auth/tools/{tid}/rights/add_users",
                     {"op": "create", "path": "state/auth/users/{any}"}, admin_token, admin_kp)
     set_space_state(unique_space, f"auth/tools/{tid}/rights/grant_user",
@@ -217,7 +218,7 @@ def test_invitation_tool_can_grant_a_role_with_rights(unique_space, admin):
     user = make_keypair()
     uid = user["id"]
     tool_token = authenticate_with_challenge(unique_space, tid, tool["private"])
-    set_space_state(unique_space, f"auth/users/{uid}", {"user_id": uid}, tool_token, tool)
+    set_space_state(unique_space, f"auth/users/{uid}", {"enabled": True, "user_id": uid}, tool_token, tool)
     set_space_state(unique_space, f"auth/users/{uid}/roles/user", {"user_id": uid, "role_id": "user"},
                     tool_token, tool)
     assert unique_space.check_permission(uid, "create", "topics/chat/messages/")

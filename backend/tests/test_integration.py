@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 # Add tests directory to path to import conftest
+import signatures
 sys.path.insert(0, str(Path(__file__).parent))
 
 from identifiers import decode_identifier
@@ -31,6 +32,7 @@ def test_end_to_end_workflow(unique_space, unique_admin_keypair, user_keypair):
     assert unique_space.authz.check_permission(space_id, admin_id, "create", f"members/{user_id}")
 
     user_member_data = {
+        "enabled": True,
         "user_id": user_id
     }
     set_space_state(
@@ -65,7 +67,7 @@ def test_end_to_end_workflow(unique_space, unique_admin_keypair, user_keypair):
 
     # Sign the message hash (sign the full typed identifier bytes)
     msg_id = decode_identifier(msg_hash)
-    msg_signature = user_private.sign(msg_id.to_bytes())
+    msg_signature = user_private.sign(signatures.message_signing_input(msg_id.to_bytes()))
 
     unique_space.message_store.add_message(
         space_id=space_id,

@@ -14,6 +14,11 @@ from lru_cache import LRUCache
 class SqliteDataStore(SqlDataStore):
     """Store space state in SQLite database"""
 
+    # Each space's SQLite file belongs to one server process, so entries can be
+    # cached here (writes through this store invalidate them). Don't share a
+    # file between processes.
+    single_process = True
+
     def __init__(self, db_path: str, cache_size: int = 1000):
         """
         Initialize SQLite state storage
@@ -25,8 +30,7 @@ class SqliteDataStore(SqlDataStore):
         super().__init__()
         self.db_path = db_path
 
-        # Initialize LRU cache for local SQLite storage
-        # Safe because SQLite is local to this process
+        # Entry cache: safe only because the file belongs to this process
         self._cache = LRUCache(max_size=cache_size)
 
         self._init_db()

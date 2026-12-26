@@ -5,11 +5,11 @@
  */
 
 import {
-  signData,
   toUserId,
   encodeBase64,
-  stringToBytes,
+  decodeUrlSafeBase64,
 } from './crypto.js';
+import { authSigningInput, isCanonicalChallenge, sign } from './signatures.js';
 import { debugLog, infoLog, warnLog, errorLog } from './debug.js';
 import type {
   ChallengeResponse,
@@ -18,6 +18,41 @@ import type {
   ApiError,
 } from './types.js';
 import { createApiError, AuthenticationError } from './exceptions.js';
+
+/**
+ * Sign a login challenge, refusing anything that isn't a real challenge.
+ *
+ * The challenge must be the canonical standard base64 of exactly 32 bytes
+ * (what the server issues). The signature covers
+ * `"reeeductio auth v1|{spaceId}|{memberId}|{challenge}"`, so it can't be
+ * reused as a message, data-entry or registration signature, or for another
+ * space or member. See docs-internal/SIGNATURES.md.
+ *
+ * @throws AuthenticationError if the challenge isn't in the canonical format.
+ *   Nothing is signed in that case.
+ */
+export async function signChallenge(
+  spaceId: string,
+  memberId: string,
+  challenge: unknown,
+  privateKey: Uint8Array
+): Promise<Uint8Array> {
+  if (!isCanonicalChallenge(challenge)) {
+    throw new AuthenticationError('Server sent a malformed login challenge; refusing to sign it');
+  }
+  return sign(authSigningInput(spaceId, memberId, challenge), privateKey);
+}
+
+function isSpaceId(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length !== 44 || !value.startsWith('S')) {
+    return false;
+  }
+  try {
+    return decodeUrlSafeBase64(value).length === 33;
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Authentication session for a space.
@@ -125,9 +160,13 @@ export class AuthSession {
     infoLog('auth', 'Authenticating', { spaceId: this.spaceId, userId });
     const challengeResponse = await this.requestChallenge(userId);
 
-    // Step 2: Sign the challenge (sign the base64 string as UTF-8 bytes, not the decoded bytes)
-    const challengeBytes = stringToBytes(challengeResponse.challenge);
-    const signature = await signData(challengeBytes, this.keyPair.privateKey);
+    // Step 2: Check the challenge's format and sign the labelled auth input
+    const signature = await signChallenge(
+      this.spaceId,
+      userId,
+      challengeResponse.challenge,
+      this.keyPair.privateKey
+    );
 
     // Step 3: Verify and get token
     const tokenResponse = await this.verifyChallenge(
@@ -352,9 +391,18 @@ export class AdminAuthSession {
     infoLog('admin-auth', 'Authenticating', { userId });
     const challengeResponse = await this.requestChallenge(userId);
 
-    // Sign challenge (sign the base64 string as UTF-8 bytes, not the decoded bytes)
-    const challengeBytes = stringToBytes(challengeResponse.challenge);
-    const signature = await signData(challengeBytes, this.keyPair.privateKey);
+    // The admin space ID isn't known before login, so the server reports it
+    // with the challenge; it is part of the signed auth input.
+    if (!isSpaceId(challengeResponse.space_id)) {
+      throw new AuthenticationError('Admin challenge response has no valid space_id; refusing to sign it');
+    }
+    // Check the challenge's format and sign the labelled auth input
+    const signature = await signChallenge(
+      challengeResponse.space_id,
+      userId,
+      challengeResponse.challenge,
+      this.keyPair.privateKey
+    );
 
     // Verify and get token
     const tokenResponse = await this.verifyChallenge(

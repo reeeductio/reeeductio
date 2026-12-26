@@ -13,8 +13,9 @@
 import { describe, it, expect } from 'vitest';
 import { Space } from '../client.js';
 import { generateKeyPair, toSpaceId, toUserId, encodeBase64, stringToBytes } from '../crypto.js';
-import { ChainError, SignatureError, NotFoundError, UnauthorizedWriteError } from '../exceptions.js';
+import { ChainError, SignatureError, NotFoundError, UnauthorizedWriteError, ValidationError } from '../exceptions.js';
 import { InMemoryMessageStore } from '../local_store.js';
+import { StateReplay } from '../replay.js';
 import type { KeyPair, Message } from '../types.js';
 import { makeSignedMessage, makeChain, selectMessages, StateChain } from './messageFixtures.js';
 
@@ -154,8 +155,9 @@ describe('message verification', () => {
       const { server, owner, spaceId, space } = await setup();
       const m = await makeSignedMessage(spaceId, 'chat', 'chat.text', null, 'hi', owner);
       server.routes.set('topics/chat/messages', [forged(m, { data: null })]);
+      // Caught by the field type check (H2) before the hash is computed
       await expect(space.getMessages('chat', undefined, { useCache: false, validateChain: false }))
-        .rejects.toThrow(ChainError);
+        .rejects.toThrow(ValidationError);
     });
 
     it.each([
@@ -260,5 +262,101 @@ describe('message verification', () => {
       await expect(space.handleIncomingMessage(m2)).rejects.toThrow(ChainError);
       expect(await localStore!.getMessage(spaceId, 'chat', m2.message_hash)).toBeNull();
     });
+  });
+});
+
+/** Field values of the wrong type, each paired with the field (audit H2). */
+const BAD_FIELDS: [string, Partial<Record<keyof Message, unknown>>][] = [
+  ['data as an array', { data: [] }],
+  ['data as a number', { data: 0 }],
+  ['data as an object', { data: {} }],
+  ['a numeric topic_id', { topic_id: 1 }],
+  ['a non-string type', { type: ['chat.text'] }],
+  ['a non-string sender', { sender: null }],
+  ['a non-string signature', { signature: 7 }],
+  ['a non-string message_hash', { message_hash: {} }],
+  ['a float timestamp', { server_timestamp: 1000.5 }],
+  ['a string timestamp', { server_timestamp: '1000' }],
+  ['a boolean timestamp', { server_timestamp: true }],
+  ['an unsafe negative timestamp', { server_timestamp: -(2 ** 60) }],
+  ['a missing timestamp', { server_timestamp: undefined }],
+  ['a non-string prev_hash', { prev_hash: 0 }],
+  ['a missing prev_hash', { prev_hash: undefined }],
+];
+
+/** Same message with `changes` applied; undefined values remove the field, as JSON would. */
+const retyped = (msg: Message, changes: Partial<Record<keyof Message, unknown>>) =>
+  JSON.parse(JSON.stringify({ ...msg, ...changes })) as Message;
+
+describe('field types (audit H2)', () => {
+  it.each(BAD_FIELDS)('getMessages rejects %s', async (_label, changes) => {
+    const { server, owner, spaceId, space } = await setup();
+    const m = await makeSignedMessage(spaceId, 'chat', 'chat.text', null, 'hi', owner);
+    server.routes.set('topics/chat/messages', [retyped(m, changes)]);
+    await expect(space.getMessages('chat', undefined, { useCache: false, validateChain: false }))
+      .rejects.toThrow(/from the server has/);
+  });
+
+  it.each(BAD_FIELDS)('getMessage rejects %s', async (_label, changes) => {
+    const { server, owner, spaceId, space } = await setup();
+    const m = await makeSignedMessage(spaceId, 'chat', 'chat.text', null, 'hi', owner);
+    server.routes.set(`topics/chat/messages/${m.message_hash}`, retyped(m, changes));
+    await expect(space.getMessage('chat', m.message_hash, { useCache: false })).rejects.toThrow(ValidationError);
+  });
+
+  it.each(BAD_FIELDS)('handleIncomingMessage rejects %s, with or without a local store', async (_label, changes) => {
+    for (const withStore of [false, true]) {
+      const { owner, spaceId, space, localStore } = await setup(withStore);
+      const m = await makeSignedMessage(spaceId, 'chat', 'chat.text', null, 'hi', owner);
+      await expect(space.handleIncomingMessage(retyped(m, changes))).rejects.toThrow(/from the server has/);
+      if (localStore) expect(await localStore.getMessage(spaceId, 'chat', m.message_hash)).toBeNull();
+    }
+  });
+
+  it.each(BAD_FIELDS)('the state replay rejects %s', async (_label, changes) => {
+    const { owner, spaceId } = await setup();
+    const state = new StateChain(spaceId);
+    await state.setJson('profiles/a', 1, owner);
+    await state.setJson('profiles/b', 1, owner);
+    const replay = new StateReplay(spaceId);
+    await replay.apply(state.messages[0]);
+    await expect(replay.apply(retyped(state.messages[1], changes))).rejects.toThrow(ValidationError);
+  });
+
+  it('state sync through the client rejects a retyped state message', async () => {
+    const { server, owner, spaceId, space } = await setup();
+    const state = new StateChain(spaceId);
+    await state.setJson('profiles/a', 1, owner);
+    await state.setJson('profiles/b', 1, owner);
+    state.messages[1] = retyped(state.messages[1], { data: 5 });
+    server.routes.set('topics/state/messages', state);
+    await expect(space.getPlaintextState('profiles/a')).rejects.toThrow(ValidationError);
+  });
+
+  it('gap fill rejects a retyped gap message', async () => {
+    const { server, owner, spaceId, space, localStore } = await setup(true);
+    const [m0, m1, m2] = await makeChain(spaceId, 'chat', owner, 3);
+    await localStore!.putMessage(spaceId, m0);
+    server.routes.set(`topics/chat/messages/${m1.message_hash}`, retyped(m1, { server_timestamp: '1001' }));
+    await expect(space.handleIncomingMessage(m2)).rejects.toThrow(ValidationError);
+    server.routes.set('topics/chat/messages', [m2]);
+    await expect(space.getMessages('chat')).rejects.toThrow(ValidationError);
+    expect(await localStore!.getMessage(spaceId, 'chat', m2.message_hash)).toBeNull();
+  });
+
+  it('a list response without a messages array is rejected', async () => {
+    const { server, space } = await setup();
+    server.routes.set('topics/chat/messages', { messages: 'abc' } as unknown as Message);
+    await expect(space.getMessages('chat', undefined, { useCache: false })).rejects.toThrow(ValidationError);
+  });
+
+  it('a real delete re-sent with data: [] is rejected, not replayed as a write', async () => {
+    const { server, owner, spaceId, space } = await setup();
+    const state = new StateChain(spaceId);
+    await state.setJson('profiles/x', 1, owner);
+    const del = await state.add('profiles/x', '', owner);
+    state.messages[1] = retyped(del, { data: [] });
+    server.routes.set('topics/state/messages', state);
+    await expect(space.getPlaintextState('profiles/x')).rejects.toThrow(ValidationError);
   });
 });

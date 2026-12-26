@@ -136,7 +136,7 @@ for (const msg of messages.messages) {
 
 ### `getMessages(topicId, query?, options?) → Promise<MessagesResponse>`
 
-Retrieve messages from a topic. Results are ordered by `server_timestamp` ascending.
+Retrieve messages from a topic. Results are ordered by `server_timestamp` ascending. They must form one chain with strictly increasing timestamps, or `ChainError` is thrown. With a `localStore`, new messages must also extend the topic's cached head, so a server that forks or rolls back a cached topic is caught; messages are cached only after they're authorized. `getMessages('state')` is answered from the verified state (see `syncState`).
 
 ```typescript
 const result = await space.getMessages('general', { limit: 50 });
@@ -293,16 +293,24 @@ Read and decrypt a value written with `setEncryptedUserData`. `path` is relative
 
 ### `createUser(userId, description?, prevHash?) → Promise<MessageCreated>`
 
-Register a user in the space (writes to `auth/users/{userId}`).
+Register a user in the space (writes `{"user_id": …, "enabled": true}` to `auth/users/{userId}`). For a user who was removed (disabled), this re-enables them, which needs `modify` rights on the entry.
+
+### `removeUser(userId, options?) → Promise<MessageCreated>`
+
+Remove a user by disabling them (`"enabled": false`), not deleting the entry, so that nobody with only `create` rights (an invitation, say) can re-admit them. With `{ purge: true }`, the user is disabled first and then their `rights/…` and `roles/…` entries are deleted.
 
 ### `createTool(description, options?) → Promise<ToolCreated>`
 
-Register a tool account. Returns a `ToolCreated` with the tool's `keyPair`.
+Register a tool account (enabled). Returns a `ToolCreated` with the tool's `keyPair`.
 
 ```typescript
 const { keyPair, tool } = await space.createTool('CI/CD poster');
 // Save keyPair.privateKey securely
 ```
+
+### `removeTool(toolId, options?) → Promise<MessageCreated>`
+
+Remove a tool by disabling it, as `removeUser`. With `{ purge: true }`, its `rights/…` entries are deleted after it is disabled.
 
 ### `createRole(roleName, description?, prevHash?) → Promise<MessageCreated>`
 
@@ -343,7 +351,7 @@ ws.onmessage = (event) => {
 
 ### `handleIncomingMessage(message) → Promise<void>`
 
-Verify an incoming WebSocket message, then cache it in the local store if there is one. Call this for every streamed message: it is where streamed messages are verified, whether or not you use a local store. Throws `ChainError` or `SignatureError` if the message fails verification.
+Verify an incoming WebSocket message, check its sender against the verified state, and check that it extends its topic's chain (the cached head, or the last message accepted for the topic when there's no local store), filling any gap from the server. Then cache it in the local store if it extends the cached chain. Call this for every streamed message: it is where streamed messages are verified, whether or not you use a local store. Throws `ChainError`, `SignatureError` or `UnauthorizedWriteError` if the message fails.
 
 ---
 
@@ -470,3 +478,5 @@ import { Space, InMemoryMessageStore } from '@reeeductio/client';
 const store = new InMemoryMessageStore();
 const space = new Space({ ..., localStore: store });
 ```
+
+To write your own store, implement `MessageStore`. A store must never overwrite a message it already holds, and must keep a head per topic (`getHead`) that `putMessage(s)` advances only as `advancesHead` says (the message links to the head with a later timestamp, or the topic has no head yet). The head is the client's fork anchor; it must survive pruning older messages.

@@ -13,7 +13,8 @@
  * actually enforce, these follow what it enforces.
  *
  * Known gaps compared to the server:
- * - Tool use limits are counted by the server across all topics; not checked.
+ * - Tool use limits (counted by the server across every kind of write) and
+ *   tool expires_at are enforced by the server only; not checked (M4).
  * - For data, the client can't see earlier versions of an entry, so it can't
  *   tell create from modify, or check must_be_owner on modify.
  */
@@ -96,24 +97,55 @@ function isTool(memberId: string): boolean {
   }
 }
 
+function isUser(memberId: string): boolean {
+  try {
+    return getIdentifierType(memberId) === IdType.USER;
+  } catch {
+    return false;
+  }
+}
+
 function registrationPath(memberId: string): string {
   return isTool(memberId) ? `auth/tools/${memberId}` : `auth/users/${memberId}`;
 }
 
 /**
- * The admin, or a member with a current (not deleted) registration.
+ * Whether a user or tool registration (auth/users/{id} or auth/tools/{id}) is
+ * enabled (AUDIT_2026_11 M9).
  *
- * Every registration in the view was checked when it was written, so its
- * signer was trusted then. Removal doesn't cascade.
+ * Only a JSON object whose "enabled" is the boolean true counts. A missing
+ * registration or field, false, any non-boolean value, or data that isn't a
+ * JSON object all read as disabled, so the check fails closed. Mirrors
+ * registration_enabled in backend/authorization.py.
  */
-export function isTrusted(view: StateView, spaceId: string, memberId: string): boolean {
+export function registrationEnabled(msg: Message | null): boolean {
+  if (msg === null) return false;
+  let record: unknown;
+  try {
+    record = JSON.parse(bytesToString(decodeBase64(msg.data)));
+  } catch {
+    return false;
+  }
+  return typeof record === 'object' && record !== null && !Array.isArray(record) &&
+    (record as Record<string, unknown>).enabled === true;
+}
+
+/**
+ * The admin, or a member whose current registration is enabled (M9).
+ *
+ * The one membership check, as on the server (is_active_member): writes,
+ * capability loading, tool creators and grants all go through it. Every
+ * registration in the view was checked when it was written, so its signer was
+ * active then. Removal doesn't cascade.
+ */
+export function isActiveMember(view: StateView, spaceId: string, memberId: string): boolean {
   if (isAdmin(spaceId, memberId)) return true;
   try {
     extractPublicKey(memberId);
   } catch {
     return false;
   }
-  return view.get(registrationPath(memberId)) !== null;
+  return registrationEnabled(view.get(registrationPath(memberId)));
 }
 
 // ------------------------------------------------------------------
@@ -124,42 +156,92 @@ function decodeJson(msg: Message): unknown {
   return JSON.parse(bytesToString(decodeBase64(msg.data)));
 }
 
-function decodeAll(messages: Message[]): Capability[] {
+const CAPABILITY_OPS = new Set(['read', 'create', 'modify', 'delete', 'write']);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Whether a decoded capability has the structure the rules expect: a JSON
+ * object with `op` one of read/create/modify/delete/write, `path` a valid
+ * capability path pattern, and `must_be_owner` absent, null or a boolean.
+ * Checked on write and again on load, as the backend does.
+ */
+export function isValidCapability(cap: unknown): cap is Capability {
+  if (!isRecord(cap)) return false;
+  if (typeof cap.op !== 'string' || !CAPABILITY_OPS.has(cap.op)) return false;
+  if (typeof cap.path !== 'string' || !validCapabilityPath(cap.path)) return false;
+  const owner = cap.must_be_owner;
+  return owner === undefined || owner === null || typeof owner === 'boolean';
+}
+
+/** Whether path is exactly prefix (ending in "/") plus one non-empty segment. */
+function isDirectChild(prefix: string, path: string): boolean {
+  if (!prefix.endsWith('/') || typeof path !== 'string' || !path.startsWith(prefix)) return false;
+  const rest = path.slice(prefix.length);
+  return rest !== '' && !rest.includes('/');
+}
+
+interface RoleGrant {
+  user_id: string;
+  role_id: string;
+  expires_at?: number | null;
+}
+
+/** A role grant whose ids match its path and whose expires_at is absent, null or a finite number. */
+function isValidRoleGrant(grant: unknown, userId: string, roleId: string): grant is RoleGrant {
+  if (!isRecord(grant)) return false;
+  if (grant.user_id !== userId || grant.role_id !== roleId) return false;
+  const expiresAt = grant.expires_at;
+  if (expiresAt === undefined || expiresAt === null) return true;
+  return typeof expiresAt === 'number' && Number.isFinite(expiresAt);
+}
+
+/** Well-formed capabilities stored exactly one segment below prefix (".../rights/"). */
+function loadCaps(view: StateView, prefix: string): Capability[] {
   const caps: Capability[] = [];
-  for (const msg of messages) {
+  for (const msg of view.list(prefix)) {
+    if (!isDirectChild(prefix, msg.type)) continue;
+    let cap: unknown;
     try {
-      caps.push(decodeJson(msg) as Capability);
+      cap = decodeJson(msg);
     } catch {
-      // The server skips entries it can't decode
+      continue; // The server skips entries it can't decode
     }
+    if (isValidCapability(cap)) caps.push(cap);
   }
   return caps;
 }
 
 function userCaps(view: StateView, spaceId: string, userId: string): Capability[] {
-  if (!isTrusted(view, spaceId, userId)) return [];
-  return decodeAll(view.list(`auth/users/${userId}/rights`));
+  if (!isActiveMember(view, spaceId, userId)) return [];
+  return loadCaps(view, `auth/users/${userId}/rights/`);
 }
 
 function roleCaps(view: StateView, spaceId: string, userId: string, atTime: number): Capability[] {
-  if (!isTrusted(view, spaceId, userId)) return [];
+  if (!isActiveMember(view, spaceId, userId)) return [];
   const caps: Capability[] = [];
-  for (const grantMsg of view.list(`auth/users/${userId}/roles/`)) {
+  const prefix = `auth/users/${userId}/roles/`;
+  for (const grantMsg of view.list(prefix)) {
+    if (!isDirectChild(prefix, grantMsg.type)) continue;
+    const roleId = grantMsg.type.slice(prefix.length);
+    let grant: unknown;
     try {
-      const grant = decodeJson(grantMsg) as { role_id?: string; expires_at?: number };
-      if (!grant.role_id) continue;
-      if (grant.expires_at && grant.expires_at < atTime) continue; // Expired as of the event
-      caps.push(...decodeAll(view.list(`auth/roles/${grant.role_id}/rights/`)));
+      grant = decodeJson(grantMsg);
     } catch {
       continue;
     }
+    if (!isValidRoleGrant(grant, userId, roleId)) continue;
+    if (grant.expires_at && grant.expires_at < atTime) continue; // Expired as of the event
+    caps.push(...loadCaps(view, `auth/roles/${roleId}/rights/`));
   }
   return caps;
 }
 
 function toolCaps(view: StateView, spaceId: string, toolId: string): Capability[] {
-  if (!isTrusted(view, spaceId, toolId)) return [];
-  return decodeAll(view.list(`auth/tools/${toolId}/rights/`));
+  if (!isActiveMember(view, spaceId, toolId)) return [];
+  return loadCaps(view, `auth/tools/${toolId}/rights/`);
 }
 
 export function pathMatches(pattern: string, path: string, memberId?: string): boolean {
@@ -235,14 +317,71 @@ export function checkPermission(
   atTime: number,
   ownerUnknownOk = false
 ): boolean {
-  let caps: Capability[];
-  if (isTool(memberId)) {
-    caps = toolCaps(view, spaceId, memberId);
-  } else {
-    if (isAdmin(spaceId, memberId)) return true;
-    caps = [...userCaps(view, spaceId, memberId), ...roleCaps(view, spaceId, memberId, atTime)];
-  }
+  if (isTool(memberId)) return toolPermission(view, spaceId, memberId, operation, resourcePath, atTime, ownerUnknownOk);
+  if (isAdmin(spaceId, memberId)) return true;
+  const caps = [...userCaps(view, spaceId, memberId), ...roleCaps(view, spaceId, memberId, atTime)];
   return caps.some((cap) => capWithOwnership(view, cap, operation, resourcePath, memberId, ownerUnknownOk));
+}
+
+// ------------------------------------------------------------------
+// Tools borrow their creator's capabilities (AUDIT_2026_11 H6)
+//
+// The whole tool rule is these three functions (backend: the methods of the
+// same names in backend/authorization.py; Python: authz.py):
+// - invalidToolRegistration: on write, a tool registration must be sent by a user;
+// - toolCreator: creator(T), valid only if a currently active user, else null
+//   (the tool is dead);
+// - toolPermission: E(T) = R(T) ∩ R(creator(T)), for every action a tool takes.
+// Grants by a tool are also checked against the creator (capabilityGrantOk,
+// roleGrantOk).
+// ------------------------------------------------------------------
+
+/**
+ * The sender of the tool's registration in force (auth/tools/{toolId}), if
+ * that sender is a user (U-prefixed) who is still active (registered and
+ * enabled); else null, and the tool has no rights. Writes of such a registration are rejected
+ * (invalidToolRegistration); this fails closed for any that got into the state
+ * anyway. So there are no chains of tools.
+ */
+export function toolCreator(view: StateView, spaceId: string, toolId: string): string | null {
+  const entry = view.get(`auth/tools/${toolId}`);
+  if (entry === null || !entry.sender || !isUser(entry.sender)) return null;
+  if (!isActiveMember(view, spaceId, entry.sender)) return null;
+  return entry.sender;
+}
+
+/**
+ * True for a write that registers a tool (sets auth/tools/{id} itself, create
+ * or modify) when the sender isn't a user. Deletes, and other paths under
+ * auth/tools/, are left to the ordinary checks.
+ */
+export function invalidToolRegistration(sender: string, statePath: string, data: string): boolean {
+  const parts = strip(statePath).split('/');
+  const isRegistration = parts.length === 3 && parts[0] === 'auth' && parts[1] === 'tools';
+  return isRegistration && data !== '' && !isUser(sender);
+}
+
+/**
+ * The tool's own capabilities must allow the action (wildcards resolved
+ * against the tool) AND its creator must be allowed to do it themselves
+ * (wildcards resolved against the creator, on whose behalf it acts).
+ */
+function toolPermission(
+  view: StateView,
+  spaceId: string,
+  toolId: string,
+  operation: string,
+  resourcePath: string,
+  atTime: number,
+  ownerUnknownOk: boolean
+): boolean {
+  const creator = toolCreator(view, spaceId, toolId);
+  if (creator === null) return false;
+  const own = toolCaps(view, spaceId, toolId).some((cap) =>
+    capWithOwnership(view, cap, operation, resourcePath, toolId, ownerUnknownOk)
+  );
+  if (!own) return false;
+  return checkPermission(view, spaceId, creator, operation, resourcePath, atTime, ownerUnknownOk);
 }
 
 // ------------------------------------------------------------------
@@ -294,23 +433,50 @@ function isRoleGrantPath(path: string): boolean {
   return parts.length >= 5 && parts[0] === 'auth' && parts[1] === 'users' && parts[3] === 'roles';
 }
 
-function capabilityGrantOk(view: StateView, spaceId: string, path: string, cap: Capability, grantedBy: string): boolean {
-  if (!validCapabilityPath(cap?.path ?? '')) return false;
+function capabilityGrantOk(
+  view: StateView,
+  spaceId: string,
+  path: string,
+  cap: unknown,
+  grantedBy: string,
+  atTime: number
+): boolean {
+  if (!isValidCapability(cap)) return false;
   if (strip(path).split('/').length < 3) return false;
   if (isAdmin(spaceId, grantedBy)) return true;
-  if (isTool(grantedBy)) return true; // Tools need only write permission on the path, checked separately
-  const granterCaps = userCaps(view, spaceId, grantedBy);
+  if (isTool(grantedBy)) {
+    // A tool needs permission on the path from E(T) (checked separately) and
+    // may only grant what its creator could grant now (H6)
+    const creator = toolCreator(view, spaceId, grantedBy);
+    if (creator === null) return false;
+    return capabilityGrantOk(view, spaceId, path, cap, creator, atTime);
+  }
+  // The granter's effective rights: direct plus roles unexpired at the time of
+  // the grant (AUDIT_2026_11 L15), as for role grants
+  const granterCaps = [...userCaps(view, spaceId, grantedBy), ...roleCaps(view, spaceId, grantedBy, atTime)];
   if (!granterCaps.some((c) => capabilityGrants(c, 'create', 'state/auth/users/{any}/rights/', grantedBy))) return false;
   return hasSuperset(granterCaps, [cap]);
 }
 
-function roleGrantOk(view: StateView, spaceId: string, path: string, grantedBy: string, atTime: number): boolean {
+function roleGrantOk(
+  view: StateView,
+  spaceId: string,
+  path: string,
+  grantedBy: string,
+  atTime: number
+): boolean {
   const parts = strip(path).split('/');
   if (parts.length < 5) return false;
   const roleId = parts[4];
   if (isAdmin(spaceId, grantedBy)) return true;
-  if (isTool(grantedBy)) return true; // Limited by permission on the role path, checked separately
-  const rCaps = decodeAll(view.list(`auth/roles/${roleId}/rights/`));
+  if (isTool(grantedBy)) {
+    // Limited by permission on the role path from E(T) (checked separately)
+    // and by what its creator could grant now (H6); it needn't hold the role
+    const creator = toolCreator(view, spaceId, grantedBy);
+    if (creator === null) return false;
+    return roleGrantOk(view, spaceId, path, creator, atTime);
+  }
+  const rCaps = loadCaps(view, `auth/roles/${roleId}/rights/`);
   if (rCaps.length === 0) return true;
   const granterCaps = [...userCaps(view, spaceId, grantedBy), ...roleCaps(view, spaceId, grantedBy, atTime)];
   if (!granterCaps.some((c) => capabilityGrants(c, 'create', 'state/auth/users/{any}/roles/', grantedBy))) return false;
@@ -342,21 +508,24 @@ function stateWriteRejectionInner(view: StateView, spaceId: string, msg: Message
   if (!validUserPath(path)) return `invalid state path '${path}'`;
 
   const parts = strip(path).split('/');
-  // Member creation and every other write alike: the signer must be trusted
-  if (!isTrusted(view, spaceId, sender)) return `${sender} isn't a trusted member`;
+  // A tool registration is valid only if a user sends it (H6)
+  if (invalidToolRegistration(sender, path, data)) return `tool registration ${path} wasn't sent by a user`;
+  // Member creation and every other write alike: the signer must be active
+  if (!isActiveMember(view, spaceId, sender)) return `${sender} isn't an active member`;
 
   // A delete (empty data) revokes a grant, so it needs only delete permission
-  if (data && isCapabilityPath(path)) {
-    let cap: Capability;
+  const isDelete = data === '';
+  if (!isDelete && isCapabilityPath(path)) {
+    let cap: unknown;
     try {
       cap = JSON.parse(bytesToString(decodeBase64(data)));
     } catch {
       return `capability at ${path} isn't JSON`;
     }
-    if (!capabilityGrantOk(view, spaceId, path, cap, sender)) return `invalid capability grant at ${path}`;
+    if (!capabilityGrantOk(view, spaceId, path, cap, sender, atTime)) return `invalid capability grant at ${path}`;
   }
 
-  if (data && isRoleGrantPath(path)) {
+  if (!isDelete && isRoleGrantPath(path)) {
     let grant: { user_id?: string; role_id?: string };
     try {
       grant = JSON.parse(bytesToString(decodeBase64(data)));
@@ -367,7 +536,7 @@ function stateWriteRejectionInner(view: StateView, spaceId: string, msg: Message
     if (!roleGrantOk(view, spaceId, path, sender, atTime)) return `invalid role grant at ${path}`;
   }
 
-  const operation = data ? (view.get(path) !== null ? 'modify' : 'create') : 'delete';
+  const operation = isDelete ? 'delete' : view.get(path) !== null ? 'modify' : 'create';
   if (!checkPermission(view, spaceId, sender, operation, `state/${path}`, atTime)) {
     return `${sender} has no ${operation} permission on state/${path}`;
   }

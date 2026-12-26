@@ -2,6 +2,8 @@
 
 This guide covers uploading, downloading, and deleting encrypted files (blobs).
 
+You need capabilities for each: `create`, `read` and `delete` on `blobs/...`. The space creator has them all; other members get them from a role. See [Blobs need capabilities](manage-permissions.md#blobs-need-capabilities).
+
 ## How blob encryption works
 
 Every blob is encrypted with a randomly-generated **data encryption key (DEK)**. The DEK is returned to you when you upload and must be stored alongside the blob ID — the server never has it.

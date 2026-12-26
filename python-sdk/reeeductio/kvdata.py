@@ -14,9 +14,10 @@ from typing import Final
 
 import httpx
 
-from .crypto import Ed25519KeyPair, decode_base64, encode_base64, sign_data, verify_signature
+from . import signatures
+from .crypto import Ed25519KeyPair, decode_base64, encode_base64
 from .exceptions import ChainConflictError, NotFoundError, SignatureError, ValidationError
-from .messages import verify_message
+from .messages import is_safe_integer, verify_message
 from .models import DataEntry, Message
 
 # Pass as state_head to fetch the current state head (and retry if it moves)
@@ -67,8 +68,8 @@ def compute_data_signature(
     """
     Compute signature for data entry.
 
-    Signature is over: space_id|path|base64(data)|signed_at|state_head,
-    with state_head "null" if the state chain was empty.
+    Signature is over: "reeeductio data v1|" + space_id|path|base64(data)|signed_at|state_head,
+    with state_head "null" if the state chain was empty (see signatures.data_signing_input).
 
     Args:
         space_id: Typed space identifier
@@ -84,11 +85,30 @@ def compute_data_signature(
     # The server verifies against the base64-encoded data string from the JSON body,
     # so we must sign over the same base64 representation.
     data_b64 = encode_base64(data)
-    return sign_data(_data_sig_input(space_id, path, data_b64, signed_at, state_head), private_key)
+    return signatures.sign(_data_sig_input(space_id, path, data_b64, signed_at, state_head), private_key)
 
 
 def _data_sig_input(space_id: str, path: str, data_b64: str, signed_at: int, state_head: str | None) -> bytes:
-    return f"{space_id}|{path}|{data_b64}|{signed_at}|{state_head or 'null'}".encode()
+    return signatures.data_signing_input(space_id, path, data_b64, signed_at, state_head)
+
+
+def validate_data_entry_fields(path: str, entry: DataEntry) -> None:
+    """
+    Check that a data entry from the server has the field types the protocol uses.
+
+    data, signature and signed_by must be strings, signed_at a safe integer,
+    and state_head a string or None. Mirrors validateDataEntryFields in the TS SDK.
+
+    Raises:
+        ValidationError: If any field has the wrong type
+    """
+    for field in ("data", "signature", "signed_by"):
+        if not isinstance(getattr(entry, field, None), str):
+            raise ValidationError(f"Data entry at {path} from the server has a non-string {field}")
+    if not is_safe_integer(entry.signed_at):
+        raise ValidationError(f"Data entry at {path} from the server has a signed_at that is not a safe integer")
+    if entry.state_head is not None and not isinstance(entry.state_head, str):
+        raise ValidationError(f"Data entry at {path} from the server has a state_head that is neither a string nor None")
 
 
 def verify_data_entry(
@@ -111,8 +131,10 @@ def verify_data_entry(
         expected_signer: If given, the entry must be signed by this typed ID
 
     Raises:
+        ValidationError: If a field has the wrong type
         SignatureError: If the signature is invalid or the signer is unexpected
     """
+    validate_data_entry_fields(path, entry)
     if expected_signer is not None and entry.signed_by != expected_signer:
         raise SignatureError(
             f"Data at {path} was signed by {entry.signed_by}, expected {expected_signer}"
@@ -124,7 +146,7 @@ def verify_data_entry(
         raise SignatureError(f"Data at {path} has a malformed signer or signature: {e}") from e
     # Sign input uses the base64 data string exactly as stored (see compute_data_signature)
     sig_input = _data_sig_input(space_id, path, entry.data, entry.signed_at, entry.state_head)
-    if not verify_signature(sig_input, signature, public_key):
+    if not signatures.verify(sig_input, signature, public_key):
         raise SignatureError(f"Data at {path} failed signature verification")
 
 

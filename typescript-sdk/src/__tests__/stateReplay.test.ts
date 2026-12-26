@@ -14,6 +14,7 @@ import { setData } from '../kvdata.js';
 import type { KeyPair, Message } from '../types.js';
 import { makeSignedMessage, selectMessages, StateChain } from './messageFixtures.js';
 import { InMemoryMessageStore } from '../local_store.js';
+import { checkPermission, messageAllowed, toolCreator } from '../authz.js';
 
 const BASE_URL = 'https://fake-backend';
 const CHAT_WRITE = { op: 'write', path: 'topics/chat/{...}' };
@@ -80,7 +81,7 @@ describe('state replay', () => {
       await s.setJson('auth/roles/user/rights/chat', CHAT_WRITE, owner);
       await s.register(owner, alice, { users: { op: 'write', path: 'state/auth/users/{...}' }, chat: CHAT_WRITE });
       await s.setJson(`auth/users/${uid(alice)}/roles/user`, { user_id: uid(alice), role_id: 'user' }, owner);
-      await s.setJson(`auth/users/${uid(bob)}`, { user_id: uid(bob) }, alice);
+      await s.setJson(`auth/users/${uid(bob)}`, { enabled: true, user_id: uid(bob) }, alice);
       await s.setJson(`auth/users/${uid(bob)}/roles/user`, { user_id: uid(bob), role_id: 'user' }, alice);
       await s.setJson(`auth/users/${uid(bob)}/rights/chat`, CHAT_WRITE, alice);
 
@@ -114,7 +115,7 @@ describe('state replay', () => {
     it('rejects a self-registration (as if inserted into the database)', async () => {
       const { server, space } = await setup();
       const attacker = await generateKeyPair();
-      await server.state.setJson(`auth/users/${uid(attacker)}`, { user_id: uid(attacker) }, attacker);
+      await server.state.setJson(`auth/users/${uid(attacker)}`, { enabled: true, user_id: uid(attacker) }, attacker);
       await expect(space.syncState()).rejects.toThrow(UnauthorizedWriteError);
     });
 
@@ -123,7 +124,7 @@ describe('state replay', () => {
       const alice = await generateKeyPair();
       const bob = await generateKeyPair();
       await server.state.register(owner, alice, { grant: { op: 'write', path: 'state/auth/users/{...}' } });
-      await server.state.setJson(`auth/users/${uid(bob)}`, { user_id: uid(bob) }, alice);
+      await server.state.setJson(`auth/users/${uid(bob)}`, { enabled: true, user_id: uid(bob) }, alice);
       await server.state.setJson(`auth/users/${uid(bob)}/rights/god`, { op: 'write', path: '{...}' }, alice);
       await expect(space.syncState()).rejects.toThrow(UnauthorizedWriteError);
     });
@@ -155,17 +156,17 @@ describe('state replay', () => {
       const carol = await generateKeyPair();
       const s = server.state;
       await s.setJson('auth/roles/user/rights/profiles', PROFILES_WRITE, owner);
-      await s.setJson(`auth/tools/${tid(tool)}`, { tool_id: tid(tool) }, owner);
+      await s.setJson(`auth/tools/${tid(tool)}`, { enabled: true, tool_id: tid(tool) }, owner);
       await s.setJson(`auth/tools/${tid(tool)}/rights/add`, { op: 'create', path: 'state/auth/users/{any}' }, owner);
       await s.setJson(`auth/tools/${tid(tool)}/rights/role`, { op: 'create', path: 'state/auth/users/{any}/roles/user' }, owner);
-      await s.setJson(`auth/users/${uid(carol)}`, { user_id: uid(carol) }, tool, { asTool: true });
+      await s.setJson(`auth/users/${uid(carol)}`, { enabled: true, user_id: uid(carol) }, tool, { asTool: true });
       await s.setJson(`auth/users/${uid(carol)}/roles/user`, { user_id: uid(carol), role_id: 'user' }, tool, { asTool: true });
       await s.add(`auth/tools/${tid(tool)}`, '', owner);
       await s.setJson('profiles/carol', 1, carol);
       await space.syncState();
 
       await s.setJson(`auth/users/${uid(await generateKeyPair())}`, {}, tool, { asTool: true });
-      await expect(space.syncState()).rejects.toThrow(/trusted/);
+      await expect(space.syncState()).rejects.toThrow(/active member/);
     });
 
     it("doesn't let a tool grant roles outside its path", async () => {
@@ -174,13 +175,168 @@ describe('state replay', () => {
       const carol = await generateKeyPair();
       const s = server.state;
       await s.setJson('auth/roles/mod/rights/all', { op: 'write', path: '{...}' }, owner);
-      await s.setJson(`auth/tools/${tid(tool)}`, { tool_id: tid(tool) }, owner);
+      await s.setJson(`auth/tools/${tid(tool)}`, { enabled: true, tool_id: tid(tool) }, owner);
       await s.setJson(`auth/tools/${tid(tool)}/rights/add`, { op: 'create', path: 'state/auth/users/{any}' }, owner);
       await s.setJson(`auth/tools/${tid(tool)}/rights/role`, { op: 'create', path: 'state/auth/users/{any}/roles/user' }, owner);
-      await s.setJson(`auth/users/${uid(carol)}`, { user_id: uid(carol) }, tool, { asTool: true });
+      await s.setJson(`auth/users/${uid(carol)}`, { enabled: true, user_id: uid(carol) }, tool, { asTool: true });
       await space.syncState();
       await s.setJson(`auth/users/${uid(carol)}/roles/mod`, { user_id: uid(carol), role_id: 'mod' }, tool, { asTool: true });
       await expect(space.syncState()).rejects.toThrow(/roles\/mod/);
+    });
+
+    // Tools borrow their creator's capabilities, E(T) = R(T) ∩ R(creator(T)),
+    // and only users register tools (AUDIT_2026_11 H6). These replay-level tests
+    // mirror python-sdk/tests/test_state_replay.py and the backend's H6 tests;
+    // the full cross-implementation cases are in
+    // shared-test-fixtures/h6_tool_scenarios.json (h6SharedScenarios.test.ts).
+    describe('tool grants are limited by the creator', () => {
+      const GRANT_RIGHTS = { op: 'create', path: 'state/auth/users/{any}/rights/{...}' };
+      const GRANT_ROLES = { op: 'create', path: 'state/auth/users/{any}/roles/{...}' };
+      const MAKE_TOOLS = { op: 'create', path: 'state/auth/tools/{...}' };
+      const GOD = { op: 'write', path: '{...}' };
+
+      /** Alice (with tool-making and grant rights) creates a tool and gives it rights she holds. */
+      async function userMadeTool(s: StateChain, owner: KeyPair, alice: KeyPair, tool: KeyPair, toolRights: Record<string, unknown>) {
+        await s.register(owner, alice, { tools: MAKE_TOOLS, grant: GRANT_RIGHTS, roles: GRANT_ROLES, chat: CHAT_WRITE });
+        await s.setJson(`auth/tools/${tid(tool)}`, { enabled: true, tool_id: tid(tool) }, alice);
+        for (const [capId, cap] of Object.entries(toolRights)) {
+          await s.setJson(`auth/tools/${tid(tool)}/rights/${capId}`, cap, alice);
+        }
+      }
+
+      it("rejects a tool laundering rights its creator lacks", async () => {
+        const { owner, server, space } = await setup();
+        const alice = await generateKeyPair();
+        const tool = await generateKeyPair();
+        const s = server.state;
+        await userMadeTool(s, owner, alice, tool, { g: GRANT_RIGHTS });
+        await space.syncState(); // Everything so far is within Alice's rights
+        await s.setJson(`auth/users/${uid(alice)}/rights/god`, GOD, tool, { asTool: true });
+        await expect(space.syncState()).rejects.toThrow(/capability grant/);
+      });
+
+      it("accepts a tool grant within its creator's rights", async () => {
+        const { owner, server, space } = await setup();
+        const alice = await generateKeyPair();
+        const tool = await generateKeyPair();
+        const bob = await generateKeyPair();
+        const s = server.state;
+        await userMadeTool(s, owner, alice, tool, { g: GRANT_RIGHTS });
+        await s.register(owner, bob);
+        await s.setJson(`auth/users/${uid(bob)}/rights/chat`, CHAT_WRITE, tool, { asTool: true });
+        await space.syncState();
+      });
+
+      it("limits a tool's role grants to its creator's rights", async () => {
+        const { owner, server, space } = await setup();
+        const alice = await generateKeyPair();
+        const tool = await generateKeyPair();
+        const bob = await generateKeyPair();
+        const s = server.state;
+        await s.setJson('auth/roles/chatter/rights/chat', CHAT_WRITE, owner);
+        await s.setJson('auth/roles/admin/rights/all', GOD, owner);
+        await userMadeTool(s, owner, alice, tool, { g: GRANT_ROLES });
+        await s.register(owner, bob);
+        // Alice holds the chatter role's rights, and the tool needn't
+        await s.setJson(`auth/users/${uid(bob)}/roles/chatter`, { user_id: uid(bob), role_id: 'chatter' }, tool, { asTool: true });
+        await space.syncState();
+        await s.setJson(`auth/users/${uid(bob)}/roles/admin`, { user_id: uid(bob), role_id: 'admin' }, tool, { asTool: true });
+        await expect(space.syncState()).rejects.toThrow(/roles\/admin/);
+      });
+
+      it('rejects grants by a tool whose creator was removed', async () => {
+        for (const kind of ['rights', 'roles'] as const) {
+          const { owner, server, space } = await setup();
+          const alice = await generateKeyPair();
+          const tool = await generateKeyPair();
+          const bob = await generateKeyPair();
+          const s = server.state;
+          await s.setJson('auth/roles/chatter/rights/chat', CHAT_WRITE, owner);
+          await userMadeTool(s, owner, alice, tool, { g: GRANT_RIGHTS, r: GRANT_ROLES });
+          await s.register(owner, bob);
+          await s.add(`auth/users/${uid(alice)}`, '', owner); // Alice is removed
+          await space.syncState(); // The tool itself stays registered
+          if (kind === 'rights') {
+            await s.setJson(`auth/users/${uid(bob)}/rights/chat`, CHAT_WRITE, tool, { asTool: true });
+          } else {
+            await s.setJson(`auth/users/${uid(bob)}/roles/chatter`, { user_id: uid(bob), role_id: 'chatter' }, tool, { asTool: true });
+          }
+          await expect(space.syncState()).rejects.toThrow(/grant/);
+        }
+      });
+
+      it('rejects grants by a tool whose creator lost the right', async () => {
+        const { owner, server, space } = await setup();
+        const alice = await generateKeyPair();
+        const tool = await generateKeyPair();
+        const bob = await generateKeyPair();
+        const s = server.state;
+        await userMadeTool(s, owner, alice, tool, { g: GRANT_RIGHTS });
+        await s.register(owner, bob);
+        await s.add(`auth/users/${uid(alice)}/rights/chat`, '', owner); // Alice loses chat
+        await s.setJson(`auth/users/${uid(bob)}/rights/chat`, CHAT_WRITE, tool, { asTool: true });
+        await expect(space.syncState()).rejects.toThrow(/capability grant/);
+      });
+
+      it('rejects a tool registration sent by a tool', async () => {
+        const { owner, server, space } = await setup();
+        const [alice, tool, inner, other] = [await generateKeyPair(), await generateKeyPair(), await generateKeyPair(), await generateKeyPair()];
+        const writeTools = { op: 'write', path: 'state/auth/tools/{...}' };
+        const s = server.state;
+        await s.register(owner, alice, { tools: writeTools, grant: GRANT_RIGHTS, chat: CHAT_WRITE });
+        await s.setJson(`auth/tools/${tid(tool)}`, { enabled: true, tool_id: tid(tool) }, alice);
+        await s.setJson(`auth/tools/${tid(tool)}/rights/mk`, writeTools, alice);
+        await s.setJson(`auth/tools/${tid(other)}`, { enabled: true, tool_id: tid(other) }, alice);
+        // Rights for a user-made tool, within the creator's rights: accepted
+        await s.setJson(`auth/tools/${tid(other)}/rights/chat`, CHAT_WRITE, tool, { asTool: true });
+        await space.syncState();
+        for (const target of [inner, other, tool]) {
+          await s.setJson(`auth/tools/${tid(target)}`, { enabled: true, tool_id: tid(target) }, tool, { asTool: true });
+          await expect(space.syncState()).rejects.toThrow(/sent by a user/);
+          s.messages.pop();
+        }
+      });
+
+      it("bounds a tool's messages by its creator's rights, with cascade", async () => {
+        const { owner, spaceId, server, space } = await setup();
+        const alice = await generateKeyPair();
+        const tool = await generateKeyPair();
+        const s = server.state;
+        await s.register(owner, alice, { tools: MAKE_TOOLS });
+        await s.setJson(`auth/tools/${tid(tool)}`, { enabled: true, tool_id: tid(tool) }, alice);
+        await s.setJson(`auth/tools/${tid(tool)}/rights/chat`, CHAT_WRITE, owner);
+        const msg = await makeSignedMessage(spaceId, 'chat', 'chat.text', null, 'hi', tool, { serverTimestamp: 10_000, asTool: true });
+        expect(messageAllowed((await space.syncState()).view(), spaceId, msg)).toBe(false);
+        await s.setJson(`auth/users/${uid(alice)}/rights/chat`, CHAT_WRITE, owner);
+        expect(messageAllowed((await space.syncState()).view(), spaceId, msg)).toBe(true);
+        await s.add(`auth/users/${uid(alice)}`, '', owner); // Alice is removed
+        expect(messageAllowed((await space.syncState()).view(), spaceId, msg)).toBe(false);
+      });
+
+      it('gives no rights to a tool registered by a tool that is present anyway', async () => {
+        const owner = await generateKeyPair();
+        const spaceId = toSpaceId(owner.publicKey);
+        const [alice, maker, inner] = [await generateKeyPair(), await generateKeyPair(), await generateKeyPair()];
+        const entries = new Map<string, Message>();
+        const put = async (path: string, value: unknown, sender: string) => {
+          const m = await makeSignedMessage(spaceId, 'state', path, null, JSON.stringify(value), owner, { serverTimestamp: 1 });
+          entries.set(path, { ...m, sender });
+        };
+        await put(`auth/users/${uid(alice)}`, { enabled: true, user_id: uid(alice) }, uid(owner));
+        await put(`auth/users/${uid(alice)}/rights/chat`, CHAT_WRITE, uid(owner));
+        await put(`auth/tools/${tid(maker)}`, { enabled: true, tool_id: tid(maker) }, uid(alice));
+        await put(`auth/tools/${tid(inner)}`, { enabled: true, tool_id: tid(inner) }, tid(maker));
+        await put(`auth/tools/${tid(inner)}/rights/chat`, CHAT_WRITE, uid(alice));
+        await put(`auth/tools/${tid(maker)}/rights/chat`, CHAT_WRITE, uid(alice));
+        const view = {
+          get: (p: string) => entries.get(p) ?? null,
+          list: (prefix: string) => [...entries.keys()].filter((p) => p.startsWith(prefix)).sort().map((p) => entries.get(p)!),
+        };
+        expect(toolCreator(view, spaceId, tid(inner))).toBeNull();
+        expect(checkPermission(view, spaceId, tid(inner), 'create', 'topics/chat/messages/', 2)).toBe(false);
+        expect(toolCreator(view, spaceId, tid(maker))).toBe(uid(alice));
+        expect(checkPermission(view, spaceId, tid(maker), 'create', 'topics/chat/messages/', 2)).toBe(true);
+      });
     });
 
     it('stops honoring an expired role', async () => {

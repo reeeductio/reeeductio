@@ -1,6 +1,5 @@
 from state_store import StateStore
 from message_store import MessageStore
-from lru_cache import LRUCache
 
 from typing import Any, Dict, List, Optional
 
@@ -10,12 +9,21 @@ def is_delete(msg: Dict[str, Any]) -> bool:
 
 
 class EventSourcedStateStore(StateStore):
+    """
+    State read from the "state" topic of a message store.
+
+    Current state comes from the message store's current-state index, which is
+    updated in the same transaction as each chain append, so it always matches
+    a replay of the chain. Nothing is cached here: every read goes to the
+    store, so no instance serves state another instance has changed (H8).
+    Callers cache only facts keyed by message hash, which never change.
+    """
 
     def __init__(self,
                  message_store: MessageStore
     ):
+        super().__init__()
         self.message_store = message_store
-        self._cache = LRUCache()
 
     def get_state(
         self,
@@ -29,7 +37,7 @@ class EventSourcedStateStore(StateStore):
         in the chain, so a path whose most recent message is a delete has no
         current state.
         """
-        msg = self.get_latest_message(space_id, path)
+        msg = self.message_store.get_current_state(space_id, path)
         if msg is None or is_delete(msg):
             return None
         return msg
@@ -55,77 +63,19 @@ class EventSourcedStateStore(StateStore):
             return None
         return msg
 
-    def get_latest_message(
-        self,
-        space_id: str,
-        path: str
-    ) -> Optional[Dict[str, Any]]:
-        """Get the most recent state message at a path, including a delete."""
-        # First check the cache
-        if self._cache != None:
-            cached_msg = self._cache.get(path)
-            if cached_msg != None:
-                return cached_msg
-
-        # Fetch the result from the message store
-        msg = self.message_store.get_most_recent_message(
-            space_id=space_id,
-            topic_id="state",
-            type=path
-        )
-
-        # Update the cache
-        if msg != None and self._cache != None:
-            self._cache.set(path, msg)
-
-        return msg
-
     def list_state(
         self,
         space_id: str,
         prefix: str
     ) -> List[Dict[str, Any]]:
         """
-        List all state entries matching a prefix
+        List the current state of every path starting with prefix, by path.
 
-        Retrieves all messages from the state topic, filters by prefix,
-        and returns only the most recent message for each unique path.
+        The most recent message for each path, leaving out paths whose most
+        recent message is a delete, with no limit: the same result as replaying
+        the whole chain.
         """
-        # FIXME: Add a MessageStore.get_messages_with_prefix() function to make this more efficient
-
-        # Get all messages from the state topic
-        # We use a large limit to get all messages - this could be optimized
-        # with pagination if state topics become very large
-        all_messages = self.message_store.get_messages(
-            space_id=space_id,
-            topic_id="state",
-            limit=10000  # Large enough for most use cases
-        )
-
-        # Filter messages that match the prefix and group by path (type)
-        # Keep only the most recent message for each path
-        path_to_latest: Dict[str, Dict[str, Any]] = {}
-
-        for msg in all_messages:
-            path = msg["type"]
-
-            # Check if path matches prefix
-            if not path.startswith(prefix):
-                continue
-
-            # Keep only the most recent message for this path
-            if path not in path_to_latest:
-                path_to_latest[path] = msg
-            else:
-                # Compare timestamps to keep the most recent
-                if msg["server_timestamp"] > path_to_latest[path]["server_timestamp"]:
-                    path_to_latest[path] = msg
-
-        # Sort by path lexicographically and return as list, leaving out deleted paths
-        result = [
-            path_to_latest[path]
-            for path in sorted(path_to_latest.keys())
-            if not is_delete(path_to_latest[path])
+        return [
+            msg for msg in self.message_store.list_current_state(space_id, prefix)
+            if not is_delete(msg)
         ]
-
-        return result

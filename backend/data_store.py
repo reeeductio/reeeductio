@@ -13,22 +13,27 @@ from abc import ABC, abstractmethod
 from typing import Optional, List, Dict, Any, Union
 from lru_cache import LRUCache
 from crypto import CryptoUtils
+import signatures
 from identifiers import extract_public_key
 
 
 class DataStore(ABC):
     """Abstract base class for legacy data storage backends"""
 
+    #: True only for a store whose database is used by one server process at a
+    #: time (the per-space SQLite files). Only such a store may cache entries,
+    #: which change on write; a store shared between instances (Firestore)
+    #: must not. See "Caching and multiple instances" in
+    #: docs-internal/EVENT_SOURCED_STATE.md.
+    single_process: bool = False
+
     def __init__(self):
         """
         Initialize the data store.
 
-        Subclasses should call super().__init__() and optionally initialize
-        the cache for local storage backends.
+        Subclasses should call super().__init__(), and may set up self._cache
+        only if single_process is True.
         """
-        # Optional cache for local storage backends (SQLite, LMDB)
-        # Remote storage backends (DynamoDB, etc.) should leave this as None
-        # to avoid cache coherency issues across multiple application instances
         self._cache: Optional[LRUCache] = None
         self._crypto = CryptoUtils()
 
@@ -39,14 +44,16 @@ class DataStore(ABC):
     ) -> bool:
         """Verify the Ed25519 signature on a data entry
 
-        Signed over space_id|path|data|signed_at|state_head, where state_head
-        is the state chain head the writer saw ("null" for an empty chain).
+        Signed over "reeeductio data v1|" + space_id|path|data|signed_at|state_head,
+        where state_head is the state chain head the writer saw ("null" for an
+        empty chain). See signatures.data_signing_input.
         """
-        state_head = entry.get('state_head') or 'null'
-        message = f"{space_id}|{entry['path']}|{entry['data']}|{entry['signed_at']}|{state_head}".encode('utf-8')
+        signing_input = signatures.data_signing_input(
+            space_id, entry['path'], entry['data'], entry['signed_at'], entry.get('state_head')
+        )
         signature_bytes = base64.b64decode(entry['signature'])
         public_key_bytes = extract_public_key(entry['signed_by'])
-        return self._crypto.verify_signature(message, signature_bytes, public_key_bytes)
+        return signatures.verify(signing_input, signature_bytes, public_key_bytes)
 
     @abstractmethod
     def get_data(
@@ -65,7 +72,7 @@ class DataStore(ABC):
             Dictionary containing:
                 - path: The data path
                 - data: The data value (base64-encoded string)
-                - signature: Ed25519 signature over (space_id|path|data|signed_at|state_head)
+                - signature: Ed25519 signature over "reeeductio data v1|" + (space_id|path|data|signed_at|state_head)
                 - signed_by: Public key of who signed this entry
                 - signed_at: Unix timestamp in milliseconds when entry was signed
                 - state_head: State chain head the writer saw (None if empty)
@@ -91,7 +98,7 @@ class DataStore(ABC):
             space_id: Space identifier
             path: Data path
             data: Data value (base64-encoded string)
-            signature: Ed25519 signature over (space_id|path|data|signed_at|state_head)
+            signature: Ed25519 signature over "reeeductio data v1|" + (space_id|path|data|signed_at|state_head)
             signed_by: Public key of who signed this entry
             signed_at: Unix timestamp in milliseconds when entry was signed
             state_head: Hash of the state chain head the writer saw (None if empty)
@@ -129,7 +136,7 @@ class DataStore(ABC):
             List of dictionaries, each containing:
                 - path: Full data path
                 - data: The data value (base64-encoded string)
-                - signature: Ed25519 signature over (space_id|path|data|signed_at|state_head)
+                - signature: Ed25519 signature over "reeeductio data v1|" + (space_id|path|data|signed_at|state_head)
                 - signed_by: Public key of who signed this entry
                 - signed_at: Unix timestamp in milliseconds when entry was signed
                 - state_head: State chain head the writer saw (None if empty)

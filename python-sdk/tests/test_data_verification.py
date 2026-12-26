@@ -15,7 +15,7 @@ import json
 import httpx
 import pytest
 
-from reeeductio import SignatureError
+from reeeductio import SignatureError, ValidationError
 from reeeductio.client import AsyncSpace, Space
 from reeeductio.crypto import generate_keypair
 
@@ -293,3 +293,30 @@ async def test_write_retries_with_fresh_state_head(server, owner, monkeypatch, c
     await call(space.set_plaintext_data("notes/a", b"hello"))
     assert puts == [m0.message_hash, m1.message_hash]
     assert server.entries[(sid, "notes/a")]["state_head"] == m1.message_hash
+
+
+# ------------------------------------------------------------------
+# Field types (audit H2)
+# ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("data", []),
+        ("data", 1),
+        ("signature", {}),
+        ("signed_by", 5),
+        ("signed_at", 1.5),
+        ("signed_at", "1700000000000"),
+        ("signed_at", True),
+        ("signed_at", 2**60),
+        ("state_head", 0),
+    ],
+)
+@both_classes
+async def test_entry_with_wrong_field_type_rejected(space, server, field, value, cls):
+    await call(space.set_plaintext_data("profiles/alice", b"hello"))
+    server.tamper[(space.space_id, "profiles/alice")] = {field: value}
+    with pytest.raises(ValidationError, match="from the server has"):
+        await call(space.get_plaintext_data("profiles/alice"))

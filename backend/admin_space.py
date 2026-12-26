@@ -20,6 +20,7 @@ from data_store import DataStore
 from message_store import MessageStore
 from blob_store import BlobStore
 from crypto import CryptoUtils
+import signatures
 from identifiers import extract_public_key, IdType, decode_identifier
 
 
@@ -184,8 +185,8 @@ class AdminSpace(Space):
         """
         Verify that space_signature proves ownership of the space's private key.
 
-        The signature must be over the canonical form of:
-        {space_id, created_by, created_at}
+        The signature must be over
+        "reeeductio space-registration v1|{space_id}|{created_by}|{created_at}".
 
         Args:
             space_id: The space identifier
@@ -204,10 +205,8 @@ class AdminSpace(Space):
         if created_at is None:
             raise AdminSpaceValidationError("created_at is required")
 
-        # Construct the canonical message that was signed
-        # Format: "{space_id}|{created_by}|{created_at}"
-        canonical_message = f"{space_id}|{created_by}|{created_at}"
-        message_bytes = canonical_message.encode('utf-8')
+        # Signed input: "reeeductio space-registration v1|{space_id}|{created_by}|{created_at}"
+        signing_input = signatures.space_registration_signing_input(space_id, created_by, created_at)
 
         # Extract the space's public key from its ID
         try:
@@ -221,7 +220,7 @@ class AdminSpace(Space):
         except Exception as e:
             raise AdminSpaceValidationError(f"Invalid space_signature encoding: {e}")
 
-        if not self.crypto.verify_signature(message_bytes, signature_bytes, space_public_key):
+        if not signatures.verify(signing_input, signature_bytes, space_public_key):
             raise AdminSpaceValidationError(
                 "Invalid space_signature: does not match space's public key"
             )

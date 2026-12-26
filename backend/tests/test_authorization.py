@@ -39,6 +39,7 @@ def test_granted_capability(unique_space, unique_admin_keypair, user_keypair):
         space=unique_space,
         path=f"auth/users/{user_id}",
         contents={
+            "enabled": True,
             "user_id": user_id
         },
         token=admin_token,
@@ -174,6 +175,7 @@ def test_modify_capability(unique_space, unique_admin_keypair, user_keypair):
         space=unique_space,
         path=f"auth/users/{user_id}",
         contents={
+            "enabled": True,
             "user_id": user_id
         },
         token=admin_token,
@@ -216,6 +218,7 @@ def test_delete_capability(unique_space, unique_admin_keypair, user_keypair):
         space=unique_space,
         path=f"auth/users/{user_id}",
         contents={
+            "enabled": True,
             "user_id": user_id
         },
         token=admin_token,
@@ -258,6 +261,7 @@ def test_write_grants_all_operations(unique_space, unique_admin_keypair, user_ke
         space=unique_space,
         path=f"auth/users/{user_id}",
         contents={
+            "enabled": True,
             "user_id": user_id
         },
         token=admin_token,
@@ -362,6 +366,7 @@ def test_owned_modify_capability(unique_space, unique_admin_keypair, user_keypai
         space=unique_space,
         path=f"auth/users/{user_id}",
         contents={
+            "enabled": True,
             "user_id": user_id
         },
         token=admin_token,
@@ -451,7 +456,7 @@ def test_owned_modify_capability_on_data_path(unique_space, unique_admin_keypair
     set_space_state(
         space=unique_space,
         path=f"auth/users/{user_id}",
-        contents={"user_id": user_id},
+        contents={"enabled": True, "user_id": user_id},
         token=admin_token,
         keypair=unique_admin_keypair
     )
@@ -519,6 +524,7 @@ def test_owned_delete_capability(unique_space, unique_admin_keypair, user_keypai
         space=unique_space,
         path=f"auth/users/{user_id}",
         contents={
+            "enabled": True,
             "user_id": user_id
         },
         token=admin_token,
@@ -596,6 +602,7 @@ def test_owned_create_always_allowed(unique_space, unique_admin_keypair, user_ke
         space=unique_space,
         path=f"auth/users/{user_id}",
         contents={
+            "enabled": True,
             "user_id": user_id
         },
         token=admin_token,
@@ -633,6 +640,7 @@ def test_owned_nonexistent_entry(unique_space, unique_admin_keypair, user_keypai
         space=unique_space,
         path=f"auth/users/{user_id}",
         contents={
+            "enabled": True,
             "user_id": user_id
         },
         token=admin_token,

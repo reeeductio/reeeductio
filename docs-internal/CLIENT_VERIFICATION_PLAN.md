@@ -19,7 +19,7 @@ The key fact behind the whole plan: **a valid signature proves nothing unless th
 
 A removed member working with a malicious server can still backdate data writes. See the known limit under step 3.
 
-For state and messages, the goal is **fork detection**, not fork prevention. A malicious server can always drop the end of a chain, and a member working with it can then append a different history. A client with a local store has a head it has already seen, so a chain that doesn't contain that head proves a fork or rollback. That is a hard failure. A brand-new client can't detect this. Closing that gap would need clients to compare heads with each other (for example signed checkpoints passed between them), which is future work.
+For state and messages, the goal is **fork detection**, not fork prevention. A malicious server can always drop the end of a chain, and a member working with it can then append a different history. A client with a local store has a head it has already seen, so a chain that doesn't contain that head proves a fork or rollback. That is a hard failure. The head is stored explicitly per topic and never chosen by timestamp; see "Local store: fork anchors" below. A brand-new client can't detect this. Closing that gap would need clients to compare heads with each other (for example signed checkpoints passed between them), which is future work.
 
 Rollback and omission are accepted for the data store. A server can serve an older signed value at the same path, or answer 404. Data is plain signed key-value storage. State exists for anything that needs client-checkable history.
 
@@ -61,9 +61,10 @@ Tests: [test_message_verification.py](../python-sdk/tests/test_message_verificat
 - Verify hashes everywhere a message comes in: `get_state`, `get_state_history`, `get_message`, gap fill, `stream_messages`, plus the existing `get_messages`.
 - Check the returned `topic_id` against the topic requested. In `get_state`, also check `type == path` and `topic_id == "state"`.
 - Remove the missing-data skip in the chain helpers. Reject `data` that is `None` or `undefined`, and hash `""` like any other value.
-- Verify message signatures: Ed25519 over the decoded `message_hash`, with the key taken from `sender`. On its own this only proves the sender's key signed. It matters once steps 2 and 3 are in.
+- Verify message signatures: Ed25519 over `reeeductio message v1|` + the decoded `message_hash` (see [SIGNATURES.md](SIGNATURES.md)), with the key taken from `sender`. On its own this only proves the sender's key signed. It matters once steps 2 and 3 are in.
 - Verify messages before writing them to the local store.
 - Error type: `ChainError` for hash and chain failures, `SignatureError` for signature failures.
+- Type-check every field before hashing (added 2026-11 for audit H2): `message_hash`, `topic_id`, `type`, `sender`, `signature` and `data` must be strings, `prev_hash` a string or null, `server_timestamp` a safe integer. Data entries likewise (`data`, `signature`, `signed_by` strings, `signed_at` a safe integer, `state_head` a string or null). Failures raise `ValidationError`. In TS, `data: []` hashed like `""` but read as a write.
 
 ### Step 2: bind every ciphertext with AAD (both SDKs) — done 2026-11-27
 
@@ -86,7 +87,7 @@ The writer's ID is in the AAD so the server can't re-sign the same ciphertext un
 
 **Migration: clean break.** The only deployed instance is one Absurd Music space with a handful of albums, and all of it can be re-imported from a laptop. Losing play counts is acceptable. No support for reading old ciphertexts. Wipe and re-import after shipping.
 
-Blobs already accept optional AAD, and their DEKs live inside encrypted data or messages that step 2 already binds. No change is needed unless an app wants blob-level binding.
+Blobs already accept optional AAD, and their DEKs live inside encrypted data or messages that step 2 already binds. No change is needed unless an app wants blob-level binding. Blob downloads are checked against their content-addressed ID, and uploads use the locally computed ID (audit H3), so a plaintext blob can't be swapped either.
 
 ### Step 3: client-side authorization (both SDKs) — done 2026-11-27
 
@@ -108,7 +109,7 @@ This protects plaintext content, above all `auth/` state and state deletes (whic
 The backend didn't enforce member removal: a delete (empty data) still counted as a value, so a removed user kept their login, session and rights. Before porting, the rules were settled and the backend fixed to match:
 
 - **Delete means gone.** A state message with empty data deletes its path, effective from that message. Deleted paths read as absent everywhere: membership, trust, "does this exist" (so re-creating counts as `create`), and rights and role listings. Deleting `auth/users/{id}` or `auth/tools/{id}` removes the member. No `disabled_at` or similar fields: the chain's own events and timestamps are enough.
-- **No cascade.** A member is trusted if their registration currently exists, and its signer was trusted when it was written. Removing someone doesn't remove the members they added. Otherwise, deleting a used invitation tool would lock out everyone who joined with it.
+- **No cascade.** A member is trusted (active) if their registration currently exists and says `"enabled": true` (AUDIT_2026_11 M9), and its signer was active when it was written. Removing someone doesn't remove the members they added. Otherwise, deleting a used invitation tool would lock out everyone who joined with it.
 - **Server checks current state; clients look into the past.** Every incoming write is checked against current state. The server's only look at history is a tampering guard: it walks a registration's signers back to the space admin, each as of when they signed. That answer never changes, so it's cached per registration message. It isn't perfect, but it catches records inserted straight into the database.
 - **Timestamps strictly increase along each topic's chain.** Each message gets a timestamp later than the one it links to, so "state as of time T" is never ambiguous.
 - **Role expiry is compared with the event's own time:** the new message's `server_timestamp`, or a data entry's `signed_at`. The server and replaying clients get the same answer.
@@ -140,6 +141,20 @@ This avoids comparing timestamps: `signed_at` is the writer's clock and state ti
 #### Known limit: ex-members working with a malicious server
 
 A removed member still holds their key. Working with a malicious server, they can write a data entry anchored to a `state_head` from before their removal, and readers will accept it. No scheme inside the data store can prevent this. The only real defense for encrypted data is to rotate the data key when a member is removed, so their new ciphertexts won't decrypt. Today the space's symmetric root never changes, so key rotation is future work. Until then, this limit is accepted.
+
+### Local store: fork anchors (audit H4 and M1) — done 2026-11
+
+The audit found that the local store could be used against the fork detection above: rows were overwritten (so a server could rewrite a cached `server_timestamp`, which no hash or signature covers), the "newest" cached message was picked by timestamp, topic reads accepted a new chain from genesis, and messages were cached before they were authorized. Both SDKs now follow these rules ([topic_cache.py](../python-sdk/reeeductio/topic_cache.py), [topic_cache.ts](../typescript-sdk/src/topic_cache.ts)):
+
+- **The store never overwrites a message.** The first verified copy of a hash is kept.
+- **Each topic has an explicit head**, the newest message of its cached chain, kept in its own row (`get_head` / `getHead`). It advances only along the chain (the new message's `prev_hash` is the head and its timestamp is later), survives restarts, and is kept when older messages are pruned. It is the fork anchor.
+- **State:** `sync_state` rebuilds the cached chain from the stored head by following `prev_hash`, and the head must be in the verified chain afterwards. Each fetch starts at the verified head's timestamp and the server must return the head first, so dropping or replacing it is caught even when nothing new was added. Only `sync_state` writes state to the store; `get_messages("state")` and `get_message("state", …)` are answered from the verified replay.
+- **Other topics:** new messages must extend the cached head, directly or through gap fills fetched by hash. A `prev_hash` of null, a link elsewhere, or a timestamp at or before the message linked to is a `ChainError`. The chain is checked on every read, cached or not.
+- **Timestamps strictly increase along every chain,** in the cache, gap fills and streams (part of audit M2).
+- **Authorize before caching,** on every path, and cache only what extends the cached chain.
+- **Streams** (Python `stream_messages`, TS `handleIncomingMessage`) follow the same rules against the cached head, or the last streamed message of the topic when there is no store.
+
+A brand-new client, or one reading with `use_cache=False`, still can't detect a fork: it has no head to compare with.
 
 ## Testing
 

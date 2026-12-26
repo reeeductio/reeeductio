@@ -108,6 +108,10 @@ Each blob gets a `B`-prefixed content-addressed ID (e.g. `Babc123...`). This ID 
 !!! warning "Deletion is permanent"
     Once a blob is deleted, it cannot be recovered. If any messages reference the blob ID, those references will be broken.
 
+## Permissions
+
+Blob access needs capabilities, for users and tools alike: `create` on `blobs/{any}` to upload, `read` to download, and `delete` to delete (usually with `must_be_owner`, so members can delete only their own uploads). Membership alone gives no blob access. See [Blobs need capabilities](../how-to/manage-permissions.md#blobs-need-capabilities) for the recommended role setup. A tool needs its own blob capabilities, and its creator needs the same ones.
+
 ## Encryption details
 
 Blob encryption uses the same HKDF key hierarchy as the rest of the space. A blob-specific key is derived from `symmetricRoot`. You do not need to manage blob keys manually — the SDK handles it.

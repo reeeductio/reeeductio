@@ -165,8 +165,8 @@ describe('downloadBlob', () => {
   it('should download blob data', async () => {
     const keyPair = await generateKeyPair();
     const spaceId = toSpaceId(keyPair.publicKey);
-    const blobId = 'B' + 'a'.repeat(43);
     const blobData = stringToBytes('downloaded content');
+    const blobId = computeBlobId(blobData);
 
     mockFetch.mockResolvedValueOnce({
       ok: true,
@@ -197,8 +197,8 @@ describe('downloadBlob', () => {
   it('should handle 307 redirect to S3 for download', async () => {
     const keyPair = await generateKeyPair();
     const spaceId = toSpaceId(keyPair.publicKey);
-    const blobId = 'B' + 'a'.repeat(43);
     const blobData = stringToBytes('s3 content');
+    const blobId = computeBlobId(blobData);
     const s3Url = 'https://s3.amazonaws.com/presigned-download-url';
 
     mockFetch

@@ -24,7 +24,7 @@ Each update to the Space state is transmitted and stored as a message in the spe
 The validity of the state can be verified by replaying the sequence of updates, verifying that each update is authorized under the previous state.
 
 ### Blob Integrity
-Blobs are identified by the SHA-256 hash of their content. The hash is checked whenever a blob is uploaded or downloaded.
+Blobs are identified by the SHA-256 hash of their content. The server checks the hash when a blob is uploaded directly, and S3 upload URLs enforce the SHA-256 checksum. The backend doesn't re-check it on download, so the clients do: both SDKs hash every downloaded blob (direct, presigned URL or redirect) and reject content whose blob ID doesn't match the one requested, before returning any bytes. On upload, the SDKs always use the blob ID they computed themselves and reject a server reply that names a different one. Presigned URLs must be `https` (`http` only for localhost).
 
 ### KV Data Store Integrity
 Each entry the the Space's key-value store is signed by the user who uploaded it.  The signature covers both the state path (ie the key) and the data stored at that path (ie the value).
@@ -38,6 +38,20 @@ A client that has the previous entry already cached can compare timestamps and s
 However, a new client or one querying the given key for the first time will not detect the attack.
 
 The real solution is simply to store any security-sensitive kv data in the space's state rather than in the data store.
+
+### Signature Domain Separation
+One Ed25519 identity key signs several kinds of object. Every signed input starts with a versioned label that names its kind, so a signature made for one purpose can never verify as another. Without this, a malicious server could send a data entry or a message hash as the login "challenge" and get back a valid signature on it (finding C1 in [AUDIT_2026_11.md](AUDIT_2026_11.md)).
+
+| Kind | Signed input |
+|------|--------------|
+| Login | `reeeductio auth v1\|{space_id}\|{member_id}\|{challenge}` |
+| Message / state update | `reeeductio message v1\|` followed by the 33-byte typed message hash |
+| Data entry | `reeeductio data v1\|{space_id}\|{path}\|{data}\|{signed_at}\|{state_head}` |
+| Admin-space registration | `reeeductio space-registration v1\|{space_id}\|{created_by}\|{created_at}` |
+
+The labels and the exact byte layouts are specified in [SIGNATURES.md](SIGNATURES.md), which also covers versioning and how to add a new kind. Signatures without a label are rejected everywhere; there is no fallback.
+
+**Breaking protocol change (November 2026).** Labelled signatures replaced the old unlabelled ones with no compatibility path. Messages, state and data written before the change no longer verify, and old clients can no longer log in. Existing spaces must be recreated.
 
 ## Accounts
 
@@ -80,6 +94,16 @@ Roles provide reusable permission sets for users
 
 ### Cryptographic Authentication
 A user authenticates to the space by signing a challenge from the server.
+
+The server's challenge is the standard base64 (with `=` padding) of exactly 32 random bytes. Before signing, clients check that the challenge is exactly that: it must decode strictly to 32 bytes and re-encode to the identical string. Anything else is refused with an authentication error, and nothing is signed or sent to `/auth/verify`. The backend also rejects malformed challenges at verify time.
+
+The client then signs the UTF-8 string
+
+```
+reeeductio auth v1|{space_id}|{member_id}|{challenge}
+```
+
+binding the login to its purpose, the space and the member. For the admin space, the client learns `space_id` from the `/admin/auth/challenge` response. The challenge format check is an extra layer; the label is what actually stops the login being misused (see below).
 
 ### Password-based Login with OPAQUE
 Spaces and users within those spaces can optionally enroll themselves to enable a more traditional username and password via the OPAQUE protocol.  This makes Space accounts more convenient for normal users and more compatible with existing infrastructure like password managers.

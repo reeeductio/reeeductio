@@ -7,14 +7,12 @@
 import {
   computeHash,
   toMessageId,
-  decodeUrlSafeBase64,
   decodeBase64,
   encodeBase64,
-  signData,
-  verifySignature,
   extractPublicKey,
   stringToBytes,
 } from './crypto.js';
+import { messageSigningInput, sign, verify } from './signatures.js';
 import { debugLog, warnLog, errorLog } from './debug.js';
 import type {
   Message,
@@ -23,7 +21,7 @@ import type {
   MessagesResponse,
   ApiError,
 } from './types.js';
-import { createApiError, ChainError, SignatureError } from './exceptions.js';
+import { createApiError, ChainError, SignatureError, ValidationError } from './exceptions.js';
 
 /**
  * Compute message hash for chain validation.
@@ -95,9 +93,8 @@ export async function postMessage(
     senderPublicKeyTyped
   );
 
-  // Sign the message hash (sign the typed identifier bytes)
-  const messageHashBytes = decodeUrlSafeBase64(messageHash);
-  const signature = await signData(messageHashBytes, senderPrivateKey);
+  // Sign "reeeductio message v1|" + the typed message hash bytes
+  const signature = await sign(messageSigningInput(messageHash), senderPrivateKey);
   const signatureBase64 = encodeBase64(signature);
 
   // Create request body
@@ -166,6 +163,7 @@ export async function postMessage(
  * @param query - Optional query parameters
  * @returns Messages response with messages array and has_more flag. Each
  *   message is checked with verifyMessage.
+ * @throws ValidationError if a message's fields have the wrong types
  * @throws ChainError if a message's hash or topic is wrong
  * @throws SignatureError if a message's signature is invalid
  *
@@ -214,7 +212,8 @@ export async function getMessages(
     throw createApiError(response.status, error);
   }
 
-  const result = (await response.json()) as MessagesResponse;
+  const result: unknown = await response.json();
+  validateMessagesResponse(result);
   for (const msg of result.messages) {
     await verifyMessage(spaceId, msg, { topicId });
   }
@@ -271,16 +270,55 @@ export async function getMessage(
   return message;
 }
 
+const MESSAGE_STRING_FIELDS = ['message_hash', 'topic_id', 'type', 'sender', 'signature', 'data'] as const;
+
+function messageFieldProblem(msg: unknown): string | null {
+  if (typeof msg !== 'object' || msg === null || Array.isArray(msg)) return 'is not an object';
+  const m = msg as Record<string, unknown>;
+  for (const field of MESSAGE_STRING_FIELDS) {
+    if (typeof m[field] !== 'string') return `has a non-string ${field}`;
+  }
+  if (m.prev_hash !== null && typeof m.prev_hash !== 'string') return 'has a prev_hash that is neither a string nor null';
+  if (!Number.isSafeInteger(m.server_timestamp)) return 'has a server_timestamp that is not a safe integer';
+  return null;
+}
+
+/**
+ * Check that a message from the server has the field types the protocol uses.
+ *
+ * The hash input is built with string interpolation, so a value of the wrong
+ * type can keep a valid hash while meaning something else: `data: []`
+ * hashes like `""` (a delete) but is truthy. Timestamps must be safe integers
+ * so ordering and expiry comparisons mean what they say.
+ *
+ * @throws ValidationError if any field has the wrong type
+ */
+export function validateMessageFields(msg: unknown): asserts msg is Message {
+  const problem = messageFieldProblem(msg);
+  if (problem !== null) {
+    const hash = typeof msg === 'object' && msg !== null ? (msg as Record<string, unknown>).message_hash : undefined;
+    throw new ValidationError(`Message ${typeof hash === 'string' ? hash : '(unknown)'} from the server ${problem}`);
+  }
+}
+
+/** Check that a list response from the server holds an array of messages. */
+export function validateMessagesResponse(result: unknown): asserts result is MessagesResponse {
+  if (typeof result !== 'object' || result === null || !Array.isArray((result as Record<string, unknown>).messages)) {
+    throw new ValidationError('Message list from the server has no messages array');
+  }
+}
+
 /**
  * Verify that a message's hash matches its content.
  *
  * @param spaceId - Typed space identifier
  * @param msg - Message to verify
  * @returns True if hash is valid, False otherwise (including when data is
- *   missing). Empty data (a state delete) is hashed like any other value.
+ *   missing or any field has the wrong type; see validateMessageFields).
+ *   Empty data (a state delete) is hashed like any other value.
  */
 export function verifyMessageHash(spaceId: string, msg: Message): boolean {
-  if (msg.data === undefined || msg.data === null) {
+  if (messageFieldProblem(msg) !== null) {
     return false;
   }
 
@@ -301,8 +339,9 @@ export function verifyMessageHash(spaceId: string, msg: Message): boolean {
  *
  * Checks that the message is the one that was asked for (topic, type and hash,
  * when given), that its hash matches its content, and that it was signed by
- * its sender. A missing data field is a failure. Empty data (a state delete)
- * is hashed like any other value.
+ * its sender. Every field must have its protocol type first (see
+ * validateMessageFields), so a missing data field is a failure. Empty data (a
+ * state delete) is hashed like any other value.
  *
  * This proves only that the sender's key signed the message, not that the
  * sender is a member allowed to send it.
@@ -310,6 +349,7 @@ export function verifyMessageHash(spaceId: string, msg: Message): boolean {
  * @param spaceId - Typed space identifier the message was requested from
  * @param msg - Message returned by the server
  * @param expected - What was asked for: topic, type (the path, for state), hash
+ * @throws ValidationError if a field has the wrong type
  * @throws ChainError if the message doesn't match the request or its hash is wrong
  * @throws SignatureError if the signature is missing, malformed or invalid
  */
@@ -318,6 +358,7 @@ export async function verifyMessage(
   msg: Message,
   expected: { topicId?: string; type?: string; messageHash?: string } = {}
 ): Promise<void> {
+  validateMessageFields(msg);
   if (expected.topicId !== undefined && msg.topic_id !== expected.topicId) {
     throw new ChainError(`Message ${msg.message_hash} is in topic '${msg.topic_id}', expected '${expected.topicId}'`);
   }
@@ -336,11 +377,11 @@ export async function verifyMessage(
   try {
     publicKey = extractPublicKey(msg.sender);
     signature = decodeBase64(msg.signature);
-    signedBytes = decodeUrlSafeBase64(msg.message_hash);
+    signedBytes = messageSigningInput(msg.message_hash);
   } catch (e) {
     throw new SignatureError(`Message ${msg.message_hash} has a malformed sender or signature: ${e}`);
   }
-  if (!(await verifySignature(signedBytes, signature, publicKey))) {
+  if (!(await verify(signedBytes, signature, publicKey))) {
     throw new SignatureError(`Message ${msg.message_hash} failed signature verification`);
   }
 }

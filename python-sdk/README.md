@@ -194,15 +194,18 @@ class Space:
 ### Crypto Utilities
 
 ```python
-from reeeductio import generate_keypair, sign_data, compute_hash
+from reeeductio import generate_keypair, signatures, compute_hash
 
 # Generate keys
 keypair = generate_keypair()
 user_id = keypair.to_user_id()
 space_id = keypair.to_space_id()
 
-# Sign data
-signature = sign_data(b"data to sign", keypair.private_key)
+# Signatures are domain-separated: every signed input starts with a label
+# naming its kind (see docs-internal/SIGNATURES.md). Build inputs with the
+# helpers in reeeductio.signatures rather than signing raw bytes.
+signed = signatures.data_signing_input(space_id, "profiles/alice", "aGVsbG8=", 1700000000000, None)
+signature = signatures.sign(signed, keypair.private_key)
 
 # Hash data
 hash_bytes = compute_hash(b"data to hash")

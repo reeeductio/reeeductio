@@ -6,8 +6,8 @@ Provides utilities for uploading, downloading, and managing encrypted blobs.
 
 from __future__ import annotations
 
+import base64
 import os
-from io import BytesIO
 
 import httpx
 
@@ -32,6 +32,67 @@ def compute_blob_id(data: bytes) -> str:
     return to_blob_id(hash_bytes)
 
 
+# Hosts a presigned URL may use over plain http (local development and the e2e MinIO)
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def check_presigned_url(url: object) -> str:
+    """
+    Check that a presigned upload or download URL from the server is safe to use.
+
+    It must be https, except that http is allowed for localhost and 127.0.0.1
+    (local development, and the e2e MinIO setup).
+
+    Raises:
+        BlobError: If the URL isn't a string, or uses another scheme or plain http elsewhere
+    """
+    if not isinstance(url, str):
+        raise BlobError("Presigned blob URL from the server is not a string")
+    try:
+        parsed = httpx.URL(url)
+    except Exception as e:
+        raise BlobError(f"Presigned blob URL from the server is malformed: {e}") from e
+    if parsed.scheme == "https" and parsed.host:
+        return url
+    if parsed.scheme == "http" and parsed.host in _LOCAL_HOSTS:
+        return url
+    raise BlobError(f"Presigned blob URL must use https (http only for localhost), got {parsed.scheme}://{parsed.host}")
+
+
+def verify_blob_content(blob_id: str, content: bytes) -> bytes:
+    """
+    Check that downloaded bytes are the blob that was asked for.
+
+    Blobs are content-addressed, so the typed blob ID computed from the bytes
+    must equal the requested ID exactly.
+
+    Returns:
+        content, unchanged
+
+    Raises:
+        BlobError: If the content doesn't match blob_id
+    """
+    actual = compute_blob_id(content)
+    if actual != blob_id:
+        raise BlobError(f"Downloaded content for blob {blob_id} hashes to {actual}")
+    return content
+
+
+def _upload_result(blob_id: str, size: int, result: dict) -> BlobCreated:
+    """The locally computed blob ID and size, after checking the server agrees."""
+    reported_id = result.get("blob_id", blob_id)
+    reported_size = result.get("size", size)
+    if reported_id != blob_id or reported_size != size:
+        raise BlobError(
+            f"Server reported blob {reported_id!r} ({reported_size!r} bytes) for upload of {blob_id} ({size} bytes)"
+        )
+    return BlobCreated(blob_id=blob_id, size=size)
+
+
+def _checksum_header(data: bytes) -> str:
+    return base64.b64encode(compute_hash(data)).decode("ascii")
+
+
 def upload_blob(
     client: httpx.Client,
     space_id: str,
@@ -40,7 +101,8 @@ def upload_blob(
     """
     Upload encrypted blob to the space.
 
-    The blob_id is computed from the content hash.
+    The blob_id is computed from the content hash, and that local ID (and the
+    local size) is what's returned. The server's reported ID is never used.
 
     Args:
         client: Authenticated httpx client
@@ -51,7 +113,8 @@ def upload_blob(
         BlobCreated with blob_id and size
 
     Raises:
-        BlobError: If upload fails
+        BlobError: If upload fails, a presigned URL isn't https, or the server
+            reports a different blob ID or size
     """
     # Compute blob ID from content
     blob_id = compute_blob_id(data)
@@ -63,32 +126,7 @@ def upload_blob(
             headers={"Content-Type": "application/octet-stream"},
         )
         response.raise_for_status()
-
         result = response.json()
-
-        # Check if server returned a presigned upload URL
-        if "upload_url" in result:
-            # Upload to S3 directly — use a clean client without auth headers
-            # Include checksum header required by the pre-signed URL
-            import base64 as b64mod
-            checksum_b64 = b64mod.b64encode(compute_hash(data)).decode("ascii")
-            s3_response = httpx.put(
-                result["upload_url"],
-                content=data,
-                headers={
-                    "Content-Type": "application/octet-stream",
-                    "x-amz-checksum-sha256": checksum_b64,
-                },
-            )
-            s3_response.raise_for_status()
-
-            return BlobCreated(blob_id=blob_id, size=len(data))
-
-        # Direct upload completed (server stored the blob)
-        return BlobCreated(
-            blob_id=result["blob_id"],
-            size=result["size"],
-        )
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 409:
             # Blob already exists - this is actually fine for content-addressed storage
@@ -96,6 +134,34 @@ def upload_blob(
         raise BlobError(f"Failed to upload blob: {e.response.text}") from e
     except Exception as e:
         raise BlobError(f"Failed to upload blob: {e}") from e
+    if not isinstance(result, dict):
+        raise BlobError("Failed to upload blob: unexpected response from the server")
+
+    # Check if server returned a presigned upload URL
+    if "upload_url" in result:
+        if result.get("blob_id", blob_id) != blob_id:
+            raise BlobError(f"Server reported blob {result.get('blob_id')!r} for upload of {blob_id}")
+        upload_url = check_presigned_url(result["upload_url"])
+        try:
+            # Upload to S3 directly — use a clean client without auth headers
+            # Include checksum header required by the pre-signed URL
+            s3_response = httpx.put(
+                upload_url,
+                content=data,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "x-amz-checksum-sha256": _checksum_header(data),
+                },
+            )
+            s3_response.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            raise BlobError(f"Failed to upload blob: {e.response.text}") from e
+        except Exception as e:
+            raise BlobError(f"Failed to upload blob: {e}") from e
+        return BlobCreated(blob_id=blob_id, size=len(data))
+
+    # Direct upload completed (server stored the blob)
+    return _upload_result(blob_id, len(data), result)
 
 
 async def upload_blob_async(
@@ -112,10 +178,11 @@ async def upload_blob_async(
         data: Encrypted blob data
 
     Returns:
-        BlobCreated with blob_id and size
+        BlobCreated with blob_id and size (always the locally computed ones)
 
     Raises:
-        BlobError: If upload fails
+        BlobError: If upload fails, a presigned URL isn't https, or the server
+            reports a different blob ID or size
     """
     # Compute blob ID from content
     blob_id = compute_blob_id(data)
@@ -127,32 +194,7 @@ async def upload_blob_async(
             headers={"Content-Type": "application/octet-stream"},
         )
         response.raise_for_status()
-
         result = response.json()
-
-        # Check if server returned a presigned upload URL
-        if "upload_url" in result:
-            # Upload to S3 directly — use a clean client without auth headers
-            import base64 as b64mod
-            checksum_b64 = b64mod.b64encode(compute_hash(data)).decode("ascii")
-            async with httpx.AsyncClient() as s3_client:
-                s3_response = await s3_client.put(
-                    result["upload_url"],
-                    content=data,
-                    headers={
-                        "Content-Type": "application/octet-stream",
-                        "x-amz-checksum-sha256": checksum_b64,
-                    },
-                )
-                s3_response.raise_for_status()
-
-            return BlobCreated(blob_id=blob_id, size=len(data))
-
-        # Direct upload completed (server stored the blob)
-        return BlobCreated(
-            blob_id=result["blob_id"],
-            size=result["size"],
-        )
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 409:
             # Blob already exists - this is actually fine for content-addressed storage
@@ -160,6 +202,34 @@ async def upload_blob_async(
         raise BlobError(f"Failed to upload blob: {e.response.text}") from e
     except Exception as e:
         raise BlobError(f"Failed to upload blob: {e}") from e
+    if not isinstance(result, dict):
+        raise BlobError("Failed to upload blob: unexpected response from the server")
+
+    # Check if server returned a presigned upload URL
+    if "upload_url" in result:
+        if result.get("blob_id", blob_id) != blob_id:
+            raise BlobError(f"Server reported blob {result.get('blob_id')!r} for upload of {blob_id}")
+        upload_url = check_presigned_url(result["upload_url"])
+        try:
+            # Upload to S3 directly — use a clean client without auth headers
+            async with httpx.AsyncClient() as s3_client:
+                s3_response = await s3_client.put(
+                    upload_url,
+                    content=data,
+                    headers={
+                        "Content-Type": "application/octet-stream",
+                        "x-amz-checksum-sha256": _checksum_header(data),
+                    },
+                )
+                s3_response.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            raise BlobError(f"Failed to upload blob: {e.response.text}") from e
+        except Exception as e:
+            raise BlobError(f"Failed to upload blob: {e}") from e
+        return BlobCreated(blob_id=blob_id, size=len(data))
+
+    # Direct upload completed (server stored the blob)
+    return _upload_result(blob_id, len(data), result)
 
 
 def encrypt_and_upload_blob(
@@ -220,6 +290,16 @@ async def encrypt_and_upload_blob_async(
     return EncryptedBlobCreated(blob_id=result.blob_id, size=result.size, key=key)
 
 
+def _presigned_download_url(response: httpx.Response) -> str | None:
+    """The presigned URL if the server answered with one instead of the blob's bytes."""
+    if "application/json" not in response.headers.get("content-type", ""):
+        return None
+    result = response.json()
+    if isinstance(result, dict) and "download_url" in result:
+        return check_presigned_url(result["download_url"])
+    return None
+
+
 def download_blob(
     client: httpx.Client,
     space_id: str,
@@ -227,6 +307,9 @@ def download_blob(
 ) -> bytes:
     """
     Download encrypted blob from the space.
+
+    Whether the server returns the bytes or a presigned URL, the bytes are
+    checked against blob_id before they're returned.
 
     Args:
         client: Authenticated httpx client
@@ -237,30 +320,30 @@ def download_blob(
         Encrypted blob data
 
     Raises:
-        BlobError: If download fails
+        BlobError: If download fails, a presigned URL isn't https, or the
+            content doesn't match blob_id
     """
     try:
         response = client.get(f"/spaces/{space_id}/blobs/{blob_id}")
         response.raise_for_status()
-
-        # Check if response is JSON with a download URL
-        content_type = response.headers.get("content-type", "")
-        if "application/json" in content_type:
-            result = response.json()
-            if "download_url" in result:
-                # Download from S3 directly
-                s3_response = httpx.get(result["download_url"])
-                s3_response.raise_for_status()
-                return s3_response.content
-
-        # Direct download (server returned the blob content)
-        return response.content
+        download_url = _presigned_download_url(response)
+        if download_url is not None:
+            # Download from S3 directly
+            s3_response = httpx.get(download_url)
+            s3_response.raise_for_status()
+            content = s3_response.content
+        else:
+            # Direct download (server returned the blob content)
+            content = response.content
+    except BlobError:
+        raise
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 404:
             raise NotFoundError(f"Blob not found: {blob_id}") from e
         raise BlobError(f"Failed to download blob: {e.response.text}") from e
     except Exception as e:
         raise BlobError(f"Failed to download blob: {e}") from e
+    return verify_blob_content(blob_id, content)
 
 
 async def download_blob_async(
@@ -280,31 +363,31 @@ async def download_blob_async(
         Encrypted blob data
 
     Raises:
-        BlobError: If download fails
+        BlobError: If download fails, a presigned URL isn't https, or the
+            content doesn't match blob_id
     """
     try:
         response = await client.get(f"/spaces/{space_id}/blobs/{blob_id}")
         response.raise_for_status()
-
-        # Check if response is JSON with a download URL
-        content_type = response.headers.get("content-type", "")
-        if "application/json" in content_type:
-            result = response.json()
-            if "download_url" in result:
-                # Download from S3 directly
-                async with httpx.AsyncClient() as s3_client:
-                    s3_response = await s3_client.get(result["download_url"])
-                    s3_response.raise_for_status()
-                    return s3_response.content
-
-        # Direct download (server returned the blob content)
-        return response.content
+        download_url = _presigned_download_url(response)
+        if download_url is not None:
+            # Download from S3 directly
+            async with httpx.AsyncClient() as s3_client:
+                s3_response = await s3_client.get(download_url)
+                s3_response.raise_for_status()
+                content = s3_response.content
+        else:
+            # Direct download (server returned the blob content)
+            content = response.content
+    except BlobError:
+        raise
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 404:
             raise NotFoundError(f"Blob not found: {blob_id}") from e
         raise BlobError(f"Failed to download blob: {e.response.text}") from e
     except Exception as e:
         raise BlobError(f"Failed to download blob: {e}") from e
+    return verify_blob_content(blob_id, content)
 
 
 def delete_blob(
@@ -315,7 +398,8 @@ def delete_blob(
     """
     Delete blob from the space.
 
-    Only the uploader or space admin can delete a blob.
+    Needs delete on blobs/{blob_id} (for example the owner-only
+    {"op": "delete", "path": "blobs/{any}", "must_be_owner": true}); the space admin holds every right.
 
     Args:
         client: Authenticated httpx client
