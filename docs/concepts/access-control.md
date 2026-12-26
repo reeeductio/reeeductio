@@ -52,7 +52,7 @@ A moderator who may delete anyone's blobs gets `delete` on `blobs/{any}` without
 
 ### Tool accounts
 
-**Tools** are bot or service accounts. They authenticate just like users but have no ambient authority — every operation must be covered by an explicit capability. This makes them safe to use for automation without risking accidental privilege escalation.
+**Tools** are bot or service accounts. They authenticate just like users but have no ambient authority apart from reading the space's state (its members, roles and rights), which every active member can do. Every other operation must be covered by an explicit capability. This makes them safe to use for automation without risking accidental privilege escalation.
 
 A tool also borrows its creator's rights: it can only do what both its own capabilities *and* the user who created it allow. So a tool that uploads blobs needs `create` on `blobs/...`, and so does its creator.
 

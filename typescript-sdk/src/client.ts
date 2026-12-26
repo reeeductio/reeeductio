@@ -958,8 +958,9 @@ export class Space {
   /**
    * Create a new tool in this space.
    *
-   * Tools are limited-use keypairs with NO ambient authority. They can only
-   * perform actions explicitly granted via capabilities.
+   * Tools are limited-use keypairs with no ambient authority, apart from
+   * reading state (as every active member may). They can only perform
+   * other actions explicitly granted via capabilities.
    *
    * @param description - Human-readable description of the tool's purpose
    * @param options - Optional settings for the tool
@@ -974,7 +975,6 @@ export class Space {
    * const { tool, keyPair } = await space.createTool('Security camera in lobby', {
    *   capabilities: {
    *     post_images: { op: 'create', path: 'topics/camera-feed' },
-   *     read_config: { op: 'read', path: 'state/config/cameras/{self}' },
    *   },
    * });
    *

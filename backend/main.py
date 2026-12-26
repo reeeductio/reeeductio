@@ -1133,9 +1133,15 @@ async def admin_delete_blob(
 
     try:
         payload = admin_space.verify_jwt(credentials.credentials)
-        admin_user_id = payload["id"]
     except ValueError as e:
         raise HTTPException(status_code=401, detail=str(e))
+
+    admin_user_id = payload.get("id")
+    if not admin_user_id:
+        raise HTTPException(status_code=401, detail="Invalid token: missing user ID")
+
+    if not admin_space.is_active_member(admin_user_id) or not admin_space.is_space_admin(admin_user_id):
+        raise HTTPException(status_code=403, detail="Only active space admins can delete blobs")
 
     # Delete blob from storage
     try:

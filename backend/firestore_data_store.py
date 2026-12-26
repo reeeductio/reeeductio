@@ -69,6 +69,7 @@ class FirestoreDataStore(DataStore):
         path: str
     ) -> Optional[Dict[str, Any]]:
         """Get data value by path from Firestore"""
+        path = self._validate_data_path(path)
         doc_id = self._encode_path(path)
         doc_ref = self.db.collection('spaces').document(space_id) \
                         .collection('kv_data').document(doc_id)
@@ -79,13 +80,16 @@ class FirestoreDataStore(DataStore):
 
         data = doc.to_dict()
         result = {
-            'path': data['path'],
+            'path': data.get('path'),
             'data': data['data'],
             'signature': data['signature'],
             'signed_by': data['signed_by'],
             'signed_at': data['signed_at'],
             'state_head': data.get('state_head')
         }
+        # The document ID is not a safe substitute for checking the record's
+        # own path: legacy/corrupt documents can contain a swapped path.
+        self._validate_data_entry_path(result, path)
 
         VERIFY_SIGNATURE_ON_READ = False
         if VERIFY_SIGNATURE_ON_READ and not self._verify_data_signature(space_id, result):
@@ -105,6 +109,7 @@ class FirestoreDataStore(DataStore):
         state_head: Optional[str] = None
     ) -> None:
         """Set data value in Firestore (signature required)"""
+        path = self._validate_data_path(path)
         entry = {
             'path': path,
             'data': data,
@@ -121,7 +126,7 @@ class FirestoreDataStore(DataStore):
                         .collection('kv_data').document(doc_id)
 
         doc_ref.set({
-            'path': path,  # Keep original for querying
+            'path': path,  # Keep the exact requested path for querying and containment checks.
             'data': data,
             'signature': signature,
             'signed_by': signed_by,
@@ -131,12 +136,16 @@ class FirestoreDataStore(DataStore):
 
     def delete_data(self, space_id: str, path: str) -> bool:
         """Delete data value from Firestore"""
+        path = self._validate_data_path(path)
         doc_id = self._encode_path(path)
         doc_ref = self.db.collection('spaces').document(space_id) \
                         .collection('kv_data').document(doc_id)
 
         doc = doc_ref.get()
         if doc.exists:
+            # Do not delete a swapped record merely because its document ID
+            # collides with the requested path's encoding.
+            self._validate_data_entry_path(doc.to_dict(), path)
             doc_ref.delete()
             return True
         return False
@@ -152,6 +161,7 @@ class FirestoreDataStore(DataStore):
         Uses Firestore range queries on the 'path' field to efficiently
         filter by prefix and maintain lexicographic ordering.
         """
+        prefix = self._validate_data_prefix(prefix)
         data_ref = self.db.collection('spaces').document(space_id) \
                           .collection('kv_data')
 
@@ -168,13 +178,15 @@ class FirestoreDataStore(DataStore):
         results = []
         for doc in query.stream():
             data = doc.to_dict()
-            results.append({
-                'path': data['path'],
+            entry = {
+                'path': data.get('path'),
                 'data': data['data'],
                 'signature': data['signature'],
                 'signed_by': data['signed_by'],
                 'signed_at': data['signed_at'],
                 'state_head': data.get('state_head')
-            })
+            }
+            self._validate_data_entry_prefix(entry, prefix)
+            results.append(entry)
 
         return results

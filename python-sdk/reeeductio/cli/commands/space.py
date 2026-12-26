@@ -21,13 +21,13 @@ def space():
     "--private-key",
     "-k",
     default=None,
-    help="Private key for the new space owner (hex format). If not provided, generates a new one.",
+    help="Private key for authenticating to the admin space (hex format). If not provided, loads it from the credentials file.",
 )
 @click.option(
     "--symmetric-root",
     "-s",
     required=False,
-    help="Symmetric root key for the new space (hex format). If not provided, generates a new one.",
+    help="Symmetric root key for the admin space (hex format). If not provided, loads it from the credentials file or generates one.",
 )
 @click.option(
     "--output-format",
@@ -82,7 +82,7 @@ def create(ctx, private_key: str, symmetric_root: str|None, output_format: str):
             "space_id": new_space_id,
             "private_key_hex": new_space_keypair.private_key.hex(),
             "public_key_hex": new_space_keypair.public_key.hex(),
-            "symmetric_root_hex": sym_root.hex(),
+            "symmetric_root_hex": new_sym_root.hex(),
             "base_url": base_url,
         }
 

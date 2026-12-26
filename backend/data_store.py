@@ -15,6 +15,7 @@ from lru_cache import LRUCache
 from crypto import CryptoUtils
 import signatures
 from identifiers import extract_public_key
+from path_validation import PathValidationError, validate_data_path
 
 
 class DataStore(ABC):
@@ -36,6 +37,39 @@ class DataStore(ABC):
         """
         self._cache: Optional[LRUCache] = None
         self._crypto = CryptoUtils()
+
+    @staticmethod
+    def _validate_data_path(path: str) -> str:
+        """Validate a canonical data path without changing its exact form."""
+        validate_data_path(path)
+        return path
+
+    def _validate_data_prefix(self, prefix: str) -> str:
+        """Validate a list prefix while preserving its exact query semantics."""
+        if prefix == "":
+            return ""
+        validate_data_path(prefix, allow_trailing_slash=True)
+        return prefix
+
+    def _validate_data_entry_path(self, entry: Dict[str, Any], path: str) -> None:
+        """Reject a record returned for a different path than the one requested."""
+        stored_path = entry.get("path")
+        if stored_path != path:
+            raise ValueError(
+                f"Data path mismatch: requested '{path}', stored '{stored_path}'"
+            )
+
+    def _validate_data_entry_prefix(self, entry: Dict[str, Any], prefix: str) -> None:
+        """Reject invalid or out-of-prefix records returned by a list query."""
+        stored_path = entry.get("path")
+        try:
+            self._validate_data_path(stored_path)
+        except (AttributeError, TypeError, PathValidationError) as e:
+            raise ValueError(f"Invalid stored data path in list result: {stored_path!r}") from e
+        if not stored_path.startswith(prefix):
+            raise ValueError(
+                f"Data path mismatch in list result: prefix '{prefix}', stored '{stored_path}'"
+            )
 
     def _verify_data_signature(
         self,

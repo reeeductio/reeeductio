@@ -29,7 +29,12 @@ from typing import Optional, List, Dict, Any
 from state_store import StateStore
 from crypto import CryptoUtils
 from identifiers import extract_public_key, decode_identifier, IdType
-from path_validation import validate_capability_path, PathValidationError, parse_resource_path
+from path_validation import (
+    PathValidationError,
+    parse_resource_path,
+    validate_capability_path,
+    validate_data_path,
+)
 from blob_store import BlobStore
 from data_store import DataStore
 from lru_cache import LRUCache
@@ -485,11 +490,24 @@ class AuthorizationEngine:
             print(f"Data store not available")
             return False
 
-        data_entry = self.data_store.get_data(space_id, data_path)
+        try:
+            validate_data_path(data_path)
+        except PathValidationError:
+            print(f"Invalid data path: {data_path}")
+            return False
+
+        try:
+            data_entry = self.data_store.get_data(space_id, data_path)
+        except ValueError:
+            # Includes a stored-path mismatch reported by the store.
+            return False
 
         if not data_entry:
             # No entry exists, so you can't own it
             print(f"Data entry doesn't exist at {data_path}")
+            return False
+        if data_entry.get("path") != data_path:
+            # Never derive ownership from a record swapped in from another path.
             return False
 
         # Check if member owns this entry (signed_by field)

@@ -94,7 +94,7 @@ This is parallel to user storage:
 * User capabilities: `auth/users/{user_public_key}/rights/{cap_id}`
 
 The key differences between tools and users are:
-1. **No ambient authority** - Tools ONLY have the capabilities explicitly granted in `auth/tools/{id}/rights/`, and only as far as their creator also holds them. They cannot read messages, access user data, upload or download blobs (which needs a capability for users too, see [Blobs need capabilities](#blobs-need-capabilities)), or perform any actions without explicit capabilities. However, tools CAN authenticate via challenge/verify to obtain JWT tokens for making API requests (e.g., security camera uploading photos).
+1. **No ambient authority, apart from reading state** - Tools ONLY have the capabilities explicitly granted in `auth/tools/{id}/rights/`, and only as far as their creator also holds them. The one exception, shared with users, is reading state (see [What isn't capability-based](#what-isnt-capability-based)). They cannot read other topics' messages, access user data, upload or download blobs (which needs a capability for users too, see [Blobs need capabilities](#blobs-need-capabilities)), or perform any actions without explicit capabilities. However, tools CAN authenticate via challenge/verify to obtain JWT tokens for making API requests (e.g., security camera uploading photos).
 2. **Use-count limiting** - Tools can have a `use_limit` field: the number of writes the tool may ever make (see [Tool use limits](#tool-use-limits))
 3. **Expiration** - Tools can have an `expires_at` timestamp (ms) after which the server refuses their writes
 
@@ -173,7 +173,7 @@ E(T) = R(T) ∩ R(creator(T))
 
 `R(T)` is what is granted at `auth/tools/{T}/rights/`. `creator(T)` is the sender of the current `auth/tools/{T}` registration, and must be a currently active user (registered and enabled); otherwise `E(T)` is empty. `R(creator)` is everything the creator holds right now: their direct capabilities and their unexpired roles, or everything if the creator is the space owner.
 
-This applies to **every permission check a tool makes**, through the same `check_permission`: state writes and reads, topic messages and reads, data reads and writes, blob uploads, downloads and deletes, and the WebSocket read filter.
+This applies to **every capability-based permission check a tool makes**, through the same `check_permission`: state writes, non-state topic messages and reads, data reads and writes, blob uploads, downloads and deletes, and the non-state WebSocket read filter. Reading state is the deliberate active-membership exception for users and tools alike, described below.
 
 **Intersection on concrete actions.** The intersection is not computed on capability patterns. Each concrete action `(op, path)` the tool attempts is allowed if and only if both of these hold:
 
@@ -240,7 +240,7 @@ Blobs aren't in the state chain, so clients don't replay these checks; the share
 Everything a member does to a resource is a capability check (for a tool, of `E(T)`), except these membership rules, which are about who belongs to the space rather than about acting on a resource:
 
 - login (challenge/verify) and connecting to the WebSocket stream: any active member, users and tools (a tool whose creator is disabled or gone can still log in, but has no rights);
-- reading the `state` topic (`GET /topics/state/messages`, its alias `GET /state`, and `state` messages on the stream): any valid JWT for the space over REST, an active member on the stream (L2 is open; this includes tools). Reading one state path (`GET /state/{path}`) and reading a state message by hash are capability checks;
+- reading state: any active member, users and tools alike, may read the whole `state` topic (`GET /topics/state/messages` and its alias `GET /state`), a state message by hash, any one state path (`GET /state/{path}`) and `state` messages on the stream. No capability is involved, so `read` capabilities on `state/...` or `topics/state/...` have no effect. This is the one ambient right, and it is deliberate: nothing works without it. Writing state needs the chain head, and checking any message needs the members, roles and rights in state. A disabled or removed member's unexpired JWT can neither read state nor refresh;
 - OPAQUE: only the space admin may create the OPAQUE setup, and only members may register OPAQUE usernames.
 
 ### Real-time stream (WebSocket)
@@ -248,16 +248,16 @@ Everything a member does to a resource is a capability check (for a tool, of `E(
 `/spaces/{space_id}/stream` sends a member each new message only if that member may read it through the REST API:
 
 - a message on topic `t` needs `read` on `topics/{t}/messages/`, the same check as `GET /topics/{t}/messages`;
-- a `state` message goes to any member, as `GET /topics/state/messages` allows (the stream additionally requires the member to still be active).
+- a `state` message goes to any active member, user or tool, matching `GET /topics/state/messages`.
 
-Tools follow the same rules, so a tool only receives topics its effective rights let it read: it needs the read capability, and so does its creator. Membership is checked when the socket connects (a disabled or removed member's still-valid JWT is refused), at each keep-alive, and at each broadcast; a write that disables or deletes `auth/users/{id}` or `auth/tools/{id}` closes that member's open sockets. Each broadcast is checked against current state, so revoking a right or a role, or a role expiring, takes effect from the next message. (Decisions are cached per member and topic only until the state chain head moves or a relevant role expiry passes.)
+For non-state topics, tools follow the same rules: a tool only receives topics its effective rights let it read, so it needs the read capability, and so does its creator. State is the ambient exception above. Membership is checked when the socket connects (a disabled or removed member's still-valid JWT is refused), at each keep-alive, and at each broadcast; a write that disables or deletes `auth/users/{id}` or `auth/tools/{id}` closes that member's open sockets. Each broadcast is checked against current state, so revoking a right or a role, or a role expiring, takes effect from the next message. (Decisions are cached per member and topic only until the state chain head moves or a relevant role expiry passes.)
 
 ### Path Syntax
 
 **User-created paths** (for state writes, message topics, etc.) must use slug format:
 - Segments separated by `/`
 - Each segment contains only: `[a-zA-Z0-9._-]`
-- No leading or trailing slashes (normalized by server)
+- Data entry paths reject leading and trailing `/`; list prefixes may end in one `/` (see [Exact data paths](#exact-data-paths-m7))
 - Examples: `profiles/alice`, `topics/general/messages`, `files/photo.jpg`
 
 **Capability path patterns** (for permission grants) can additionally use wildcards:
@@ -294,3 +294,11 @@ With `{...}`, patterns match any depth from that point forward:
 - Special characters: spaces, quotes, backslashes, etc.
 
 The server rejects any state write with a path containing reserved wildcards or invalid characters.
+
+### Exact data paths (M7)
+
+Data entry paths are canonical: they cannot start or end with `/`. The exact caller-supplied string is used for the `data/{path}` permission check, signature input, storage key and record path, and comparisons. Thus `/notes/a`, `notes/a/` and `notes/a//` are rejected rather than becoming aliases of `notes/a`. List prefixes preserve their exact spelling and may end in one `/` for subtree queries; an empty prefix means list all, while leading slashes and repeated trailing slashes are invalid.
+
+Empty interior segments, reserved or unknown wildcards, `~`, `|`, and characters outside `[a-zA-Z0-9._-]` within a segment are invalid. Reads and deletes require the stored `path` to equal the requested path exactly; a mismatch fails closed and is never deleted. List entries must have valid canonical stored paths beginning with the exact requested prefix, and SQL `LIKE` over-matches are discarded.
+
+A legacy record with an invalid stored path fails the whole affected listing rather than being silently returned or skipped. That fail-closed behavior is accepted for a fresh deployment; an existing deployment with such records needs to remove or migrate them before relying on listing.

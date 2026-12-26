@@ -114,6 +114,23 @@ def validate_user_path(path: str) -> None:
                 )
 
 
+def validate_data_path(path: str, *, allow_trailing_slash: bool = False) -> None:
+    """Validate a canonical data path, or a prefix with one trailing slash.
+
+    Unlike validate_user_path, data entries are never slash-normalized: leading
+    and trailing slashes are rejected instead of creating distinct aliases.
+    List prefixes may opt into one trailing slash for subtree queries.
+    """
+    candidate = (
+        path[:-1]
+        if allow_trailing_slash and path.endswith('/')
+        else path
+    )
+    if candidate.startswith('/') or candidate.endswith('/'):
+        raise PathValidationError("Data paths cannot start or end with '/'")
+    validate_user_path(candidate)
+
+
 def validate_capability_path(path: str) -> None:
     """
     Validate a capability path pattern with unified namespace prefix.

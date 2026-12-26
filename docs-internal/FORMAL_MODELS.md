@@ -35,7 +35,7 @@ None of these were caught by tests, because the tests checked the rules one step
 Two definitions, applied by the backend and both clients alike:
 
 - **Valid registration.** A tool `T`'s registration (the current `auth/tools/{T}`) is valid only if its sender is an active user: a `U…` ID that is currently registered, enabled (`"enabled": true`, AUDIT_2026_11 M9) and trusted (the owner signs as its `U…` ID). `creator(T)` is that sender. A write that would set a registration from any other sender is rejected; one that is present anyway (inserted into storage) is treated as invalid. If the registration is invalid, `T` has no rights.
-- **Effective rights.** For every permission check `T` makes (state, topics, data, blobs, the stream), `E(T, t) = R(T, t) ∩ R(creator(T), t)`, intersected on concrete pairs: `T`'s own capabilities resolved against `T` (`{self}` is `T`), and the creator's resolved against the creator (on whose behalf `T` acts). `E(T, t) = ∅` without a valid registration.
+- **Effective rights.** For every capability-based permission check `T` makes (state writes, non-state topics, data, blobs, the non-state stream), `E(T, t) = R(T, t) ∩ R(creator(T), t)`, intersected on concrete pairs: `T`'s own capabilities resolved against `T` (`{self}` is `T`), and the creator's resolved against the creator (on whose behalf `T` acts). `E(T, t) = ∅` without a valid registration. Reading state is the separate active-membership exception for users and tools alike (L2), not part of `E(T)`.
 
 Because the creator is always a user, the model is flat: no chains of tools, so no recursion and no cycles. No other rule is needed for tools (for example, no ban on tools writing tool rights), since every property below follows from `E(T) ⊆ R(creator(T))`.
 

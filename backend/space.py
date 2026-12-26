@@ -23,7 +23,7 @@ import signatures
 from blob_store import BlobStore
 from authorization import AuthorizationEngine
 from identifiers import extract_public_key
-from path_validation import validate_user_path, PathValidationError
+from path_validation import validate_data_path, validate_user_path, PathValidationError
 from exceptions import ChainConflictError
 import secrets
 import jwt
@@ -307,13 +307,18 @@ class Space:
             Dictionary with new token and expires_at (in milliseconds)
 
         Raises:
-            ValueError: If token is invalid, expired, or for wrong space
+            ValueError: If token is invalid, expired, for wrong space, or the
+                member is no longer active
         """
-        # Verify the current token
+        # Verify the current token and re-check membership: disabling or
+        # removing a member must invalidate their otherwise unexpired JWT for
+        # refresh as well as for new logins.
         payload = self.verify_jwt(token)
+        member_id = payload.get("id")
+        if not isinstance(member_id, str) or not self.is_active_member(member_id):
+            raise ValueError("Not a member of this space")
 
-        # Issue a new token with the same public_key
-        return self.create_jwt(payload["public_key"])
+        return self.create_jwt(member_id)
 
     def authenticate_request(self, token: str) -> dict:
         """
@@ -363,9 +368,8 @@ class Space:
         # (member might be a user or a tool)
         member = self.authenticate_request(token)
 
-        # Check read permission (use unified namespace: prefix with "state/")
-        if not self.check_permission(member["id"], "read", f"state/{path}"):
-            raise ValueError("No read permission")
+        # Any active member may read state (see _check_state_read)
+        self._check_state_read(member)
 
         # Get state - In the event-sourced state model,
         # the current state for `path` is the most recent
@@ -701,10 +705,7 @@ class Space:
         # Authenticate
         user = self.authenticate_request(token)
 
-        # Check read permission
-        # NOTE - the "state" topic is world-readable
-        if topic_id != "state" and not self.check_permission(user["id"], "read", f"topics/{topic_id}/messages/"):
-            raise ValueError("No read permission for topic")
+        self._check_topic_read(user, topic_id)
 
         # Get messages
         return self.message_store.get_messages(
@@ -714,6 +715,28 @@ class Space:
             to_ts,
             limit
         )
+
+    def _check_state_read(self, member: Dict[str, Any]) -> None:
+        """
+        Reading state is the one ambient right: every active member, user or
+        tool, may read the whole state topic, a state message by hash, and
+        any state path, with no capability.
+
+        It's ambient because nothing works without it: writing state needs
+        the chain head, and checking any message needs the members, roles
+        and rights in state. It isn't world-readable: a disabled or removed
+        member's unexpired JWT is refused.
+        """
+        member_id = member.get("id")
+        if not isinstance(member_id, str) or not self.is_active_member(member_id):
+            raise ValueError("Not a member of this space")
+
+    def _check_topic_read(self, member: Dict[str, Any], topic_id: str) -> None:
+        """Reading a topic: state is ambient (above); every other topic needs a read capability."""
+        if topic_id == "state":
+            self._check_state_read(member)
+        elif not self.check_permission(member["id"], "read", f"topics/{topic_id}/messages/"):
+            raise ValueError("No read permission for topic")
 
     def get_message_by_hash(self, topic_id: str, message_hash: str, token: str) -> Dict[str, Any]:
         """
@@ -734,8 +757,7 @@ class Space:
         user = self.authenticate_request(token)
 
         # Check read permission for the topic (before DB query for better security)
-        if not self.check_permission(user["id"], "read", f"topics/{topic_id}/messages/"):
-            raise ValueError("No read permission")
+        self._check_topic_read(user, topic_id)
 
         # Get message
         message = self.message_store.get_message_by_hash(self.space_id, topic_id, message_hash)
@@ -748,7 +770,25 @@ class Space:
     # ========================================================================
     # KV Data Operations
     # ========================================================================
-        
+
+    def _validate_data_path(self, path: str) -> str:
+        """Validate a canonical path before auth, permission, or store access."""
+        try:
+            validate_data_path(path)
+            return path
+        except PathValidationError as e:
+            raise ValueError(f"Invalid path: {e}")
+
+    def _get_data_at_path(self, path: str) -> Optional[Dict[str, Any]]:
+        """Read a data entry and reject a record stored for a different path."""
+        requested_path = self._validate_data_path(path)
+        data = self.data_store.get_data(self.space_id, requested_path)
+        if data is not None and data.get("path") != requested_path:
+            raise ValueError(
+                f"Data path mismatch: requested '{requested_path}', stored '{data.get('path')}'"
+            )
+        return data
+
     def get_data(self, path: str, token: str) -> Dict[str, Any]:
         """
         Get state value by path with authentication and authorization.
@@ -764,16 +804,17 @@ class Space:
             ValueError: If auth fails, permission denied, or state not found
             PathValidationError: If path contains invalid characters or wildcards
         """
+        path = self._validate_data_path(path)
 
         # Authenticate
         member = self.authenticate_request(token)
 
-        # Check read permission for the data path (before DB query for better security)
+        # Check read permission for the exact requested data path (before DB query)
         if not self.check_permission(member["id"], "read", f"data/{path}"):
             raise ValueError("No read permission")
 
-        # Fetch the data
-        data = self.data_store.get_data(self.space_id, path)
+        # Fetch the data and verify that the record is for this exact path.
+        data = self._get_data_at_path(path)
         if not data:
             raise ValueError("Data not found")
         # Return result
@@ -811,6 +852,10 @@ class Space:
             ValueError: If auth fails or permission denied
             PathValidationError: If path contains invalid characters or wildcards
         """
+        # Validate before authentication, permission checks, signature
+        # verification, or any store access. The exact path is signed/stored.
+        path = self._validate_data_path(path)
+
         # Authenticate
         member = self.authenticate_request(token)
         if signed_by != member["id"]:
@@ -838,8 +883,10 @@ class Space:
                 f"State head conflict: entry is anchored to {state_head}, current state head is {current_head}"
             )
 
-        # Fetch the current data (if any) and verify that we're not replacing a newer version with an older one
-        current_data = self.data_store.get_data(self.space_id, path)
+        # Fetch the current data (if any), rejecting a swapped record rather
+        # than treating it as absent, and verify that we're not replacing a
+        # newer version with an older one.
+        current_data = self._get_data_at_path(path)
         if current_data:
             current_timestamp = current_data.get("signed_at", None)
             if current_timestamp and current_timestamp > signed_at:
@@ -848,7 +895,7 @@ class Space:
         # Determine operation type based on data and existing contents
         if data:
             # Set/create operation - check if data exists
-            existing = self.data_store.get_data(self.space_id, path)
+            existing = self._get_data_at_path(path)
             operation = "modify" if existing else "create"
         else:
             # Delete operation (empty data)
@@ -884,6 +931,8 @@ class Space:
             ValueError: If auth fails or permission denied
             PathValidationError: If path contains invalid characters or wildcards
         """
+        path = self._validate_data_path(path)
+
         # Authenticate
         member = self.authenticate_request(token)
 
@@ -892,6 +941,10 @@ class Space:
         # Check permission for this specific data path
         if not self.check_permission(member["id"], "delete", f"data/{path}"):
             raise ValueError(f"No delete permission for data path: {path}")
+
+        # Do not let a store-specific delete bypass the stored-path check.
+        # This read also ensures a swapped record is never treated as deletable.
+        self._get_data_at_path(path)
 
         # Remove the data from the store, counting a tool's use first
         reserved = self._reserve_tool_use(member["id"], use_limit)
@@ -1276,7 +1329,7 @@ class Space:
             ValueError: If OPAQUE is not available or not enabled for this space
         """
         # Load server setup from data store (must be uploaded by admin)
-        setup_data = self.data_store.get_data(self.space_id, "opaque/server/setup")
+        setup_data = self._get_data_at_path("opaque/server/setup")
         if not setup_data:
             raise ValueError("OPAQUE is not enabled for this space (no server setup found)")
 
@@ -1355,7 +1408,7 @@ class Space:
             ValueError: "Username '...' is already registered" if the record
                 exists and was signed by someone else.
         """
-        existing = self.data_store.get_data(self.space_id, f"opaque/users/{username}")
+        existing = self._get_data_at_path(f"opaque/users/{username}")
         if existing and existing.get("signed_by") != user_id:
             raise ValueError(f"Username '{username}' is already registered")
 
@@ -1384,6 +1437,10 @@ class Space:
             ValueError: If auth fails, OPAQUE not available, username registered
                 by another user, or invalid request
         """
+        # Reject an invalid record path before loading the server setup or any
+        # other data-store record.
+        self._validate_data_path(f"opaque/users/{username}")
+
         # Authenticate - only space members can register OPAQUE usernames
         user = self.authenticate_request(token)
 
@@ -1448,6 +1505,8 @@ class Space:
         Raises:
             ValueError: If auth fails, registration not found, expired, or invalid data
         """
+        self._validate_data_path(f"opaque/users/{username}")
+
         # Authenticate
         user = self.authenticate_request(token)
 
@@ -1506,12 +1565,13 @@ class Space:
         Raises:
             ValueError: If OPAQUE not available, user not found, or invalid request
         """
+        self._validate_data_path(f"opaque/users/{username}")
         self._cleanup_expired_opaque_state()
 
         server = self._get_opaque_server()
 
         # Load user's OPAQUE record (single entry containing all data)
-        user_data = self.data_store.get_data(self.space_id, f"opaque/users/{username}")
+        user_data = self._get_data_at_path(f"opaque/users/{username}")
         if not user_data:
             raise ValueError(f"User '{username}' not found")
 
@@ -1563,6 +1623,7 @@ class Space:
         Raises:
             ValueError: If login not found, expired, or authentication failed
         """
+        self._validate_data_path(f"opaque/users/{username}")
         self._cleanup_expired_opaque_state()
 
         server = self._get_opaque_server()
@@ -1593,7 +1654,7 @@ class Space:
             raise ValueError(f"Login verification failed: {e}")
 
         # Load user's OPAQUE record
-        user_data = self.data_store.get_data(self.space_id, f"opaque/users/{username}")
+        user_data = self._get_data_at_path(f"opaque/users/{username}")
         if not user_data:
             del self._opaque_login_state[username]
             raise ValueError(f"User '{username}' not found")
@@ -1722,9 +1783,8 @@ class Space:
         The same rules as the REST API:
         - every topic but state: check_permission(member, "read",
           "topics/{topic}/messages/"), as GET /topics/{topic}/messages does;
-        - state: any member, as GET /topics/state/messages allows any valid
-          JWT for the space. The stream is stricter in one way: the member
-          must still be active (see L2).
+        - state: any active member, user or tool (the one ambient right), as
+          GET /topics/state/messages allows. Disabled/removed members are refused.
 
         Cached per (member, topic) until the state head moves or, for a
         decision that depends on a role grant with an expiry, until the

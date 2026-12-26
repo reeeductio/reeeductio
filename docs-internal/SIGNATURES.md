@@ -31,7 +31,7 @@ Field encodings:
 - `space_id`, `member_id`, `created_by`: typed identifiers exactly as on the wire (44 characters, URL-safe base64 with no padding, e.g. `S…`, `U…`, `T…`).
 - `challenge`: the challenge string exactly as issued (44 characters, standard base64 with `=` padding). It is signed as its text, not decoded.
 - Typed message ID: the message's `message_hash` string decoded from URL-safe base64 to its 33 bytes. The message hash itself is unchanged by this spec; it is still `SHA-256("{space_id}|{topic_id}|{type}|{prev_hash}|{data}|{sender}")` with `prev_hash` written as `null` for the first message.
-- `path`: the data path, as requested (no leading `/`).
+- `path`: the canonical data path, as requested (no leading or trailing `/`).
 - `data`: the entry's standard base64 (with padding) string exactly as sent and stored. It is never re-encoded before verifying.
 - `signed_at`, `created_at`: base-10 integer milliseconds, no leading zeros, no sign.
 - `state_head`: the typed message ID string of the state head the writer saw. When there was no state, or the field is absent, null or empty, it is written as the four characters `null`.

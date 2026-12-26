@@ -5,6 +5,7 @@ Tests for path validation
 import pytest
 from path_validation import (
     validate_user_path,
+    validate_data_path,
     validate_capability_path,
     validate_path_segment,
     normalize_path,
@@ -153,6 +154,27 @@ class TestUserPathValidation:
         with pytest.raises(PathValidationError) as exc_info:
             validate_user_path("/")
         assert "empty" in str(exc_info.value).lower()
+
+
+class TestDataPathValidation:
+    """Data entries are canonical; list prefixes allow one trailing slash."""
+
+    def test_canonical_data_path(self):
+        validate_data_path("notes/a")
+
+    @pytest.mark.parametrize(
+        "path", ["/notes/a", "notes/a/", "/notes/a/", "notes/a//"]
+    )
+    def test_data_path_rejects_leading_and_trailing_slashes(self, path):
+        with pytest.raises(PathValidationError, match="start or end"):
+            validate_data_path(path)
+
+    def test_list_prefix_allows_exactly_one_trailing_slash(self):
+        validate_data_path("notes/", allow_trailing_slash=True)
+        validate_data_path("notes", allow_trailing_slash=True)
+        for prefix in ("/notes/", "notes//"):
+            with pytest.raises(PathValidationError, match="start or end"):
+                validate_data_path(prefix, allow_trailing_slash=True)
 
 
 class TestCapabilityPathValidation:

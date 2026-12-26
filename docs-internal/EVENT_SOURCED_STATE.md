@@ -71,7 +71,7 @@ Every in-process cache in the backend, and why it's safe:
 | Open sockets | `Space.websockets` | Per instance by nature. A removal made elsewhere is caught at the next keep-alive or broadcast. (An instance only broadcasts messages posted through it.) |
 | Login challenges, OPAQUE pending logins/registrations | `Space` | Per instance: a login must finish on the instance that started it, or it fails (closed). Not auth state. |
 | OPAQUE server | `Space._opaque_server` | Yes: the setup entry is re-read on each use and the server rebuilt if it changed. |
-| Space objects and the admin-space registration check | `SpaceManager._spaces` | The Space objects hold only the caches above. The registration check runs once, when an instance first loads a space, so a space deleted from the admin space keeps being served by instances that already loaded it (not a member-trust issue; not yet fixed). |
+| Space objects and the admin-space registration check | `SpaceManager._spaces` | The Space objects hold only the caches above. Unless `auto_create_spaces` is enabled, a regular space's registration is re-read on every lookup and a deregistered space is evicted and closed (M10). The remote read is outside the manager's instance-wide lock, so it does not serialize unrelated spaces. |
 
 ### 3. Dual Authorization
 

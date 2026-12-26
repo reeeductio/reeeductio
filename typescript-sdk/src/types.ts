@@ -358,8 +358,9 @@ export interface WebSocketOptions {
 /**
  * Tool definition stored at auth/tools/{tool_id}.
  *
- * Tools are limited-use keypairs with NO ambient authority.
- * They can only perform actions explicitly granted via capabilities.
+ * Tools are limited-use keypairs with no ambient authority, apart from
+ * reading state (as every active member may). They can only perform other
+ * actions explicitly granted via capabilities.
  */
 export interface Tool {
   /** Typed tool identifier (44-char URL-safe base64, starts with 'T') */

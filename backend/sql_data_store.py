@@ -102,11 +102,14 @@ class SqlDataStore(DataStore):
         path: str
     ) -> Optional[Dict[str, Any]]:
         """Get state value by path (data is always returned as base64 string)"""
-        # Check cache if present
+        path = self._validate_data_path(path)
+
+        # Check cache if present, including its stored path before trusting it.
         if self._cache is not None:
             cache_key = f"kv_data:{space_id}:{path}"
             cached = self._cache.get(cache_key)
             if cached is not None:
+                self._validate_data_entry_path(cached, path)
                 return cached
 
         ph = self._get_placeholder
@@ -131,6 +134,7 @@ class SqlDataStore(DataStore):
                 "signed_at": row["signed_at"],
                 "state_head": row["state_head"]
             }
+            self._validate_data_entry_path(result, path)
 
             # Store in cache if present
             if self._cache is not None:
@@ -150,6 +154,7 @@ class SqlDataStore(DataStore):
         state_head: Optional[str] = None
     ) -> None:
         """Set state value (data should be base64-encoded string, signature required)"""
+        path = self._validate_data_path(path)
         entry = {
             'path': path,
             'data': data,
@@ -188,7 +193,13 @@ class SqlDataStore(DataStore):
             self._cache.pop(cache_key, None)
 
     def delete_data(self, space_id: str, path: str) -> bool:
-        """Delete state value"""
+        """Delete state value only after verifying its exact stored path."""
+        path = self._validate_data_path(path)
+        existing = self.get_data(space_id, path)
+        if existing is not None:
+            # Keep this check here as well as in get_data so alternate/mocked
+            # reads cannot turn a delete into removal of a swapped record.
+            self._validate_data_entry_path(existing, path)
         ph = self._get_placeholder
 
         with self.get_connection() as conn:
@@ -212,6 +223,7 @@ class SqlDataStore(DataStore):
         prefix: str
     ) -> List[Dict[str, Any]]:
         """List all state entries matching a prefix (data is always base64 string)"""
+        prefix = self._validate_data_prefix(prefix)
         ph = self._get_placeholder
 
         with self.get_connection() as conn:
@@ -225,13 +237,19 @@ class SqlDataStore(DataStore):
 
             results = []
             for row in cursor.fetchall():
-                results.append({
+                # SQL LIKE treats '_' as a wildcard. Discard its over-matches
+                # rather than allowing them to broaden a literal prefix.
+                if not row["path"].startswith(prefix):
+                    continue
+                entry = {
                     "path": row["path"],
                     "data": row["data"],
                     "signature": row["signature"],
                     "signed_by": row["signed_by"],
                     "signed_at": row["signed_at"],
                     "state_head": row["state_head"]
-                })
+                }
+                self._validate_data_entry_prefix(entry, prefix)
+                results.append(entry)
 
             return results

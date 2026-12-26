@@ -84,8 +84,8 @@ class SpaceManager:
         # LRU cache: space_id -> Space instance
         self._spaces = LRUCache(max_size=max_cached_spaces)
 
-        # Lock for thread-safe access (RLock to allow recursive get_space calls
-        # e.g. when looking up the admin space to verify a regular space)
+        # Lock for thread-safe cache access and space creation. Registration
+        # store reads happen outside it so remote I/O does not block other spaces.
         self._lock = threading.RLock()
 
         # Redis pub/sub (optional, for cross-instance WebSocket broadcasting)
@@ -110,32 +110,37 @@ class SpaceManager:
             SpaceNotFoundError: If the space is not registered in the admin space
                 and auto_create_spaces is False
         """
+        is_admin_space = (self.admin_space_id and space_id == self.admin_space_id)
+
+        # For non-admin spaces, verify registration on every lookup unless
+        # auto_create_spaces is enabled, including when the space is cached.
+        # Keep the remote read outside the instance-wide lock so one slow
+        # registry request cannot serialize lookups for every other space.
+        if not is_admin_space and not self.auto_create_spaces:
+            if not self.admin_space_id:
+                self.evict_space(space_id)
+                raise SpaceNotFoundError(
+                    f"Space '{space_id}' not found: no admin space configured "
+                    f"and auto_create_spaces is disabled"
+                )
+            # Look up the space in the admin space's registry.
+            admin_space = self.get_space(self.admin_space_id)
+            registration = admin_space.state_store.get_state(
+                self.admin_space_id, f"spaces/{space_id}"
+            )
+            if registration is None:
+                self.evict_space(space_id)
+                raise SpaceNotFoundError(
+                    f"Space '{space_id}' is not registered in the admin space"
+                )
+
         with self._lock:
-            # Check if space exists in cache
+            # Check the cache only after confirming that a regular space is
+            # still registered. Valid cached spaces are returned unchanged.
             cached_space = self._spaces.get(space_id)
             if cached_space is not None:
                 logger.debug(f"Space cache hit: {space_id}")
                 return cached_space
-
-            is_admin_space = (self.admin_space_id and space_id == self.admin_space_id)
-
-            # For non-admin spaces, verify the space is registered unless
-            # auto_create_spaces is enabled
-            if not is_admin_space and not self.auto_create_spaces:
-                if not self.admin_space_id:
-                    raise SpaceNotFoundError(
-                        f"Space '{space_id}' not found: no admin space configured "
-                        f"and auto_create_spaces is disabled"
-                    )
-                # Look up the space in the admin space's registry
-                admin_space = self.get_space(self.admin_space_id)
-                registration = admin_space.state_store.get_state(
-                    self.admin_space_id, f"spaces/{space_id}"
-                )
-                if registration is None:
-                    raise SpaceNotFoundError(
-                        f"Space '{space_id}' is not registered in the admin space"
-                    )
 
             space_type = "admin" if is_admin_space else "regular"
             logger.info(f"Creating new {space_type} space instance: {space_id}")
