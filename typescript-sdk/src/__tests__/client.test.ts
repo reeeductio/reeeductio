@@ -434,7 +434,7 @@ describe('Space', () => {
       const createToolSpy = vi
         .spyOn(space, 'createTool')
         .mockResolvedValue({
-          tool: { tool_id: toolId, description: 'Invite for Alice' },
+          tool: { tool_id: toolId, description: 'Invite for Alice', enabled: true },
           keyPair: inviteKeyPair,
         });
       const grantSpy = vi
@@ -477,7 +477,7 @@ describe('Space', () => {
       const createToolSpy = vi
         .spyOn(space, 'createTool')
         .mockResolvedValue({
-          tool: { tool_id: toolId, description: '' },
+          tool: { tool_id: toolId, description: '', enabled: true },
           keyPair: inviteKeyPair,
         });
       vi.spyOn(space, 'grantCapabilityToTool')

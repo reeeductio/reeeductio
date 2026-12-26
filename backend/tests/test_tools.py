@@ -112,7 +112,7 @@ class TestToolWithCapabilities:
         admin_token = authenticate_with_challenge(unique_space, admin_id, admin_private)
 
         # First, register the tool in the space (required for chain of trust)
-        tool_info = {"tool_id": tool_id}
+        tool_info = {"enabled": True, "tool_id": tool_id}
         set_space_state(
             space=unique_space,
             path=f"auth/tools/{tool_id}",
@@ -149,7 +149,7 @@ class TestToolWithCapabilities:
         admin_token = authenticate_with_challenge(unique_space, admin_id, admin_private)
 
         # First, register the tool in the space
-        tool_info = {"tool_id": tool_id}
+        tool_info = {"enabled": True, "tool_id": tool_id}
         set_space_state(
             space=unique_space,
             path=f"auth/tools/{tool_id}",
@@ -190,7 +190,7 @@ class TestToolWithCapabilities:
         admin_token = authenticate_with_challenge(unique_space, admin_id, admin_private)
 
         # First, register the tool in the space
-        tool_info = {"tool_id": tool_id}
+        tool_info = {"enabled": True, "tool_id": tool_id}
         set_space_state(
             space=unique_space,
             path=f"auth/tools/{tool_id}",
@@ -274,7 +274,7 @@ class TestToolCreationValidation:
         admin_token = authenticate_with_challenge(unique_space, admin_id, admin_private)
 
         # First, add the user to the space (required for chain of trust)
-        user_info = {"user_id": user_id}
+        user_info = {"enabled": True, "user_id": user_id}
         set_space_state(
             space=unique_space,
             path=f"auth/users/{user_id}",
@@ -284,6 +284,7 @@ class TestToolCreationValidation:
         )
 
         tool_data = {
+            "enabled": True,
             "tool_id": tool_id,
             "description": "Test tool"
         }
@@ -308,7 +309,7 @@ class TestToolCreationValidation:
 
         # Now user can create tools
         set_space_state(unique_space, f"auth/tools/{tool_id}", tool_data, user_token, user_keypair)
-        assert unique_space.is_member(tool_id)
+        assert unique_space.is_active_member(tool_id)
 
     def test_cannot_create_tool_more_powerful_than_self(self, unique_space, unique_admin_keypair, user_keypair, tool_keypair):
         """Users cannot create tools with capabilities they don't have (privilege escalation prevention)"""
@@ -322,7 +323,7 @@ class TestToolCreationValidation:
         admin_token = authenticate_with_challenge(unique_space, admin_id, admin_private)
 
         # First, add the user to the space (required for chain of trust)
-        user_info = {"user_id": user_id}
+        user_info = {"enabled": True, "user_id": user_id}
         set_space_state(
             space=unique_space,
             path=f"auth/users/{user_id}",
@@ -359,6 +360,7 @@ class TestToolCreationValidation:
 
         # Create tool definition
         tool_info = {
+            "enabled": True,
             "tool_id": tool_id,
             "description": "Privilege escalation attempt"
         }
@@ -391,7 +393,7 @@ class TestToolCreationValidation:
         admin_token = authenticate_with_challenge(
             unique_space, unique_admin_keypair['user_id'], unique_admin_keypair['private'])
         tool_id = tool_keypair['tool_id']
-        set_space_state(unique_space, f"auth/tools/{tool_id}", {"tool_id": tool_id},
+        set_space_state(unique_space, f"auth/tools/{tool_id}", {"enabled": True, "tool_id": tool_id},
                         admin_token, unique_admin_keypair)
         set_space_state(unique_space, f"auth/tools/{tool_id}/rights/tools",
                         {"op": "write", "path": "state/auth/tools/{...}"}, admin_token, unique_admin_keypair)
@@ -402,9 +404,9 @@ class TestToolCreationValidation:
         other = ed25519.Ed25519PrivateKey.generate().public_key().public_bytes_raw()
         other_id = encode_tool_id(other)
         with pytest.raises(ValueError, match="sent by a user"):
-            set_space_state(unique_space, f"auth/tools/{other_id}", {"tool_id": other_id},
+            set_space_state(unique_space, f"auth/tools/{other_id}", {"enabled": True, "tool_id": other_id},
                             tool_token, tool_keypair)
-        assert not unique_space.is_member(other_id)
+        assert not unique_space.is_active_member(other_id)
 
 
 class TestToolAuthentication:
@@ -422,6 +424,7 @@ class TestToolAuthentication:
 
         # Create tool in state, signed by admin
         tool_info = {
+            "enabled": True,
             "tool_id": tool_id,
             "description": "Test camera tool"
         }
@@ -520,6 +523,7 @@ class TestToolUseLimiting:
 
         # Create tool WITHOUT use_limit
         tool_info = {
+            "enabled": True,
             "tool_id": tool_id,
             "description": "Unlimited test tool"
             # No use_limit field
@@ -578,6 +582,7 @@ class TestToolUseLimiting:
         # Create tool WITH use_limit=3
         tool_path = f"auth/tools/{tool_id}"
         tool_info = {
+            "enabled": True,
             "tool_id": tool_id,
             "description": "Limited test tool",
             "use_limit": 3
@@ -626,6 +631,7 @@ class TestToolUseLimiting:
 
         # Create tool WITH use_limit=2
         tool_info = {
+            "enabled": True,
             "tool_id": tool_id,
             "description": "Limited test tool",
             "use_limit": 2
@@ -712,7 +718,7 @@ class TestToolUseLimiting:
         admin_token = self.authenticate_with_challenge(unique_space, admin_id, admin_private)
 
         # Creator adds user to the space
-        set_space_state(unique_space, f"auth/users/{user_id}", {"user_id": user_id}, admin_token, unique_admin_keypair)
+        set_space_state(unique_space, f"auth/users/{user_id}", {"enabled": True, "user_id": user_id}, admin_token, unique_admin_keypair)
 
         # Creator grants user write ability on test/
         cap_path = f"auth/users/{user_id}/rights/write_to_test"

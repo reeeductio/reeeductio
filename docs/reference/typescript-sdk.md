@@ -293,16 +293,24 @@ Read and decrypt a value written with `setEncryptedUserData`. `path` is relative
 
 ### `createUser(userId, description?, prevHash?) → Promise<MessageCreated>`
 
-Register a user in the space (writes to `auth/users/{userId}`).
+Register a user in the space (writes `{"user_id": …, "enabled": true}` to `auth/users/{userId}`). For a user who was removed (disabled), this re-enables them, which needs `modify` rights on the entry.
+
+### `removeUser(userId, options?) → Promise<MessageCreated>`
+
+Remove a user by disabling them (`"enabled": false`), not deleting the entry, so that nobody with only `create` rights (an invitation, say) can re-admit them. With `{ purge: true }`, the user is disabled first and then their `rights/…` and `roles/…` entries are deleted.
 
 ### `createTool(description, options?) → Promise<ToolCreated>`
 
-Register a tool account. Returns a `ToolCreated` with the tool's `keyPair`.
+Register a tool account (enabled). Returns a `ToolCreated` with the tool's `keyPair`.
 
 ```typescript
 const { keyPair, tool } = await space.createTool('CI/CD poster');
 // Save keyPair.privateKey securely
 ```
+
+### `removeTool(toolId, options?) → Promise<MessageCreated>`
+
+Remove a tool by disabling it, as `removeUser`. With `{ purge: true }`, its `rights/…` entries are deleted after it is disabled.
 
 ### `createRole(roleName, description?, prevHash?) → Promise<MessageCreated>`
 

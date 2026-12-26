@@ -366,6 +366,11 @@ export interface Tool {
   tool_id: string;
   /** Human-readable description of the tool's purpose */
   description: string;
+  /**
+   * Only `true` makes the tool active. Missing, `false` or any other value
+   * reads as disabled (see removeTool and AUDIT_2026_11 M9).
+   */
+  enabled: boolean;
   /** Optional maximum number of write operations the tool can perform */
   use_limit?: number;
 }

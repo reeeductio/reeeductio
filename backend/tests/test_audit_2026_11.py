@@ -40,7 +40,7 @@ def admin(unique_space, unique_admin_keypair):
 
 
 def add_user(space, admin_kp, admin_token, user, rights):
-    set_space_state(space, f"auth/users/{user['id']}", {"user_id": user["id"]}, admin_token, admin_kp)
+    set_space_state(space, f"auth/users/{user['id']}", {"enabled": True, "user_id": user["id"]}, admin_token, admin_kp)
     for cap_id, cap in rights.items():
         set_space_state(space, f"auth/users/{user['id']}/rights/{cap_id}", cap, admin_token, admin_kp)
 
@@ -115,7 +115,7 @@ def test_h1_role_rights_and_grants_only_loaded_one_segment_deep(unique_space, ad
 def test_h1_tool_rights_only_loaded_one_segment_below_rights(unique_space, admin):
     admin_kp, admin_token = admin
     tool = make_keypair(tool=True)
-    set_space_state(unique_space, f"auth/tools/{tool['id']}", {"tool_id": tool["id"]}, admin_token, admin_kp)
+    set_space_state(unique_space, f"auth/tools/{tool['id']}", {"enabled": True, "tool_id": tool["id"]}, admin_token, admin_kp)
     for path in lookalike_paths(f"auth/tools/{tool['id']}"):
         set_space_state(unique_space, path, GOD, admin_token, admin_kp)
     assert unique_space.authz._load_tool_capabilities(unique_space.space_id, tool["id"]) == []
@@ -176,7 +176,7 @@ def test_tool_cannot_launder_rights_its_creator_lacks(unique_space, admin):
                         {"op": "write", "path": "{...}"}, token, user)
 
     try:
-        set_space_state(unique_space, f"auth/tools/{tool['id']}", {"tool_id": tool["id"]}, token, user)
+        set_space_state(unique_space, f"auth/tools/{tool['id']}", {"enabled": True, "tool_id": tool["id"]}, token, user)
         set_space_state(unique_space, f"auth/tools/{tool['id']}/rights/g",
                         {"op": "create", "path": "state/auth/users/{any}/rights/{...}"}, token, user)
         tool_token = authenticate_with_challenge(unique_space, tool["id"], tool["private"])
@@ -226,7 +226,7 @@ def test_unauthorized_tool_write_does_not_touch_usage_counter(unique_space, admi
                         lambda space_id, tool_id: calls.append(tool_id))
     with pytest.raises(ValueError, match="permission"):
         set_space_state(unique_space, f"auth/tools/{victim_tool['id']}",
-                        {"tool_id": victim_tool["id"], "use_limit": 1}, token, user)
+                        {"enabled": True, "tool_id": victim_tool["id"], "use_limit": 1}, token, user)
     assert calls == []
 
 
@@ -442,18 +442,19 @@ def user_made_tool(space, admin_kp, admin_token, tool_rights, user_rights=None):
     add_user(space, admin_kp, admin_token, user, user_rights if user_rights is not None else
              {"tools": MAKE_TOOLS, "grant": GRANT_RIGHTS, "roles": GRANT_ROLES, "chat": CHAT_WRITE})
     token = authenticate_with_challenge(space, user["id"], user["private"])
-    set_space_state(space, f"auth/tools/{tool['id']}", {"tool_id": tool["id"]}, token, user)
+    set_space_state(space, f"auth/tools/{tool['id']}", {"enabled": True, "tool_id": tool["id"]}, token, user)
     for cap_id, cap in tool_rights.items():
         set_space_state(space, f"auth/tools/{tool['id']}/rights/{cap_id}", cap, token, user)
     tool_token = authenticate_with_challenge(space, tool["id"], tool["private"])
     return user, tool, tool_token
 
 
-def insert_signed_state(space, path, value, keypair):
+def insert_signed_state(space, path, value, keypair, data=None):
     """A correctly signed state message appended straight to the store, skipping every check."""
     store, space_id = space.message_store, space.space_id
     crypto = CryptoUtils()
-    data = CryptoUtils.base64_encode_object(value)
+    if data is None:
+        data = CryptoUtils.base64_encode_object(value)
     head = store.get_chain_head(space_id, "state")
     prev_hash = head["message_hash"]
     last_ts = store.get_message_by_hash(space_id, "state", prev_hash)["server_timestamp"]
@@ -472,17 +473,17 @@ def test_h6_tool_registrations_need_a_user_sender(unique_space, admin):
         {"tools": {"op": "write", "path": "state/auth/tools/{...}"}, "grant": GRANT_RIGHTS, "chat": CHAT_WRITE})
     inner = make_keypair(tool=True)
     with pytest.raises(ValueError, match="sent by a user"):
-        set_space_state(unique_space, f"auth/tools/{inner['id']}", {"tool_id": inner["id"]}, maker_token, maker)
-    assert not unique_space.is_member(inner["id"])
+        set_space_state(unique_space, f"auth/tools/{inner['id']}", {"enabled": True, "tool_id": inner["id"]}, maker_token, maker)
+    assert not unique_space.is_active_member(inner["id"])
 
     # Re-registering a user-made tool (a modify) is rejected too, even with the rights for it
     other = make_keypair(tool=True)
     user_token = authenticate_with_challenge(unique_space, user["id"], user["private"])
-    set_space_state(unique_space, f"auth/tools/{other['id']}", {"tool_id": other["id"]}, user_token, user)
+    set_space_state(unique_space, f"auth/tools/{other['id']}", {"enabled": True, "tool_id": other["id"]}, user_token, user)
     with pytest.raises(ValueError, match="sent by a user"):
-        set_space_state(unique_space, f"auth/tools/{other['id']}", {"tool_id": other["id"]}, maker_token, maker)
+        set_space_state(unique_space, f"auth/tools/{other['id']}", {"enabled": True, "tool_id": other["id"]}, maker_token, maker)
     with pytest.raises(ValueError, match="sent by a user"):
-        set_space_state(unique_space, f"auth/tools/{maker['id']}", {"tool_id": maker["id"]}, maker_token, maker)
+        set_space_state(unique_space, f"auth/tools/{maker['id']}", {"enabled": True, "tool_id": maker["id"]}, maker_token, maker)
 
     # Rights for a user-made tool are ordinary grants: allowed within the creator's rights
     set_space_state(unique_space, f"auth/tools/{other['id']}/rights/chat", CHAT_WRITE, maker_token, maker)
@@ -499,10 +500,10 @@ def test_h6_tool_registered_by_a_tool_has_no_rights(unique_space, admin):
         unique_space, admin_kp, admin_token, {"mk": MAKE_TOOLS},
         {"tools": MAKE_TOOLS, "grant": GRANT_RIGHTS, "tg": GRANT_TOOL_RIGHTS, "chat": CHAT_WRITE})
     inner = make_keypair(tool=True)
-    insert_signed_state(unique_space, f"auth/tools/{inner['id']}", {"tool_id": inner["id"]}, maker)
+    insert_signed_state(unique_space, f"auth/tools/{inner['id']}", {"enabled": True, "tool_id": inner["id"]}, maker)
     user_token = authenticate_with_challenge(unique_space, user["id"], user["private"])
     set_space_state(unique_space, f"auth/tools/{inner['id']}/rights/chat", CHAT_WRITE, user_token, user)
-    assert unique_space.authz.verify_chain_of_trust(unique_space.space_id, inner["id"])
+    assert unique_space.authz.is_active_member(unique_space.space_id, inner["id"])
     assert unique_space.authz.tool_creator(unique_space.space_id, inner["id"]) is None
     assert not unique_space.check_permission(inner["id"], "create", "topics/chat/messages/")
     inner_token = authenticate_with_challenge(unique_space, inner["id"], inner["private"])
@@ -549,7 +550,7 @@ def test_h6_tool_actions_are_bounded_by_the_creator(unique_space, admin, temp_bl
 
     # A tool with no blob capability can't touch blobs, even the admin's
     bare = make_keypair(tool=True)
-    set_space_state(unique_space, f"auth/tools/{bare['id']}", {"tool_id": bare["id"]}, admin_token, admin_kp)
+    set_space_state(unique_space, f"auth/tools/{bare['id']}", {"enabled": True, "tool_id": bare["id"]}, admin_token, admin_kp)
     bare_token = authenticate_with_challenge(unique_space, bare["id"], bare["private"])
     with pytest.raises(ValueError, match="permission"):
         unique_space.download_blob(bare["id"], bare_token, blob_id)
@@ -590,7 +591,7 @@ def test_h6_tool_of_removed_creator_cannot_grant(unique_space, admin):
     add_user(unique_space, admin_kp, admin_token, bob, {})
     post_topic_message(unique_space, "chat", "before", tool_token, tool)
     delete_space_state(unique_space, f"auth/users/{user['id']}", admin_token, admin_kp)
-    assert unique_space.is_member(tool["id"])  # The tool stays registered, but powerless
+    assert unique_space.is_active_member(tool["id"])  # The tool stays registered, but powerless
 
     with pytest.raises(ValueError, match="permission"):
         post_topic_message(unique_space, "chat", "after", tool_token, tool)
@@ -626,14 +627,14 @@ def test_h6_admin_made_invitation_tool_still_grants_roles(unique_space, admin):
     admin_kp, admin_token = admin
     set_space_state(unique_space, "auth/roles/user/rights/chat", CHAT_WRITE, admin_token, admin_kp)
     tool = make_keypair(tool=True)
-    set_space_state(unique_space, f"auth/tools/{tool['id']}", {"tool_id": tool["id"]}, admin_token, admin_kp)
+    set_space_state(unique_space, f"auth/tools/{tool['id']}", {"enabled": True, "tool_id": tool["id"]}, admin_token, admin_kp)
     set_space_state(unique_space, f"auth/tools/{tool['id']}/rights/add",
                     {"op": "create", "path": "state/auth/users/{any}"}, admin_token, admin_kp)
     set_space_state(unique_space, f"auth/tools/{tool['id']}/rights/role",
                     {"op": "create", "path": "state/auth/users/{any}/roles/user"}, admin_token, admin_kp)
     tool_token = authenticate_with_challenge(unique_space, tool["id"], tool["private"])
     carol = make_keypair()
-    set_space_state(unique_space, f"auth/users/{carol['id']}", {"user_id": carol["id"]}, tool_token, tool)
+    set_space_state(unique_space, f"auth/users/{carol['id']}", {"enabled": True, "user_id": carol["id"]}, tool_token, tool)
     set_space_state(unique_space, f"auth/users/{carol['id']}/roles/user",
                     {"user_id": carol["id"], "role_id": "user"}, tool_token, tool)
     assert unique_space.check_permission(carol["id"], "create", "topics/chat/messages/")
@@ -811,7 +812,7 @@ def test_l16_presigned_upload_counts_a_tools_use(presigning):
     """A presigned upload URL is a tool write: gated by expiry and use limit, and counted."""
     space, store, (admin_kp, admin_token), call = presigning
     tool = make_keypair(tool=True)
-    set_space_state(space, f"auth/tools/{tool['id']}", {"tool_id": tool["id"], "use_limit": 1}, admin_token, admin_kp)
+    set_space_state(space, f"auth/tools/{tool['id']}", {"enabled": True, "tool_id": tool["id"], "use_limit": 1}, admin_token, admin_kp)
     set_space_state(space, f"auth/tools/{tool['id']}/rights/up", BLOB_UPLOAD, admin_token, admin_kp)
     tool_token = authenticate_with_challenge(space, tool["id"], tool["private"])
     first, second = (CryptoUtils.compute_blob_id(b) for b in (b"one", b"two"))
@@ -821,7 +822,7 @@ def test_l16_presigned_upload_counts_a_tools_use(presigning):
     assert store.get_blob_metadata(second) is None
 
     expired = make_keypair(tool=True)
-    set_space_state(space, f"auth/tools/{expired['id']}", {"tool_id": expired["id"], "expires_at": 1},
+    set_space_state(space, f"auth/tools/{expired['id']}", {"enabled": True, "tool_id": expired["id"], "expires_at": 1},
                     admin_token, admin_kp)
     set_space_state(space, f"auth/tools/{expired['id']}/rights/up", BLOB_UPLOAD, admin_token, admin_kp)
     expired_token = authenticate_with_challenge(space, expired["id"], expired["private"])
@@ -879,7 +880,7 @@ def test_l15_tool_grant_counts_the_creators_roles(unique_space, admin):
     set_space_state(unique_space, f"auth/users/{alice['id']}/roles/granter",
                     {"user_id": alice["id"], "role_id": "granter"}, admin_token, admin_kp)
     alice_token = authenticate_with_challenge(unique_space, alice["id"], alice["private"])
-    set_space_state(unique_space, f"auth/tools/{tool['id']}", {"tool_id": tool["id"]}, alice_token, alice)
+    set_space_state(unique_space, f"auth/tools/{tool['id']}", {"enabled": True, "tool_id": tool["id"]}, alice_token, alice)
     set_space_state(unique_space, f"auth/tools/{tool['id']}/rights/grant", GRANT_RIGHTS, alice_token, alice)
     tool_token = authenticate_with_challenge(unique_space, tool["id"], tool["private"])
     set_space_state(unique_space, f"auth/users/{bob['id']}/rights/chat", CHAT_WRITE, tool_token, tool)
@@ -910,8 +911,8 @@ def generic_removal_seen_by_other_instance(space_a, space_b, admin_kp):
 
     # A looks at the member several times (warming any cache it has)
     for _ in range(3):
-        assert space_a.is_member(user["id"])
-        assert space_a.authz.verify_chain_of_trust(space_a.space_id, user["id"])
+        assert space_a.is_active_member(user["id"])
+        assert space_a.authz.is_active_member(space_a.space_id, user["id"])
         assert space_a.check_permission(user["id"], "create", "topics/chat/messages/")
         assert space_a.check_permission(user["id"], "read", "topics/x/messages/")
 
@@ -925,15 +926,15 @@ def generic_removal_seen_by_other_instance(space_a, space_b, admin_kp):
     set_space_state(space_b, f"auth/users/{user['id']}/rights/chat", CHAT_WRITE, admin_token_b, admin_kp)
     assert space_a.check_permission(user["id"], "create", "topics/chat/messages/")
     delete_space_state(space_b, f"auth/users/{user['id']}", admin_token_b, admin_kp)
-    assert not space_a.is_member(user["id"])
-    assert not space_a.authz.verify_chain_of_trust(space_a.space_id, user["id"])
+    assert not space_a.is_active_member(user["id"])
+    assert not space_a.authz.is_active_member(space_a.space_id, user["id"])
     assert not space_a.check_permission(user["id"], "create", "topics/chat/messages/")
     with pytest.raises(ValueError, match="Not a member"):
         authenticate_with_challenge(space_a, user["id"], user["private"])
 
     # And a removed tool can't write on A
     tool = make_keypair(tool=True)
-    set_space_state(space_b, f"auth/tools/{tool['id']}", {"tool_id": tool["id"]}, admin_token_b, admin_kp)
+    set_space_state(space_b, f"auth/tools/{tool['id']}", {"enabled": True, "tool_id": tool["id"]}, admin_token_b, admin_kp)
     set_space_state(space_b, f"auth/tools/{tool['id']}/rights/w",
                     {"op": "write", "path": "state/notes/{...}"}, admin_token_b, admin_kp)
     tool_token = authenticate_with_challenge(space_a, tool["id"], tool["private"])
@@ -960,7 +961,7 @@ def test_h8_removed_member_not_trusted_by_other_sqlite_instance(temp_db_path, un
 def limited_tool(space, admin_kp, admin_token, use_limit, rights, **extra):
     tool = make_keypair(tool=True)
     set_space_state(space, f"auth/tools/{tool['id']}",
-                    {"tool_id": tool["id"], "use_limit": use_limit, **extra}, admin_token, admin_kp)
+                    {"enabled": True, "tool_id": tool["id"], "use_limit": use_limit, **extra}, admin_token, admin_kp)
     for cap_id, cap in rights.items():
         set_space_state(space, f"auth/tools/{tool['id']}/rights/{cap_id}", cap, admin_token, admin_kp)
     return tool, authenticate_with_challenge(space, tool["id"], tool["private"])
@@ -982,11 +983,11 @@ def test_h9_unauthorized_create_does_not_reset_counter(unique_space, admin):
     token = authenticate_with_challenge(unique_space, user["id"], user["private"])
     with pytest.raises(ValueError, match="permission"):
         set_space_state(unique_space, f"auth/tools/{tool['id']}",
-                        {"tool_id": tool["id"], "use_limit": 1}, token, user)
+                        {"enabled": True, "tool_id": tool["id"], "use_limit": 1}, token, user)
     # So does the tool itself (it has no rights there)
     with pytest.raises(ValueError):
         set_space_state(unique_space, f"auth/tools/{tool['id']}",
-                        {"tool_id": tool["id"], "use_limit": 1}, tool_token, tool)
+                        {"enabled": True, "tool_id": tool["id"], "use_limit": 1}, tool_token, tool)
     assert unique_space.message_store.get_tool_usage(unique_space.space_id, tool["id"])["use_count"] == 1
     with pytest.raises(ValueError, match="exceeded use limit"):
         set_space_state(unique_space, "notes/2", {"n": 2}, tool_token, tool)
@@ -999,7 +1000,7 @@ def test_h9_recreating_a_tool_keeps_its_count(unique_space, admin):
     set_space_state(unique_space, "notes/1", {"n": 1}, tool_token, tool)
     delete_space_state(unique_space, f"auth/tools/{tool['id']}", admin_token, admin_kp)
     set_space_state(unique_space, f"auth/tools/{tool['id']}",
-                    {"tool_id": tool["id"], "use_limit": 1}, admin_token, admin_kp)
+                    {"enabled": True, "tool_id": tool["id"], "use_limit": 1}, admin_token, admin_kp)
     assert unique_space.message_store.get_tool_usage(unique_space.space_id, tool["id"])["use_count"] == 1
     with pytest.raises(ValueError, match="exceeded use limit"):
         set_space_state(unique_space, "notes/2", {"n": 2}, tool_token, tool)
@@ -1110,3 +1111,169 @@ def test_h9_expired_tool_cannot_write(unique_space, admin):
     future = int(time.time() * 1000) + 3_600_000
     tool2, tool2_token = limited_tool(unique_space, admin_kp, admin_token, 5, {"w": NOTES_WRITE}, expires_at=future)
     set_space_state(unique_space, "notes/2", {"n": 2}, tool2_token, tool2)
+
+
+# ============================================================================
+# M9: removal disables instead of deleting; only "enabled": true is active
+# ============================================================================
+
+def disable(space, path, key, member_id, token, kp, enabled=False):
+    set_space_state(space, path, {key: member_id, "enabled": enabled}, token, kp)
+
+
+NOT_ENABLED = [
+    {"enabled": False},
+    {},
+    {"enabled": "true"},
+    {"enabled": 1},
+    {"enabled": None},
+    {"enabled": [True]},
+]
+
+
+@pytest.mark.parametrize("extra", NOT_ENABLED, ids=["false", "missing", "string", "one", "null", "list"])
+def test_m9_only_enabled_true_is_active(unique_space, admin, extra):
+    """Every membership check (login, writes, rights, stream) fails closed on anything but true."""
+    admin_kp, admin_token = admin
+    user = make_keypair()
+    add_user(unique_space, admin_kp, admin_token, user, {"chat": CHAT_WRITE})
+    token = authenticate_with_challenge(unique_space, user["id"], user["private"])
+    set_space_state(unique_space, f"auth/users/{user['id']}", {"user_id": user["id"], **extra}, admin_token, admin_kp)
+
+    assert not unique_space.is_active_member(user["id"])
+    assert not unique_space._stream_member_present(user["id"])
+    assert not unique_space.check_permission(user["id"], "create", "topics/chat/messages/")
+    with pytest.raises(ValueError, match="Not a member"):
+        authenticate_with_challenge(unique_space, user["id"], user["private"])
+    with pytest.raises(ValueError):  # the still-valid JWT doesn't help
+        post_topic_message(unique_space, "chat", "hi", token, user)
+    with pytest.raises(ValueError, match="active member"):
+        set_space_state(unique_space, "notes/1", {"n": 1}, token, user)
+
+
+@pytest.mark.parametrize("data", ["bm90IGpzb24=", CryptoUtils.base64_encode_object(True)], ids=["not-json", "not-object"])
+def test_m9_registration_that_is_not_a_json_object_is_disabled(unique_space, admin, data):
+    admin_kp, admin_token = admin
+    user = make_keypair()
+    add_user(unique_space, admin_kp, admin_token, user, {})
+    insert_signed_state(unique_space, f"auth/users/{user['id']}", None, admin_kp, data=data)
+    assert not unique_space.is_active_member(user["id"])
+
+
+def test_m9_invitation_cannot_re_admit_a_disabled_user(unique_space, admin):
+    """The disabled record still exists, so re-enabling is a modify, which an invitation can't do."""
+    admin_kp, admin_token = admin
+    set_space_state(unique_space, "auth/roles/user/rights/chat", CHAT_WRITE, admin_token, admin_kp)
+    tool = make_keypair(tool=True)
+    set_space_state(unique_space, f"auth/tools/{tool['id']}", {"enabled": True, "tool_id": tool["id"]}, admin_token, admin_kp)
+    set_space_state(unique_space, f"auth/tools/{tool['id']}/rights/add",
+                    {"op": "create", "path": "state/auth/users/{any}"}, admin_token, admin_kp)
+    set_space_state(unique_space, f"auth/tools/{tool['id']}/rights/role",
+                    {"op": "create", "path": "state/auth/users/{any}/roles/user"}, admin_token, admin_kp)
+    tool_token = authenticate_with_challenge(unique_space, tool["id"], tool["private"])
+    bob = make_keypair()
+    set_space_state(unique_space, f"auth/users/{bob['id']}", {"user_id": bob["id"], "enabled": True}, tool_token, tool)
+    set_space_state(unique_space, f"auth/users/{bob['id']}/roles/user",
+                    {"user_id": bob["id"], "role_id": "user"}, tool_token, tool)
+    assert unique_space.check_permission(bob["id"], "create", "topics/chat/messages/")
+
+    disable(unique_space, f"auth/users/{bob['id']}", "user_id", bob["id"], admin_token, admin_kp)
+    assert not unique_space.is_active_member(bob["id"])
+    with pytest.raises(ValueError, match="No modify permission"):
+        disable(unique_space, f"auth/users/{bob['id']}", "user_id", bob["id"], tool_token, tool, enabled=True)
+    with pytest.raises(ValueError, match="No delete permission"):
+        delete_space_state(unique_space, f"auth/users/{bob['id']}", tool_token, tool)
+    assert not unique_space.is_active_member(bob["id"])
+    assert not unique_space.check_permission(bob["id"], "create", "topics/chat/messages/")
+
+    # The admin (who holds modify) can re-enable; the role grant comes back with them
+    disable(unique_space, f"auth/users/{bob['id']}", "user_id", bob["id"], admin_token, admin_kp, enabled=True)
+    assert unique_space.check_permission(bob["id"], "create", "topics/chat/messages/")
+
+
+def test_m9_delete_then_re_create_is_still_allowed(unique_space, admin):
+    """The accepted risk: once a registration is deleted, create rights re-create it."""
+    admin_kp, admin_token = admin
+    creator = make_keypair()
+    add_user(unique_space, admin_kp, admin_token, creator, {"add": {"op": "create", "path": "state/auth/users/{any}"}})
+    creator_token = authenticate_with_challenge(unique_space, creator["id"], creator["private"])
+    bob = make_keypair()
+    add_user(unique_space, admin_kp, admin_token, bob, {"chat": CHAT_WRITE})
+    delete_space_state(unique_space, f"auth/users/{bob['id']}", admin_token, admin_kp)
+    assert not unique_space.is_active_member(bob["id"])
+    set_space_state(unique_space, f"auth/users/{bob['id']}", {"user_id": bob["id"], "enabled": True},
+                    creator_token, creator)
+    assert unique_space.check_permission(bob["id"], "create", "topics/chat/messages/")
+
+
+def test_m9_disabled_tool_cannot_write_and_keeps_its_count(unique_space, admin):
+    admin_kp, admin_token = admin
+    tool, tool_token = limited_tool(unique_space, admin_kp, admin_token, 5, {"w": NOTES_WRITE, "d": DATA_NOTES_WRITE})
+    set_space_state(unique_space, "notes/1", {"n": 1}, tool_token, tool)
+    set_space_state(unique_space, f"auth/tools/{tool['id']}",
+                    {"tool_id": tool["id"], "use_limit": 5, "enabled": False}, admin_token, admin_kp)
+    assert not unique_space.is_active_member(tool["id"])
+    with pytest.raises(ValueError, match="active member"):
+        set_space_state(unique_space, "notes/2", {"n": 2}, tool_token, tool)
+    with pytest.raises(ValueError, match="active member"):
+        write_data(unique_space, "notes/2", {"n": 2}, tool_token, tool)
+    with pytest.raises(ValueError, match="Not a member"):
+        authenticate_with_challenge(unique_space, tool["id"], tool["private"])
+    assert unique_space.message_store.get_tool_usage(unique_space.space_id, tool["id"])["use_count"] == 1
+
+
+def test_m9_disabled_creator_makes_tool_powerless(unique_space, admin):
+    admin_kp, admin_token = admin
+    user, tool, tool_token = user_made_tool(unique_space, admin_kp, admin_token, {"chat": CHAT_WRITE})
+    post_topic_message(unique_space, "chat", "hi", tool_token, tool)
+    disable(unique_space, f"auth/users/{user['id']}", "user_id", user["id"], admin_token, admin_kp)
+    assert unique_space.authz.tool_creator(unique_space.space_id, tool["id"]) is None
+    assert unique_space.is_active_member(tool["id"])  # registered and enabled, but powerless
+    assert not unique_space.check_permission(tool["id"], "create", "topics/chat/messages/")
+    with pytest.raises(ValueError):
+        post_topic_message(unique_space, "chat", "hi", tool_token, tool)
+
+
+def test_m9_registration_signed_by_a_disabled_member_is_not_trusted(unique_space, admin):
+    """The chain-of-trust walk requires the signer to have been active, not just registered."""
+    admin_kp, admin_token = admin
+    alice = make_keypair()
+    add_user(unique_space, admin_kp, admin_token, alice, {"add": {"op": "create", "path": "state/auth/users/{any}"}})
+    alice_token = authenticate_with_challenge(unique_space, alice["id"], alice["private"])
+    carol = make_keypair()
+    set_space_state(unique_space, f"auth/users/{carol['id']}", {"user_id": carol["id"], "enabled": True},
+                    alice_token, alice)
+    disable(unique_space, f"auth/users/{alice['id']}", "user_id", alice["id"], admin_token, admin_kp)
+
+    # Rejected on write...
+    dan = make_keypair()
+    with pytest.raises(ValueError, match="active member"):
+        set_space_state(unique_space, f"auth/users/{dan['id']}", {"user_id": dan["id"], "enabled": True},
+                        alice_token, alice)
+    # ...and untrusted if inserted into the database anyway
+    insert_signed_state(unique_space, f"auth/users/{dan['id']}", {"user_id": dan["id"], "enabled": True}, alice)
+    assert not unique_space.is_active_member(dan["id"])
+    # No cascade: carol, added while alice was active, stays
+    assert unique_space.is_active_member(carol["id"])
+
+
+def test_m9_disable_seen_by_other_instance(temp_db_path, unique_admin_keypair):
+    space_a, space_b = two_instances(
+        unique_admin_keypair["space_id"],
+        [SqliteMessageStore(temp_db_path), SqliteMessageStore(temp_db_path)],
+        [SqliteDataStore(temp_db_path + ".a"), SqliteDataStore(temp_db_path + ".b")],
+    )
+    generic_disable_seen_by_other_instance(space_a, space_b, unique_admin_keypair)
+
+
+def generic_disable_seen_by_other_instance(space_a, space_b, admin_kp):
+    """Instance B disables a member; instance A must see it at once (as for removal, H8)."""
+    admin_token_b = authenticate_with_challenge(space_b, admin_kp["user_id"], admin_kp["private"])
+    user = make_keypair()
+    add_user(space_b, admin_kp, admin_token_b, user, {"chat": CHAT_WRITE})
+    assert space_a.is_active_member(user["id"])
+    disable(space_b, f"auth/users/{user['id']}", "user_id", user["id"], admin_token_b, admin_kp)
+    assert not space_a.is_active_member(user["id"])
+    assert not space_a.check_permission(user["id"], "create", "topics/chat/messages/")
+    with pytest.raises(ValueError, match="Not a member"):
+        authenticate_with_challenge(space_a, user["id"], user["private"])

@@ -150,7 +150,7 @@ def test_post_message_updates_state(unique_space, message_store, state_store, un
     admin_token = authenticate_with_challenge(unique_space, admin_id, admin_private)
 
     path = f"auth/users/{user_id}"
-    user_data = {"user_id": user_id, "name": "Test User"}
+    user_data = {"enabled": True, "user_id": user_id, "name": "Test User"}
     user_data_b64 = CryptoUtils.base64_encode_object(user_data)
 
     set_space_state(
@@ -190,7 +190,7 @@ def test_post_message_unauthorized_state_modification(unique_space, message_stor
     set_space_state(
         unique_space,
         f"auth/users/{user_id}",
-        {"user_id": user_id},
+        {"enabled": True, "user_id": user_id},
         admin_token,
         unique_admin_keypair
     )
@@ -256,7 +256,7 @@ def test_post_message_privilege_escalation_blocked(unique_space, message_store, 
     set_space_state(
         unique_space,
         f"auth/users/{user_id}",
-        {"user_id": user_id},
+        {"enabled": True, "user_id": user_id},
         admin_token,
         unique_admin_keypair
     )

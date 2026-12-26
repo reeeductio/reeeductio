@@ -1068,10 +1068,12 @@ class Space:
 
     def add_user(self, user_id: str, description: str | None = None) -> MessageCreated:
         """
-        Add a user entry in the space.
+        Add a user entry in the space, enabled.
 
-        Users are stored at auth/users/{user_id} and can have capabilities
-        granted to them via grant_capability_to_user().
+        Users are stored at auth/users/{user_id} with "enabled": true, and can
+        have capabilities granted to them via grant_capability_to_user().
+        Calling this for a user who was disabled (see remove_user) re-enables
+        them; that is a modify, so it needs modify rights on the entry.
 
         Args:
             user_id: Typed user identifier (U_...)
@@ -1085,6 +1087,7 @@ class Space:
         """
         user_data = {
             "user_id": user_id,
+            "enabled": True,
         }
         if description:
             user_data["description"] = description
@@ -1096,10 +1099,10 @@ class Space:
 
     def create_tool(self, tool_id: str, description: str | None = None) -> MessageCreated:
         """
-        Create a tool entry in the space.
+        Create a tool entry in the space, enabled.
 
-        Tools are stored at auth/tools/{tool_id} and can have capabilities
-        granted to them via grant_capability_to_tool().
+        Tools are stored at auth/tools/{tool_id} with "enabled": true, and can
+        have capabilities granted to them via grant_capability_to_tool().
 
         Args:
             tool_id: Typed tool identifier (T_...)
@@ -1113,6 +1116,7 @@ class Space:
         """
         tool_data = {
             "tool_id": tool_id,
+            "enabled": True,
         }
         if description:
             tool_data["description"] = description
@@ -1121,6 +1125,63 @@ class Space:
             f"auth/tools/{tool_id}",
             json.dumps(tool_data),
         )
+
+    def remove_user(self, user_id: str, purge: bool = False) -> MessageCreated:
+        """
+        Remove a user from the space by disabling them.
+
+        Writes {"user_id": ..., "enabled": false} at auth/users/{user_id}
+        instead of deleting the entry (AUDIT_2026_11 M9). A disabled user can't
+        log in, write, or use their rights, and because the entry still
+        exists, bringing them back is a modify: an invitation tool (which can
+        only create users) can't re-admit them. To re-enable a user, call
+        add_user() again, which needs modify rights on auth/users/{user_id}.
+
+        Without purge, the user's rights and role grants stay in place (inert
+        while they're disabled) and come back if they're re-enabled.
+
+        Args:
+            user_id: Typed user identifier (U_...)
+            purge: Also delete the user's auth/users/{user_id}/rights/... and
+                .../roles/... entries. The user is disabled first, so they are
+                never active with their rights in place.
+
+        Returns:
+            MessageCreated for the write that disabled the user
+        """
+        return self._remove_member("users", user_id, purge)
+
+    def remove_tool(self, tool_id: str, purge: bool = False) -> MessageCreated:
+        """
+        Remove a tool from the space by disabling it.
+
+        Like remove_user(): writes {"tool_id": ..., "enabled": false} at
+        auth/tools/{tool_id} instead of deleting it (AUDIT_2026_11 M9), so the
+        tool can't act and can't be re-created with create rights alone.
+
+        Args:
+            tool_id: Typed tool identifier (T_...)
+            purge: Also delete the tool's auth/tools/{tool_id}/rights/...
+                entries, after disabling it.
+
+        Returns:
+            MessageCreated for the write that disabled the tool
+        """
+        return self._remove_member("tools", tool_id, purge)
+
+    def _remove_member(self, kind: str, member_id: str, purge: bool) -> MessageCreated:
+        """Disable auth/{kind}/{member_id}, then (if purge) delete its rights and role grants."""
+        key = "user_id" if kind == "users" else "tool_id"
+        disabled = self.set_plaintext_state(
+            f"auth/{kind}/{member_id}",
+            json.dumps({key: member_id, "enabled": False}),
+        )
+        if purge:
+            view = (self.sync_state()).view()
+            for prefix in (f"auth/{kind}/{member_id}/rights/", f"auth/{kind}/{member_id}/roles/"):
+                for entry in view.list(prefix):
+                    self.set_plaintext_state(entry.type, "")
+        return disabled
 
     def grant_capability_to_role(
         self,
@@ -1626,7 +1687,7 @@ class AdminClient:
         )
 
         # Perform admin operations using standard state API
-        space.set_plaintext_state(f"auth/users/{new_user_id}", user_data)
+        space.add_user(new_user_id)
 
     Attributes:
         keypair: Ed25519 key pair for authentication and signing
@@ -3009,10 +3070,12 @@ class AsyncSpace:
 
     async def add_user(self, user_id: str, description: str | None = None) -> MessageCreated:
         """
-        Add a user entry in the space.
+        Add a user entry in the space, enabled.
 
-        Users are stored at auth/users/{user_id} and can have capabilities
-        granted to them via grant_capability_to_user().
+        Users are stored at auth/users/{user_id} with "enabled": true, and can
+        have capabilities granted to them via grant_capability_to_user().
+        Calling this for a user who was disabled (see remove_user) re-enables
+        them; that is a modify, so it needs modify rights on the entry.
 
         Args:
             user_id: Typed user identifier (U_...)
@@ -3026,6 +3089,7 @@ class AsyncSpace:
         """
         user_data = {
             "user_id": user_id,
+            "enabled": True,
         }
         if description:
             user_data["description"] = description
@@ -3037,10 +3101,10 @@ class AsyncSpace:
 
     async def create_tool(self, tool_id: str, description: str | None = None) -> MessageCreated:
         """
-        Create a tool entry in the space.
+        Create a tool entry in the space, enabled.
 
-        Tools are stored at auth/tools/{tool_id} and can have capabilities
-        granted to them via grant_capability_to_tool().
+        Tools are stored at auth/tools/{tool_id} with "enabled": true, and can
+        have capabilities granted to them via grant_capability_to_tool().
 
         Args:
             tool_id: Typed tool identifier (T_...)
@@ -3054,6 +3118,7 @@ class AsyncSpace:
         """
         tool_data = {
             "tool_id": tool_id,
+            "enabled": True,
         }
         if description:
             tool_data["description"] = description
@@ -3062,6 +3127,63 @@ class AsyncSpace:
             f"auth/tools/{tool_id}",
             json.dumps(tool_data),
         )
+
+    async def remove_user(self, user_id: str, purge: bool = False) -> MessageCreated:
+        """
+        Remove a user from the space by disabling them.
+
+        Writes {"user_id": ..., "enabled": false} at auth/users/{user_id}
+        instead of deleting the entry (AUDIT_2026_11 M9). A disabled user can't
+        log in, write, or use their rights, and because the entry still
+        exists, bringing them back is a modify: an invitation tool (which can
+        only create users) can't re-admit them. To re-enable a user, call
+        add_user() again, which needs modify rights on auth/users/{user_id}.
+
+        Without purge, the user's rights and role grants stay in place (inert
+        while they're disabled) and come back if they're re-enabled.
+
+        Args:
+            user_id: Typed user identifier (U_...)
+            purge: Also delete the user's auth/users/{user_id}/rights/... and
+                .../roles/... entries. The user is disabled first, so they are
+                never active with their rights in place.
+
+        Returns:
+            MessageCreated for the write that disabled the user
+        """
+        return await self._remove_member("users", user_id, purge)
+
+    async def remove_tool(self, tool_id: str, purge: bool = False) -> MessageCreated:
+        """
+        Remove a tool from the space by disabling it.
+
+        Like remove_user(): writes {"tool_id": ..., "enabled": false} at
+        auth/tools/{tool_id} instead of deleting it (AUDIT_2026_11 M9), so the
+        tool can't act and can't be re-created with create rights alone.
+
+        Args:
+            tool_id: Typed tool identifier (T_...)
+            purge: Also delete the tool's auth/tools/{tool_id}/rights/...
+                entries, after disabling it.
+
+        Returns:
+            MessageCreated for the write that disabled the tool
+        """
+        return await self._remove_member("tools", tool_id, purge)
+
+    async def _remove_member(self, kind: str, member_id: str, purge: bool) -> MessageCreated:
+        """Disable auth/{kind}/{member_id}, then (if purge) delete its rights and role grants."""
+        key = "user_id" if kind == "users" else "tool_id"
+        disabled = await self.set_plaintext_state(
+            f"auth/{kind}/{member_id}",
+            json.dumps({key: member_id, "enabled": False}),
+        )
+        if purge:
+            view = (await self.sync_state()).view()
+            for prefix in (f"auth/{kind}/{member_id}/rights/", f"auth/{kind}/{member_id}/roles/"):
+                for entry in view.list(prefix):
+                    await self.set_plaintext_state(entry.type, "")
+        return disabled
 
     async def grant_capability_to_role(
         self,

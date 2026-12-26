@@ -34,7 +34,7 @@ None of these were caught by tests, because the tests checked the rules one step
 
 Two definitions, applied by the backend and both clients alike:
 
-- **Valid registration.** A tool `T`'s registration (the current `auth/tools/{T}`) is valid only if its sender is an active user: a `U…` ID that is currently registered and trusted (the owner signs as its `U…` ID). `creator(T)` is that sender. A write that would set a registration from any other sender is rejected; one that is present anyway (inserted into storage) is treated as invalid. If the registration is invalid, `T` has no rights.
+- **Valid registration.** A tool `T`'s registration (the current `auth/tools/{T}`) is valid only if its sender is an active user: a `U…` ID that is currently registered, enabled (`"enabled": true`, AUDIT_2026_11 M9) and trusted (the owner signs as its `U…` ID). `creator(T)` is that sender. A write that would set a registration from any other sender is rejected; one that is present anyway (inserted into storage) is treated as invalid. If the registration is invalid, `T` has no rights.
 - **Effective rights.** For every permission check `T` makes (state, topics, data, blobs, the stream), `E(T, t) = R(T, t) ∩ R(creator(T), t)`, intersected on concrete pairs: `T`'s own capabilities resolved against `T` (`{self}` is `T`), and the creator's resolved against the creator (on whose behalf `T` acts). `E(T, t) = ∅` without a valid registration.
 
 Because the creator is always a user, the model is flat: no chains of tools, so no recursion and no cycles. No other rule is needed for tools (for example, no ban on tools writing tool rights), since every property below follows from `E(T) ⊆ R(creator(T))`.
@@ -81,7 +81,7 @@ P1 at every step, together with correct loading of capabilities, should imply P2
   - A role grant of `r` by a user: the superset check puts `r`'s capabilities within `R(p, t) ⊆ U`.
   - Any grant by a tool `T`: P1 runs the user check against `creator(T)`, so what is granted is within `R(creator(T), t) ⊆ U`.
   - A change to a tool's own rights `R(T)`, by anyone: it can't raise `E(T)` above `R(creator(T), t) ⊆ U`.
-  - Member creation adds a principal with no rights; a tool registration is valid only from a user, so a new tool's `E` is bounded by that user. Deletions and revocations only shrink rights, and shrink the creator's tools' rights with them.
+  - Member creation adds a principal with no rights, *if* nothing is left under its `rights/` and `roles/` from an earlier registration (see decision 5); a tool registration is valid only from a user, so a new tool's `E` is bounded by that user. Deletions, revocations and disabling only shrink rights, and shrink the creator's tools' rights with them.
 
   So every principal's rights stay within `U` at `t + 1`. P2 for tools then follows from P2 for users and `E(T) ⊆ R(creator(T))`.
 
@@ -95,6 +95,7 @@ Writing P2 down makes several current behaviours explicit. Each needs a delibera
 2. **Revocation cascades for tools, not for users.** A tool's rights are recomputed from its creator's current rights at every check (`E(T)`), so a tool loses a right the moment its creator does, and everything when its creator is removed. Users' grants don't cascade (decision 1): users are principals in their own right, while a tool is a delegation of its creator's authority and can never be worth more than its creator. Two alternatives were dropped: bounding only a tool's grants by its creator (the interim H6 fix), which left the tool's other actions unbounded and needed a recomputed chain of creators with cycle checks; and a roles-only design checked once at delegation, which was static and didn't cascade.
 3. **Role expiry.** It is judged at the time of the write. P2 uses `R(p, t)` with expiry applied, so a write made after expiry gives nothing.
 4. **Meta-rights.** A right to write under `state/auth/…` is itself a right to change rights. P2 treats it like any other concrete pair, so holding `create state/auth/users/{any}/rights/{...}` lets you grant only what you hold, not everything. The model must include `auth/` paths in the path universe, or this case disappears.
+5. **Dormant rights (M9).** A disabled member keeps their rights and role grants in the state; they are inert (`R(p, t) = ∅` while disabled) and come back if the member is re-enabled. Re-enabling is a `modify` of `auth/users/{id}` (or `auth/tools/{id}`), and re-creating a *deleted* registration is a `create` (the accepted risk). Either revives rights that need not be within `U`, so `modify` (and, after a delete, `create`) on registrations is a meta-right that P2 must model: the enabled bit and deleted-vs-disabled belong in the state, and the step case must treat a re-enable or re-create as granting the dormant rights. Today the system relies on who holds these rights (invitations hold only `create`, and the SDK disables rather than deletes), and `purge` removes dormant rights for good.
 
 ## 2. Background
 

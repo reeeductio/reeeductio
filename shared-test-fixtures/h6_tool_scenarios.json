@@ -3,8 +3,8 @@
   "format": {
     "principals": "name -> 'user' | 'tool'. 'owner' (the space admin, signing as its U id) always exists. '<name>' anywhere in a string is replaced by that principal's id.",
     "steps": {
-      "user": "the owner registers user 'name' and writes its 'rights' ({cap_id: capability}); every write must be accepted",
-      "tool": "'by' registers tool 'name' and writes its 'rights'; every write must be accepted",
+      "user": "the owner registers user 'name' (enabled) and writes its 'rights' ({cap_id: capability}); every write must be accepted",
+      "tool": "'by' registers tool 'name' (enabled) and writes its 'rights'; every write must be accepted",
       "state": "'by' writes 'value' (JSON) at state 'path'; 'expect' is 'accept' or 'reject'",
       "delete": "'by' deletes state 'path' (empty data); 'expect' as above",
       "insert": "a correctly signed state message from 'by' that skips every authorization check, as if inserted straight into the database (the backend appends it to the store; clients add it to the state they check against)",
@@ -80,7 +80,8 @@
           "by": "t1",
           "path": "auth/tools/<t2>",
           "value": {
-            "tool_id": "<t2>"
+            "tool_id": "<t2>",
+            "enabled": true
           },
           "expect": "reject"
         },
@@ -89,7 +90,8 @@
           "by": "t1",
           "path": "auth/tools/<t2>",
           "value": {
-            "tool_id": "<t2>"
+            "tool_id": "<t2>",
+            "enabled": true
           }
         },
         {
@@ -178,7 +180,8 @@
           "by": "t1",
           "path": "auth/tools/<t3>",
           "value": {
-            "tool_id": "<t3>"
+            "tool_id": "<t3>",
+            "enabled": true
           },
           "expect": "reject"
         },
@@ -193,7 +196,8 @@
           "by": "t1",
           "path": "auth/tools/<t1>",
           "value": {
-            "tool_id": "<t1>"
+            "tool_id": "<t1>",
+            "enabled": true
           },
           "expect": "reject"
         },
@@ -1139,7 +1143,8 @@
           "by": "inv",
           "path": "auth/users/<carol>",
           "value": {
-            "user_id": "<carol>"
+            "user_id": "<carol>",
+            "enabled": true
           },
           "expect": "accept"
         },
@@ -1251,7 +1256,8 @@
           "by": "inv",
           "path": "auth/users/<carol>",
           "value": {
-            "user_id": "<carol>"
+            "user_id": "<carol>",
+            "enabled": true
           },
           "expect": "accept"
         },
@@ -1283,7 +1289,8 @@
           "by": "inv",
           "path": "auth/users/<erin>",
           "value": {
-            "user_id": "<erin>"
+            "user_id": "<erin>",
+            "enabled": true
           },
           "expect": "accept"
         },
@@ -1359,7 +1366,8 @@
           "by": "inv",
           "path": "auth/users/<carol>",
           "value": {
-            "user_id": "<carol>"
+            "user_id": "<carol>",
+            "enabled": true
           },
           "expect": "accept"
         },
@@ -1759,7 +1767,8 @@
           "by": "inv",
           "path": "auth/users/<carol>",
           "value": {
-            "user_id": "<carol>"
+            "user_id": "<carol>",
+            "enabled": true
           },
           "expect": "accept"
         },

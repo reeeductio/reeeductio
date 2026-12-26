@@ -103,16 +103,17 @@ reeeductio-admin user add <USER_ID> \
 `USER_ID` is a 44-character identifier starting with `U`.
 
 #### `user remove`
-Revoke a user's access to the space.
+Revoke a user's access to the space. The user is disabled (`"enabled": false`), not deleted, so only someone with `modify` rights can re-enable it; an invitation can't re-create it. `--purge` also deletes the user's rights and role grants, after disabling it.
 
 ```bash
 reeeductio-admin user remove <USER_ID> \
   --space-key <HEX> \
-  --symmetric-root <HEX>
+  --symmetric-root <HEX> \
+  [--purge]
 ```
 
 #### `user list`
-List all currently authorized users in the space.
+List all currently authorized (enabled) users in the space.
 
 ```bash
 reeeductio-admin user list \
@@ -173,16 +174,17 @@ reeeductio-admin tool add <TOOL_ID> \
 `TOOL_ID` is a 44-character identifier starting with `T`.
 
 #### `tool remove`
-Revoke a tool's access to the space.
+Revoke a tool's access to the space. The tool is disabled (`"enabled": false`), not deleted, so only someone with `modify` rights can re-enable it; an invitation can't re-create it. `--purge` also deletes the tool's rights, after disabling it.
 
 ```bash
 reeeductio-admin tool remove <TOOL_ID> \
   --space-key <HEX> \
-  --symmetric-root <HEX>
+  --symmetric-root <HEX> \
+  [--purge]
 ```
 
 #### `tool list`
-List all currently authorized tools in the space.
+List all currently authorized (enabled) tools in the space.
 
 ```bash
 reeeductio-admin tool list \

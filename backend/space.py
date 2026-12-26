@@ -222,8 +222,8 @@ class Space:
         if not signatures.verify(signing_input, signature_bytes, user_pubkey_bytes):
             raise ValueError("Invalid signature")
 
-        # Check if user is a member of this space
-        if not self.is_member(member_id):
+        # Only an active member may log in (registered and enabled, M9)
+        if not self.is_active_member(member_id):
             raise ValueError("Not a member of this space")
 
         # Clean up challenge
@@ -414,19 +414,12 @@ class Space:
         if self.authz.invalid_tool_registration(signed_by, path, data):
             raise ValueError("Tool registrations must be sent by a user")
 
-        # CRITICAL SECURITY: Verify chain of trust for the signer
-        # This prevents database tampering attacks where an adversary inserts
-        # a new public key directly into the database
-        # Exception: When creating new users/tools, we verify the chain in the
-        # specific validation methods below, not here (chicken-and-egg problem)
-        is_member_creation = (
-            (path.startswith("auth/users/") and path.count('/') == 2) or
-            (path.startswith("auth/tools/") and path.count('/') == 2)
-        )
-        if not is_member_creation:
-            # For all other writes, signer must have valid chain of trust
-            if not self.authz.verify_chain_of_trust(self.space_id, signed_by):
-                raise ValueError(f"Signer {signed_by} has invalid chain of trust")
+        # CRITICAL SECURITY: the signer must be an active member (registered,
+        # enabled, with a chain of trust back to the admin), for member
+        # creation and every other write alike. This also stops database
+        # tampering where an adversary inserts a key directly into the database.
+        if not self.is_active_member(signed_by):
+            raise ValueError(f"Signer {signed_by} isn't an active member")
 
         # For capability paths, validate capability structure. A delete (empty
         # data) revokes a grant rather than making one, so it needs only
@@ -478,14 +471,6 @@ class Space:
                 raise ValueError("Invalid role grant or privilege escalation")
         else:
             print("State operation is not role grant")
-
-        # For user/tool creation, verify the creator has valid chain of trust
-        # The new user/tool won't have a chain yet (we're creating it), but the
-        # creator must have a valid chain
-        if is_member_creation:
-            # Verify the creator (signed_by) has valid chain of trust
-            if not self.authz.verify_chain_of_trust(self.space_id, signed_by):
-                raise ValueError(f"Creator {signed_by} has invalid chain of trust - cannot create new members")
 
 
     async def set_state(
@@ -587,7 +572,7 @@ class Space:
             if prev_msg is not None and prev_msg["server_timestamp"] >= server_timestamp:
                 server_timestamp = prev_msg["server_timestamp"] + 1
 
-        # A tool must be registered, unexpired and under its use limit. The
+        # A tool must be an active member, unexpired and under its use limit. The
         # use itself is counted atomically just before the write (below).
         use_limit = self._tool_write_gate(sender, server_timestamp)
 
@@ -667,9 +652,12 @@ class Space:
             # is committed, and only if it has none (never reset). (H9)
             if operation == "create" and self.authz.is_tool_definition_path(msg_type):
                 self._initialize_tool_usage(msg_type, data)
-            # A removed member's or tool's open sockets are closed (H7)
-            if operation == "delete" and self._is_registration_path(msg_type):
-                await self.close_member_websockets(msg_type.split("/")[2])
+            # A disabled or removed member's or tool's open sockets are
+            # closed (H7, M9)
+            if self._is_registration_path(msg_type):
+                member_id = msg_type.split("/")[2]
+                if not self._stream_member_present(member_id):
+                    await self.close_member_websockets(member_id)
 
         # Broadcast to WebSocket subscribers
         message_dict = {
@@ -831,7 +819,7 @@ class Space:
         # Get current timestamp (before db operations)
         server_timestamp = int(time.time() * 1000)
 
-        # Tools: registered, unexpired, under their use limit (counted below)
+        # Tools: active, unexpired, under their use limit (counted below)
         use_limit = self._tool_write_gate(member["id"], server_timestamp)
 
         CLOCK_SKEW_THRESHOLD = 60_000 # 60 seconds
@@ -954,30 +942,16 @@ class Space:
         """Check if path is a capability path"""
         return self.authz.is_capability_path(path)
 
-    def is_member(self, member_id: str) -> bool:
+    def is_active_member(self, member_id: str) -> bool:
         """
-        Check if user or tool is a member of this space.
+        Whether a user or tool is an active member of this space: the space
+        owner, or registered with "enabled": true by a signer who was active
+        at the time (AuthorizationEngine.is_active_member, AUDIT_2026_11 M9).
 
-        Args:
-            user_id: User ID (U_*) or Tool ID (T_*)
-
-        Returns:
-            True if identifier is the space owner, a member, or a registered tool
+        The one membership check: login, writes, blobs and the WebSocket
+        stream all use it.
         """
-        # Space creator is always a member
-        member_public_key = extract_public_key(member_id)
-        space_public_key = extract_public_key(self.space_id)
-        if member_public_key == space_public_key:
-            return True
-
-        # Check if it's a tool
-        if member_id.startswith('T'):
-            tool = self.state_store.get_state(self.space_id, f"auth/tools/{member_id}")
-            return tool is not None
-
-        # Check if it's a regular user
-        user = self.state_store.get_state(self.space_id, f"auth/users/{member_id}")
-        return user is not None
+        return self.authz.is_active_member(self.space_id, member_id)
 
     def is_space_admin(self, user_id: str) -> bool:
         """
@@ -1006,7 +980,7 @@ class Space:
         Called for every write: message posts (any topic, state included),
         data writes and deletes, and blob uploads. Users aren't limited.
 
-        A tool must be registered, its expires_at (if set) must not have
+        A tool must be an active member, its expires_at (if set) must not have
         passed, and it must be below its use_limit (if set). The use limit is
         checked here only to fail early; the use is counted atomically by
         _reserve_tool_use just before the write, which is what enforces it.
@@ -1019,16 +993,16 @@ class Space:
             The tool's use_limit, or None if it has none (or isn't a tool)
 
         Raises:
-            ValueError: Tool not registered, expired, malformed definition,
+            ValueError: Tool not active, expired, malformed definition,
                 or use limit already reached
         """
         if not member_id.startswith('T'):
             return None
 
         tool_id = member_id
+        if not self.is_active_member(tool_id):
+            raise ValueError(f"Tool {tool_id} isn't an active member of this space")
         tool_data = self.state_store.get_state(self.space_id, f"auth/tools/{tool_id}")
-        if not tool_data:
-            raise ValueError(f"Tool {tool_id} not found in space")
 
         try:
             tool_def = json.loads(base64.b64decode(tool_data['data']))
@@ -1108,7 +1082,7 @@ class Space:
         """
         self.verify_jwt(token)
 
-        if not self.is_member(member_id):
+        if not self.is_active_member(member_id):
             raise ValueError("Not a member of this space")
 
         if operation != "create" and not blob_metadata.has_reference(self.space_id):
@@ -1168,7 +1142,7 @@ class Space:
         if not self.blob_store:
             raise ValueError("Blob store not configured for this space")
 
-        # Tools: registered, unexpired, under their use limit (counted below)
+        # Tools: active, unexpired, under their use limit (counted below)
         use_limit = self._tool_write_gate(user_id, int(time.time() * 1000))
 
         # Authorize upload
@@ -1653,13 +1627,13 @@ class Space:
         The socket only receives the messages member_id may read (see
         broadcast_message). Membership is checked when it connects, at every
         keep-alive, and at every broadcast, and the socket is closed as soon as
-        member_id is found to be removed.
+        member_id is found to be disabled or removed.
 
         Args:
             websocket: The WebSocket connection to handle
             member_id: The authenticated user or tool
         """
-        # A removed member's JWT stays valid until it expires; check now
+        # A disabled or removed member's JWT stays valid until it expires; check now
         if not self._stream_member_present(member_id):
             await websocket.close(code=1008, reason="Not a member of this space")
             return
@@ -1713,15 +1687,15 @@ class Space:
             pass
 
     async def close_member_websockets(self, member_id: str) -> None:
-        """Close every open socket of a member or tool (called on removal)"""
+        """Close every open socket of a member or tool (called when it is disabled or removed)"""
         for websocket, owner in list(self.websockets.items()):
             if owner == member_id:
                 await self._close_websocket(websocket)
 
     def _stream_member_present(self, member_id: str) -> bool:
-        """Whether member_id is still a member (fresh read: no stale cache)"""
+        """Whether member_id is still an active member (fresh read: no stale cache)"""
         try:
-            return self.is_member(member_id)
+            return self.is_active_member(member_id)
         except Exception:
             return False
 
@@ -1743,14 +1717,14 @@ class Space:
     def _stream_allowed(self, member_id: str, topic_id: str, now: int) -> Optional[bool]:
         """
         Whether a member's socket gets a message on topic_id: True or False,
-        or None if the member has been removed (close the socket).
+        or None if the member has been disabled or removed (close the socket).
 
         The same rules as the REST API:
         - every topic but state: check_permission(member, "read",
           "topics/{topic}/messages/"), as GET /topics/{topic}/messages does;
         - state: any member, as GET /topics/state/messages allows any valid
           JWT for the space. The stream is stricter in one way: the member
-          must still be registered (see L2).
+          must still be active (see L2).
 
         Cached per (member, topic) until the state head moves or, for a
         decision that depends on a role grant with an expiry, until the
@@ -1788,7 +1762,7 @@ class Space:
         Each socket is checked with the same read rule the REST API applies
         to that topic (see _stream_allowed), against current state, so a
         revoked right or an expired role stops delivery from the next
-        broadcast on. Sockets of members found to be removed are closed.
+        broadcast on. Sockets of members found to be disabled or removed are closed.
         """
         if not self.websockets:
             return

@@ -27,7 +27,7 @@ def test_space_admin_always_valid(authz, admin_keypair):
     admin_id = admin_keypair['user_id']
 
     # Admin is the root of trust - always valid
-    assert authz.verify_chain_of_trust(space_id, admin_id)
+    assert authz.is_active_member(space_id, admin_id)
 
 
 def test_user_created_by_admin_valid(unique_space, unique_admin_keypair, user_keypair):
@@ -40,7 +40,7 @@ def test_user_created_by_admin_valid(unique_space, unique_admin_keypair, user_ke
     admin_token = authenticate_with_challenge(unique_space, admin_id, admin_private)
 
     # Admin creates a user
-    user_info = {"user_id": user_id}
+    user_info = {"enabled": True, "user_id": user_id}
     set_space_state(
         space=unique_space,
         path=f"auth/users/{user_id}",
@@ -50,7 +50,7 @@ def test_user_created_by_admin_valid(unique_space, unique_admin_keypair, user_ke
     )
 
     # User has valid chain: user -> admin (root)
-    assert unique_space.authz.verify_chain_of_trust(space_id, user_id)
+    assert unique_space.authz.is_active_member(space_id, user_id)
 
 
 def test_user_created_by_user_valid(unique_space, unique_admin_keypair, user_keypair):
@@ -71,7 +71,7 @@ def test_user_created_by_user_valid(unique_space, unique_admin_keypair, user_key
     admin_token = authenticate_with_challenge(unique_space, admin_id, admin_private)
 
     # Admin creates first user
-    user_info = {"user_id": user_id}
+    user_info = {"enabled": True, "user_id": user_id}
     set_space_state(
         space=unique_space,
         path=f"auth/users/{user_id}",
@@ -95,7 +95,7 @@ def test_user_created_by_user_valid(unique_space, unique_admin_keypair, user_key
     user_token = authenticate_with_challenge(unique_space, user_id, user_private)
 
     # First user creates second user
-    user2_info = {"user_id": user2_id}
+    user2_info = {"enabled": True, "user_id": user2_id}
     set_space_state(
         space=unique_space,
         path=f"auth/users/{user2_id}",
@@ -105,7 +105,7 @@ def test_user_created_by_user_valid(unique_space, unique_admin_keypair, user_key
     )
 
     # Second user has valid chain: user2 -> user1 -> admin (root)
-    assert unique_space.authz.verify_chain_of_trust(space_id, user2_id)
+    assert unique_space.authz.is_active_member(space_id, user2_id)
 
 
 def test_tool_created_by_admin_valid(unique_space, unique_admin_keypair):
@@ -124,7 +124,7 @@ def test_tool_created_by_admin_valid(unique_space, unique_admin_keypair):
     admin_token = authenticate_with_challenge(unique_space, admin_id, admin_private)
 
     # Admin creates tool
-    tool_info = {"tool_id": tool_id, "use_limit": 100}
+    tool_info = {"enabled": True, "tool_id": tool_id, "use_limit": 100}
     set_space_state(
         space=unique_space,
         path=f"auth/tools/{tool_id}",
@@ -134,7 +134,7 @@ def test_tool_created_by_admin_valid(unique_space, unique_admin_keypair):
     )
 
     # Tool has valid chain: tool -> admin (root)
-    assert unique_space.authz.verify_chain_of_trust(space_id, tool_id)
+    assert unique_space.authz.is_active_member(space_id, tool_id)
 
 
 def test_unauthorized_user_insertion_rejected(unique_space, unique_admin_keypair):
@@ -159,7 +159,7 @@ def test_unauthorized_user_insertion_rejected(unique_space, unique_admin_keypair
     crypto = CryptoUtils()
 
     # Attacker creates their own user entry
-    attacker_info = {"user_id": attacker_id}
+    attacker_info = {"enabled": True, "user_id": attacker_id}
     data = crypto.base64_encode_object(attacker_info)
     path = f"auth/users/{attacker_id}"
 
@@ -197,7 +197,7 @@ def test_unauthorized_user_insertion_rejected(unique_space, unique_admin_keypair
     )
 
     # Attacker's chain is invalid: attacker -> attacker (circular, not admin)
-    assert not unique_space.authz.verify_chain_of_trust(space_id, attacker_id)
+    assert not unique_space.authz.is_active_member(space_id, attacker_id)
 
 
 def test_capabilities_rejected_for_untrusted_user(unique_space, unique_admin_keypair):
@@ -247,7 +247,7 @@ def test_capabilities_rejected_for_untrusted_user(unique_space, unique_admin_key
         prev_hash = message_hash
 
     # Attacker inserts themselves into database
-    insert_attacker_message(f"auth/users/{attacker_id}", {"user_id": attacker_id})
+    insert_attacker_message(f"auth/users/{attacker_id}", {"enabled": True, "user_id": attacker_id})
 
     # Attacker grants themselves god-mode capability
     insert_attacker_message(f"auth/users/{attacker_id}/rights/god_mode", {"op": "write", "path": "{...}"})
@@ -305,7 +305,7 @@ def test_tool_capabilities_rejected_for_untrusted_tool(unique_space, unique_admi
         prev_hash = message_hash
 
     # Attacker inserts tool into database
-    insert_attacker_message(f"auth/tools/{attacker_tool_id}", {"tool_id": attacker_tool_id})
+    insert_attacker_message(f"auth/tools/{attacker_tool_id}", {"enabled": True, "tool_id": attacker_tool_id})
 
     # Attacker grants tool a capability
     insert_attacker_message(f"auth/tools/{attacker_tool_id}/rights/evil", {"op": "write", "path": "{...}"})
@@ -329,17 +329,17 @@ def test_registration_trust_is_cached_by_message(unique_space, unique_admin_keyp
     set_space_state(
         space=unique_space,
         path=f"auth/users/{user_id}",
-        contents={"user_id": user_id},
+        contents={"enabled": True, "user_id": user_id},
         token=admin_token,
         keypair=unique_admin_keypair
     )
 
-    assert unique_space.authz.verify_chain_of_trust(space_id, user_id)
+    assert unique_space.authz.is_active_member(space_id, user_id)
     entry = unique_space.state_store.get_state(space_id, f"auth/users/{user_id}")
     assert unique_space.authz._registration_cache.get((space_id, entry["message_hash"])) is True
 
     # Same answer from the cache
-    assert unique_space.authz.verify_chain_of_trust(space_id, user_id)
+    assert unique_space.authz.is_active_member(space_id, user_id)
 
 
 @pytest.mark.skip(reason="Needs adaptation for event-sourced model - requires direct message store manipulation")
@@ -363,4 +363,4 @@ def test_nonexistent_user_rejected(unique_space, unique_admin_keypair):
     user_id = encode_user_id(user_public)
 
     # User doesn't exist in database
-    assert not unique_space.authz.verify_chain_of_trust(space_id, user_id)
+    assert not unique_space.authz.is_active_member(space_id, user_id)

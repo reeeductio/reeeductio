@@ -71,7 +71,7 @@ Each tool has its own Ed25519 keypair. Generate one and save both keys:
 
 Tools have no permissions by default. Grant exactly what they need.
 
-A tool can only do what both its own capabilities *and* the user who created it allow. If you create a tool and later lose a right, or are removed from the space, the tool loses that right too. Only users can create tools; a tool can't create another tool.
+A tool can only do what both its own capabilities *and* the user who created it allow. If you create a tool and later lose a right, or are removed (disabled) from the space, the tool loses that right too. Only users can create tools; a tool can't create another tool.
 
 Blobs (file uploads) need capabilities, for users and tools alike: nobody gets blob access just by being a member. If your bot uploads or downloads files, grant it a capability on `blobs/...`, for example `{'op': 'create', 'path': 'blobs/{any}'}` to upload and `{'op': 'read', 'path': 'blobs/{any}'}` to download. Because a tool borrows its creator's rights, the user who created the tool needs the same blob capabilities too. Normally they already have them through the space's `user` role (see [Manage Permissions](manage-permissions.md#blobs-need-capabilities)).
 
@@ -167,21 +167,32 @@ The bot needs four values: `TOOL_PRIVATE_KEY`, `TOOL_PUBLIC_KEY`, `SYMMETRIC_ROO
 
 ## Removing a tool
 
+Removing a tool disables it (`"enabled": false` at `auth/tools/{id}`) rather than deleting it, so it can't be re-created by anyone who can only create tools.
+
 === "Python"
 
     ```python
-    space.set_plaintext_state(f'auth/tools/{tool_id}', '')
+    space.remove_tool(tool_id)
+    space.remove_tool(tool_id, purge=True)   # also delete its rights
+    ```
+
+=== "TypeScript"
+
+    ```typescript
+    await space.removeTool(toolId);
+    await space.removeTool(toolId, { purge: true });  // also delete its rights
     ```
 
 === "CLI"
 
     ```bash
     reeeductio-admin tool remove T...
+    reeeductio-admin tool remove T... --purge
     ```
 
-After removal, the tool's authentication attempts will be rejected by the server.
+After removal, the tool's authentication attempts and writes are rejected by the server. To re-enable it, rewrite its registration with `"enabled": true` (this needs `modify` rights on `auth/tools/{id}`).
 
-Removing the user who created a tool also disables that tool's capabilities, because a tool can never do more than its creator.
+Removing (or disabling) the user who created a tool also disables that tool's capabilities, because a tool can never do more than its creator.
 
 ## Example: CI/CD notification bot (GitHub Actions)
 

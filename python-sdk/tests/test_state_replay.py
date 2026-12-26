@@ -72,13 +72,13 @@ async def test_honest_delegation_chain_replays(space, state, owner, cls):
     state.register(owner, alice, {"users": {"op": "write", "path": "state/auth/users/{...}"}, "chat": CHAT_WRITE})
     state.set_json(f"auth/users/{uid(alice)}/roles/user", {"user_id": uid(alice), "role_id": "user"}, owner)
     # Alice adds Bob, gives him the role and a right she holds
-    state.set_json(f"auth/users/{uid(bob)}", {"user_id": uid(bob)}, alice)
+    state.set_json(f"auth/users/{uid(bob)}", {"enabled": True, "user_id": uid(bob)}, alice)
     state.set_json(f"auth/users/{uid(bob)}/roles/user", {"user_id": uid(bob), "role_id": "user"}, alice)
     state.set_json(f"auth/users/{uid(bob)}/rights/chat", CHAT_WRITE, alice)
 
     replay = await call(space.sync_state())
     assert replay.head == state.messages[-1].message_hash
-    assert json.loads(await call(space.get_plaintext_state(f"auth/users/{uid(bob)}"))) == {"user_id": uid(bob)}
+    assert json.loads(await call(space.get_plaintext_state(f"auth/users/{uid(bob)}"))) == {"enabled": True, "user_id": uid(bob)}
 
 
 @both_classes
@@ -105,7 +105,7 @@ async def test_non_member_write_rejected(space, state, cls):
 async def test_self_registration_rejected(space, state, cls):
     """A key that registers itself (as if inserted into the database)."""
     attacker = generate_keypair()
-    state.set_json(f"auth/users/{uid(attacker)}", {"user_id": uid(attacker)}, attacker)
+    state.set_json(f"auth/users/{uid(attacker)}", {"enabled": True, "user_id": uid(attacker)}, attacker)
     with pytest.raises(UnauthorizedWriteError):
         await call(space.sync_state())
 
@@ -124,7 +124,7 @@ async def test_privilege_escalation_rejected(space, state, owner, cls):
     """Alice can grant rights, but not ones she doesn't hold."""
     alice, bob = generate_keypair(), generate_keypair()
     state.register(owner, alice, {"grant": {"op": "write", "path": "state/auth/users/{...}"}})
-    state.set_json(f"auth/users/{uid(bob)}", {"user_id": uid(bob)}, alice)
+    state.set_json(f"auth/users/{uid(bob)}", {"enabled": True, "user_id": uid(bob)}, alice)
     state.set_json(f"auth/users/{uid(bob)}/rights/god", {"op": "write", "path": "{...}"}, alice)
     with pytest.raises(UnauthorizedWriteError):
         await call(space.sync_state())
@@ -158,12 +158,12 @@ async def test_removal_does_not_cascade(space, state, owner, cls):
     """Users who joined with an invitation tool stay members after it's deleted."""
     tool, carol = generate_keypair(), generate_keypair()
     state.set_json("auth/roles/user/rights/profiles", {"op": "write", "path": "state/profiles/{...}"}, owner)
-    state.set_json(f"auth/tools/{tid(tool)}", {"tool_id": tid(tool)}, owner)
+    state.set_json(f"auth/tools/{tid(tool)}", {"enabled": True, "tool_id": tid(tool)}, owner)
     state.set_json(f"auth/tools/{tid(tool)}/rights/add", {"op": "create", "path": "state/auth/users/{any}"}, owner)
     state.set_json(
         f"auth/tools/{tid(tool)}/rights/role", {"op": "create", "path": "state/auth/users/{any}/roles/user"}, owner
     )
-    state.set_json(f"auth/users/{uid(carol)}", {"user_id": uid(carol)}, tool, as_tool=True)
+    state.set_json(f"auth/users/{uid(carol)}", {"enabled": True, "user_id": uid(carol)}, tool, as_tool=True)
     state.set_json(f"auth/users/{uid(carol)}/roles/user", {"user_id": uid(carol), "role_id": "user"}, tool, as_tool=True)
     state.add(f"auth/tools/{tid(tool)}", b"", owner)
     state.set_json("profiles/carol", 1, carol)
@@ -172,7 +172,7 @@ async def test_removal_does_not_cascade(space, state, owner, cls):
 
     # The deleted tool can't add anyone else
     state.set_json(f"auth/users/{uid(generate_keypair())}", {}, tool, as_tool=True)
-    with pytest.raises(UnauthorizedWriteError, match="trusted"):
+    with pytest.raises(UnauthorizedWriteError, match="active member"):
         await call(space.sync_state())
 
 
@@ -180,12 +180,12 @@ async def test_removal_does_not_cascade(space, state, owner, cls):
 async def test_tool_cannot_grant_other_roles(space, state, owner, cls):
     tool, carol = generate_keypair(), generate_keypair()
     state.set_json("auth/roles/mod/rights/all", {"op": "write", "path": "{...}"}, owner)
-    state.set_json(f"auth/tools/{tid(tool)}", {"tool_id": tid(tool)}, owner)
+    state.set_json(f"auth/tools/{tid(tool)}", {"enabled": True, "tool_id": tid(tool)}, owner)
     state.set_json(f"auth/tools/{tid(tool)}/rights/add", {"op": "create", "path": "state/auth/users/{any}"}, owner)
     state.set_json(
         f"auth/tools/{tid(tool)}/rights/role", {"op": "create", "path": "state/auth/users/{any}/roles/user"}, owner
     )
-    state.set_json(f"auth/users/{uid(carol)}", {"user_id": uid(carol)}, tool, as_tool=True)
+    state.set_json(f"auth/users/{uid(carol)}", {"enabled": True, "user_id": uid(carol)}, tool, as_tool=True)
     await call(space.sync_state())  # Adding carol is allowed
     state.set_json(f"auth/users/{uid(carol)}/roles/mod", {"user_id": uid(carol), "role_id": "mod"}, tool, as_tool=True)
     with pytest.raises(UnauthorizedWriteError, match="roles/mod"):
@@ -207,7 +207,7 @@ GOD = {"op": "write", "path": "{...}"}
 def _user_made_tool(state, owner, alice, tool, tool_rights):
     """Alice (with tool-making and grant rights) creates a tool and gives it rights she holds."""
     state.register(owner, alice, {"tools": MAKE_TOOLS, "grant": GRANT_RIGHTS, "roles": GRANT_ROLES, "chat": CHAT_WRITE})
-    state.set_json(f"auth/tools/{tid(tool)}", {"tool_id": tid(tool)}, alice)
+    state.set_json(f"auth/tools/{tid(tool)}", {"enabled": True, "tool_id": tid(tool)}, alice)
     for cap_id, cap in tool_rights.items():
         state.set_json(f"auth/tools/{tid(tool)}/rights/{cap_id}", cap, alice)
 
@@ -282,14 +282,14 @@ async def test_tool_registration_by_a_tool_rejected(space, state, owner, cls):
     alice, tool, inner, other = generate_keypair(), generate_keypair(), generate_keypair(), generate_keypair()
     write_tools = {"op": "write", "path": "state/auth/tools/{...}"}
     state.register(owner, alice, {"tools": write_tools, "grant": GRANT_RIGHTS, "chat": CHAT_WRITE})
-    state.set_json(f"auth/tools/{tid(tool)}", {"tool_id": tid(tool)}, alice)
+    state.set_json(f"auth/tools/{tid(tool)}", {"enabled": True, "tool_id": tid(tool)}, alice)
     state.set_json(f"auth/tools/{tid(tool)}/rights/mk", write_tools, alice)
-    state.set_json(f"auth/tools/{tid(other)}", {"tool_id": tid(other)}, alice)
+    state.set_json(f"auth/tools/{tid(other)}", {"enabled": True, "tool_id": tid(other)}, alice)
     # Rights for a user-made tool, within the creator's rights: accepted
     state.set_json(f"auth/tools/{tid(other)}/rights/chat", CHAT_WRITE, tool, as_tool=True)
     await call(space.sync_state())
     for path in (f"auth/tools/{tid(inner)}", f"auth/tools/{tid(other)}", f"auth/tools/{tid(tool)}"):
-        state.set_json(path, {"tool_id": path.rsplit("/", 1)[1]}, tool, as_tool=True)
+        state.set_json(path, {"enabled": True, "tool_id": path.rsplit("/", 1)[1]}, tool, as_tool=True)
         with pytest.raises(UnauthorizedWriteError, match="sent by a user"):
             await call(space.sync_state())
         state.messages.pop()
@@ -300,7 +300,7 @@ async def test_tool_actions_bounded_by_creator(space, state, owner, cls):
     """A tool's message needs the right in both its own and its creator's rights."""
     alice, tool = generate_keypair(), generate_keypair()
     state.register(owner, alice, {"tools": MAKE_TOOLS})
-    state.set_json(f"auth/tools/{tid(tool)}", {"tool_id": tid(tool)}, alice)
+    state.set_json(f"auth/tools/{tid(tool)}", {"enabled": True, "tool_id": tid(tool)}, alice)
     state.set_json(f"auth/tools/{tid(tool)}/rights/chat", CHAT_WRITE, owner)
     replay = await call(space.sync_state())
     msg = chat_msg(owner.to_space_id(), tool, ts=10_000)
@@ -323,10 +323,10 @@ def test_tool_registered_by_a_tool_has_no_rights(owner):
     space_id = owner.to_space_id()
     view = DictView()
     for path, value, sender in (
-        (f"auth/users/{uid(alice)}", {"user_id": uid(alice)}, uid(owner)),
+        (f"auth/users/{uid(alice)}", {"enabled": True, "user_id": uid(alice)}, uid(owner)),
         (f"auth/users/{uid(alice)}/rights/chat", CHAT_WRITE, uid(owner)),
-        (f"auth/tools/{tid(maker)}", {"tool_id": tid(maker)}, uid(alice)),
-        (f"auth/tools/{tid(inner)}", {"tool_id": tid(inner)}, tid(maker)),
+        (f"auth/tools/{tid(maker)}", {"enabled": True, "tool_id": tid(maker)}, uid(alice)),
+        (f"auth/tools/{tid(inner)}", {"enabled": True, "tool_id": tid(inner)}, tid(maker)),
         (f"auth/tools/{tid(inner)}/rights/chat", CHAT_WRITE, uid(alice)),
         (f"auth/tools/{tid(maker)}/rights/chat", CHAT_WRITE, uid(alice)),
     ):

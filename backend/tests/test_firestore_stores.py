@@ -192,6 +192,7 @@ def test_chain_conflict_detection(firestore_message_store, unique_space_id):
 # ============================================================================
 
 from .test_audit_2026_11 import (
+    generic_disable_seen_by_other_instance,
     generic_state_index_matches_replay,
     generic_use_limit_is_atomic,
     generic_removal_seen_by_other_instance,
@@ -258,6 +259,18 @@ def test_h8_removed_member_not_trusted_by_other_firestore_instance(firestore_emu
     generic_removal_seen_by_other_instance(space_a, space_b, unique_admin_keypair)
 
 
+def test_m9_disable_seen_by_other_firestore_instance(firestore_emulator, unique_admin_keypair):
+    from firestore_message_store import FirestoreMessageStore
+    from firestore_data_store import FirestoreDataStore
+
+    space_a, space_b = two_instances(
+        unique_admin_keypair["space_id"],
+        [FirestoreMessageStore(project_id='test-project'), FirestoreMessageStore(project_id='test-project')],
+        [FirestoreDataStore(project_id='test-project'), FirestoreDataStore(project_id='test-project')],
+    )
+    generic_disable_seen_by_other_instance(space_a, space_b, unique_admin_keypair)
+
+
 @pytest.fixture
 def firestore_space(firestore_emulator, unique_admin_keypair):
     """A Space on Firestore stores, with the admin's token."""
@@ -288,6 +301,11 @@ def firestore_space(firestore_emulator, unique_admin_keypair):
     "test_h9_concurrent_tool_data_writes_never_exceed_limit",
     "test_l15_capability_grant_counts_the_grantors_roles",
     "test_l15_tool_grant_counts_the_creators_roles",
+    "test_m9_invitation_cannot_re_admit_a_disabled_user",
+    "test_m9_delete_then_re_create_is_still_allowed",
+    "test_m9_disabled_tool_cannot_write_and_keeps_its_count",
+    "test_m9_disabled_creator_makes_tool_powerless",
+    "test_m9_registration_signed_by_a_disabled_member_is_not_trusted",
 ])
 def test_audit_space_tests_on_firestore(firestore_space, name, monkeypatch):
     from . import test_audit_2026_11 as audit
@@ -307,6 +325,20 @@ def _h6_scenarios():
 @pytest.mark.parametrize("scenario", _h6_scenarios(), ids=[s["name"] for s in _h6_scenarios()])
 def test_h6_shared_scenarios_on_firestore(firestore_space, scenario, tmp_path):
     """The shared H6 scenarios (shared-test-fixtures/h6_tool_scenarios.json) on Firestore stores."""
+    from filesystem_blob_store import FilesystemBlobStore
+    from .test_h6_shared_scenarios import run_scenario
+    space, admin = firestore_space
+    run_scenario(space, admin, scenario, FilesystemBlobStore(str(tmp_path)))
+
+
+def _m9_scenarios():
+    from .test_m9_shared_scenarios import SCENARIOS
+    return SCENARIOS
+
+
+@pytest.mark.parametrize("scenario", _m9_scenarios(), ids=[s["name"] for s in _m9_scenarios()])
+def test_m9_shared_scenarios_on_firestore(firestore_space, scenario, tmp_path):
+    """The shared M9 scenarios (shared-test-fixtures/m9_enabled_scenarios.json) on Firestore stores."""
     from filesystem_blob_store import FilesystemBlobStore
     from .test_h6_shared_scenarios import run_scenario
     space, admin = firestore_space

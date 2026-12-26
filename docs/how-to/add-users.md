@@ -52,7 +52,7 @@ Each user generates their own keypair independently. Their user ID is the public
         base_url='http://localhost:8000',
     )
 
-    # Add the new user
+    # Add the new user (written with "enabled": true)
     space.add_user('U...')   # their user ID
     ```
 
@@ -134,13 +134,18 @@ Once added, the new user connects using the space ID and the shared `symmetric_r
 
 ## Removing a user
 
-Removing a user revokes their authorization state. They will no longer be able to authenticate with the server.
+Removing a user disables them: their entry at `auth/users/{id}` is rewritten with `"enabled": false` rather than deleted. A disabled user can no longer log in, write anything, or use their rights, and any open real-time connection is closed.
 
 === "Python"
 
     ```python
-    # Set their auth entry to empty (marks as removed)
-    space.set_plaintext_state(f'auth/users/{user_id}', '')
+    space.remove_user(user_id)
+    ```
+
+=== "TypeScript"
+
+    ```typescript
+    await space.removeUser(userId);
     ```
 
 === "CLI"
@@ -148,6 +153,33 @@ Removing a user revokes their authorization state. They will no longer be able t
     ```bash
     reeeductio-admin user remove U...
     ```
+
+Because the disabled entry still exists, bringing the user back is a *modify*, which needs `modify` (or `write`) rights on `auth/users/{id}`. An invitation, which can only *create* users, can't re-admit someone you removed. To re-enable a user, add them again with `add_user` / `createUser`.
+
+A plain removal keeps the user's rights and role assignments, inert while they're disabled, so re-enabling them restores what they had. To remove those too, purge:
+
+=== "Python"
+
+    ```python
+    space.remove_user(user_id, purge=True)
+    ```
+
+=== "TypeScript"
+
+    ```typescript
+    await space.removeUser(userId, { purge: true });
+    ```
+
+=== "CLI"
+
+    ```bash
+    reeeductio-admin user remove U... --purge
+    ```
+
+Purging disables the user first, then deletes their `auth/users/{id}/rights/...` and `auth/users/{id}/roles/...` entries, so they are never active with their rights in place.
+
+!!! warning "Don't delete user entries"
+    Deleting `auth/users/{id}` outright (writing empty data) is still allowed, but a deleted entry counts as absent: anyone who can *create* users, invitations included, can then re-create it, and the user comes back with any rights and roles that weren't purged. Use `remove_user` / `removeUser`, which disable instead.
 
 !!! note "Encryption keys"
     Removing a user does not rotate the `symmetric_root`. They still have the copy you gave them. If you need to ensure a removed user cannot decrypt future messages, rotate the space's encryption keys by creating a new space and migrating members.

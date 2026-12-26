@@ -139,7 +139,7 @@ def _add_member(space, admin_token, admin_keypair, user_keypair):
     conftest.set_space_state(
         space=space,
         path=f"auth/users/{user_keypair['user_id']}",
-        contents={"user_id": user_keypair['user_id']},
+        contents={"enabled": True, "user_id": user_keypair['user_id']},
         token=admin_token,
         keypair=admin_keypair
     )
@@ -246,7 +246,7 @@ class TestOpaqueRegistration:
         set_space_state(
             space=space,
             path=f"auth/users/{user_keypair['user_id']}",
-            contents={"user_id": user_keypair['user_id']},
+            contents={"enabled": True, "user_id": user_keypair['user_id']},
             token=admin_token,
             keypair=admin_keypair
         )

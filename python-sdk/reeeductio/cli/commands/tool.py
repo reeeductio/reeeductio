@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 
 import click
 
+from ...authz import registration_enabled
 from ...client import Space
 from ...crypto import get_identifier_type
 from ..utils import echo_verbose, get_credential, handle_errors, parse_private_key
@@ -62,6 +63,7 @@ def add_tool(ctx, tool_id: str, space_key: str, symmetric_root: str):
         "public_key": tool_id,
         "added_at": int(datetime.now(timezone.utc).timestamp() * 1000),
         "added_by": admin_user_id,
+        "enabled": True,
     })
 
     with Space(
@@ -91,10 +93,19 @@ def add_tool(ctx, tool_id: str, space_key: str, symmetric_root: str):
     default=None,
     help="Space's symmetric root key in hex format",
 )
+@click.option(
+    "--purge",
+    is_flag=True,
+    default=False,
+    help="Also delete the tool's rights (after disabling it)",
+)
 @click.pass_context
 @handle_errors
-def remove_tool(ctx, tool_id: str, space_key: str, symmetric_root: str):
+def remove_tool(ctx, tool_id: str, space_key: str, symmetric_root: str, purge: bool):
     """Remove a tool from the space's authorization.
+
+    The tool is disabled ("enabled": false), not deleted, so it can't be
+    re-created by anyone with only create rights (e.g. an invitation).
 
     TOOL_ID: The tool's 44-character identifier (starting with 'T')
     """
@@ -118,8 +129,7 @@ def remove_tool(ctx, tool_id: str, space_key: str, symmetric_root: str):
         symmetric_root=sym_root,
         base_url=base_url,
     ) as space:
-        # Remove by setting empty state
-        space.set_plaintext_state(f"auth/tools/{tool_id}", "")
+        space.remove_tool(tool_id, purge=purge)
 
     click.echo(f"Tool removed: {tool_id}")
     click.echo(f"Space: {space_id}")
@@ -171,10 +181,10 @@ def list_tools(ctx, space_key: str, symmetric_root: str, output_format: str):
             if msg.type.startswith("auth/tools/"):
                 tid = msg.type.replace("auth/tools/", "")
                 # Track the latest state for each tool
-                if msg.data:
+                if registration_enabled(msg):
                     tools[tid] = msg.data
                 else:
-                    # Empty data means removed
+                    # Disabled, or deleted (empty data): not a member
                     tools.pop(tid, None)
 
     if output_format == "json":

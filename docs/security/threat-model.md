@@ -32,12 +32,13 @@ A server that follows the protocol correctly but reads everything it can.
 
 - Non-members cannot authenticate (the challenge-response requires an Ed25519 private key that only space members hold).
 - Members are limited to their granted capabilities; the server enforces these against the signed capability entries in the space's state.
+- Removed members are disabled (`"enabled": false`), not deleted. Bringing one back is a modify, so it needs `modify` rights: an invitation, which can only create users, can't re-admit someone who was removed. (Deleting a member's entry outright is still possible, and then anyone who can create users can re-create it; the SDK's `remove_user` / `removeUser` never do that.)
 
 ### Privilege escalation through tool creation
 
 - Only users can create tools. A tool registration sent by anything other than a user is rejected, and if one is present anyway it gives the tool no rights.
 - A tool acts on its creator's behalf with a subset of the creator's powers. Everything it does, including any grants it makes, must be allowed both by its own capabilities and by its creator's current rights. So no tool can ever do more than the user who created it.
-- If the creator loses a right or is removed, their tools lose it too, immediately.
+- If the creator loses a right or is removed (disabled), their tools lose it too, immediately.
 - A tool can still grant capabilities and roles that it doesn't hold itself, as long as its creator could grant them. That is how invitation tools work. Treat a tool's private key like a password for whatever its capabilities allow.
 
 ### Password interception (OPAQUE)

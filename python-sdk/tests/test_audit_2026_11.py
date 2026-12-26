@@ -14,7 +14,7 @@ import json
 import httpx
 import pytest
 
-from reeeductio import ChainError, UnauthorizedWriteError
+from reeeductio import AsyncSpace, ChainError, UnauthorizedWriteError, authz
 from reeeductio import blobs, topic_cache
 from reeeductio.crypto import encrypt_aes_gcm
 from reeeductio.exceptions import BlobError
@@ -148,7 +148,7 @@ async def test_h1_tool_rights_only_loaded_one_segment_below_rights(owner, cls, r
     server, state = _state_server(owner)
     tool = generate_keypair()
     t = tool.to_tool_id()
-    state.set_json(f"auth/tools/{t}", {"tool_id": t}, owner)
+    state.set_json(f"auth/tools/{t}", {"enabled": True, "tool_id": t}, owner)
     for path in _lookalikes(f"auth/tools/{t}"):
         state.set_json(path, GOD, owner)
     if real:
@@ -1061,3 +1061,156 @@ def test_blobs_need_a_capability_for_users_and_tools():
     assert r.write("owner", "auth/roles/user/rights/blobs", {"op": "create", "path": "blobs/{any}"}) == "accept"
     assert r.write("owner", f"auth/users/{alice}/roles/user", {"user_id": alice, "role_id": "user"}) == "accept"
     assert can(alice) and can(t)
+
+
+# --- M9: removal disables; only "enabled": true is active -------------------
+
+
+@pytest.mark.parametrize(
+    "record",
+    [{"enabled": False}, {}, {"enabled": "true"}, {"enabled": 1}, {"enabled": None}],
+    ids=["false", "missing", "string", "one", "null"],
+)
+@both_classes
+async def test_m9_disabled_user_cannot_write(owner, cls, record):
+    """The replay rejects any write by a user whose registration isn't "enabled": true."""
+    server, state = _state_server(owner)
+    alice = generate_keypair()
+    a = alice.to_user_id()
+    state.register(owner, alice, {"p": {"op": "write", "path": "state/profiles/{self}"}})
+    state.set_json(f"profiles/{a}", 1, alice)
+    state.set_json(f"auth/users/{a}", {"user_id": a, **record}, owner)
+    await call(make_space(server, owner, cls=cls).sync_state())
+    state.set_json(f"profiles/{a}", 2, alice)
+    with pytest.raises(UnauthorizedWriteError, match="active member"):
+        await call(make_space(server, owner, cls=cls).sync_state())
+
+
+def _invitation(state, owner):
+    inv = generate_keypair()
+    t = inv.to_tool_id()
+    state.set_json(f"auth/tools/{t}", {"tool_id": t, "enabled": True}, owner)
+    state.set_json(f"auth/tools/{t}/rights/add", {"op": "create", "path": "state/auth/users/{any}"}, owner)
+    state.set_json(f"auth/tools/{t}/rights/role", {"op": "create", "path": "state/auth/users/{any}/roles/user"}, owner)
+    return inv
+
+
+@both_classes
+async def test_m9_invitation_cannot_re_enable_a_disabled_user(owner, cls):
+    server, state = _state_server(owner)
+    inv = _invitation(state, owner)
+    bob = generate_keypair()
+    b = bob.to_user_id()
+    state.set_json(f"auth/users/{b}", {"user_id": b, "enabled": True}, inv, as_tool=True)
+    state.set_json(f"auth/users/{b}", {"user_id": b, "enabled": False}, owner)
+    await call(make_space(server, owner, cls=cls).sync_state())
+    # Re-enabling is a modify, which the invitation (create only) can't do
+    state.set_json(f"auth/users/{b}", {"user_id": b, "enabled": True}, inv, as_tool=True)
+    with pytest.raises(UnauthorizedWriteError, match="no modify permission"):
+        await call(make_space(server, owner, cls=cls).sync_state())
+
+
+@both_classes
+async def test_m9_delete_then_re_create_is_accepted(owner, cls):
+    """The accepted risk: a deleted registration can be re-created with create rights."""
+    server, state = _state_server(owner)
+    inv = _invitation(state, owner)
+    bob = generate_keypair()
+    b = bob.to_user_id()
+    state.set_json(f"auth/users/{b}", {"user_id": b, "enabled": True}, inv, as_tool=True)
+    state.add(f"auth/users/{b}", b"", owner)
+    state.set_json(f"auth/users/{b}", {"user_id": b, "enabled": True}, inv, as_tool=True)
+    replay = await call(make_space(server, owner, cls=cls).sync_state())
+    assert authz.is_active_member(replay.view(), owner.to_space_id(), b)
+
+
+class _RecordingState:
+    """Records the state writes an SDK helper makes, and serves a fixed state for sync_state."""
+
+    def __init__(self, space, entries: dict[str, object]):
+        from reeeductio.models import Message
+
+        self.log: list[tuple] = []
+        self.entries = {
+            path: Message(message_hash=path, topic_id="state", type=path, prev_hash=None,
+                          data=base64.b64encode(json.dumps(v).encode()).decode(), sender="U", signature="",
+                          server_timestamp=1)
+            for path, v in entries.items()
+        }
+        is_async = isinstance(space, AsyncSpace)
+        recorder = self
+
+        class _View:
+            def list(self, prefix):
+                return [recorder.entries[p] for p in sorted(recorder.entries) if p.startswith(prefix)]
+
+        class _Replay:
+            def view(self):
+                return _View()
+
+        def set_state(path, data, prev_hash=None):
+            self.log.append(("set", path, json.loads(data) if data else ""))
+            return "created"
+
+        def sync():
+            self.log.append(("sync",))
+            return _Replay()
+
+        if is_async:
+            async def aset(path, data, prev_hash=None):
+                return set_state(path, data, prev_hash)
+
+            async def async_sync():
+                return sync()
+
+            space.set_plaintext_state, space.sync_state = aset, async_sync
+        else:
+            space.set_plaintext_state, space.sync_state = set_state, sync
+
+
+@both_classes
+async def test_m9_sdk_helpers_write_enabled_true(owner, cls):
+    space = make_space(FakeServer(), owner, cls=cls)
+    rec = _RecordingState(space, {})
+    u, t = generate_keypair().to_user_id(), generate_keypair().to_tool_id()
+    await call(space.add_user(u, description="d"))
+    await call(space.create_tool(t))
+    await call(space.create_invitation())
+    registrations = [entry for entry in rec.log if entry[0] == "set" and entry[1].count("/") == 2]
+    assert [r[1].split("/")[1] for r in registrations] == ["users", "tools", "tools"]
+    assert all(r[2]["enabled"] is True for r in registrations)
+
+
+@pytest.mark.parametrize("purge", [False, True], ids=["disable", "purge"])
+@both_classes
+async def test_m9_remove_user_disables_first_then_purges(owner, cls, purge):
+    space = make_space(FakeServer(), owner, cls=cls)
+    a = generate_keypair().to_user_id()
+    rec = _RecordingState(space, {
+        f"auth/users/{a}": {"user_id": a, "enabled": True},
+        f"auth/users/{a}/rights/chat": {"op": "write", "path": "topics/chat/{...}"},
+        f"auth/users/{a}/roles/user": {"user_id": a, "role_id": "user"},
+        "auth/users/Uother/rights/chat": {"op": "write", "path": "topics/chat/{...}"},
+    })
+    assert await call(space.remove_user(a, purge=purge)) == "created"
+    expected = [("set", f"auth/users/{a}", {"user_id": a, "enabled": False})]
+    if purge:
+        expected += [
+            ("sync",),
+            ("set", f"auth/users/{a}/rights/chat", ""),
+            ("set", f"auth/users/{a}/roles/user", ""),
+        ]
+    assert rec.log == expected
+
+
+@pytest.mark.parametrize("purge", [False, True], ids=["disable", "purge"])
+@both_classes
+async def test_m9_remove_tool_disables_first_then_purges(owner, cls, purge):
+    space = make_space(FakeServer(), owner, cls=cls)
+    t = generate_keypair().to_tool_id()
+    rec = _RecordingState(space, {f"auth/tools/{t}/rights/add": {"op": "create", "path": "state/auth/users/{any}"}})
+    await call(space.remove_tool(t, purge=purge))
+    expected = [("set", f"auth/tools/{t}", {"tool_id": t, "enabled": False})]
+    if purge:
+        expected += [("sync",), ("set", f"auth/tools/{t}/rights/add", "")]
+    assert rec.log == expected

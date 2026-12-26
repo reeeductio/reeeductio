@@ -110,19 +110,42 @@ function registrationPath(memberId: string): string {
 }
 
 /**
- * The admin, or a member with a current (not deleted) registration.
+ * Whether a user or tool registration (auth/users/{id} or auth/tools/{id}) is
+ * enabled (AUDIT_2026_11 M9).
  *
- * Every registration in the view was checked when it was written, so its
- * signer was trusted then. Removal doesn't cascade.
+ * Only a JSON object whose "enabled" is the boolean true counts. A missing
+ * registration or field, false, any non-boolean value, or data that isn't a
+ * JSON object all read as disabled, so the check fails closed. Mirrors
+ * registration_enabled in backend/authorization.py.
  */
-export function isTrusted(view: StateView, spaceId: string, memberId: string): boolean {
+export function registrationEnabled(msg: Message | null): boolean {
+  if (msg === null) return false;
+  let record: unknown;
+  try {
+    record = JSON.parse(bytesToString(decodeBase64(msg.data)));
+  } catch {
+    return false;
+  }
+  return typeof record === 'object' && record !== null && !Array.isArray(record) &&
+    (record as Record<string, unknown>).enabled === true;
+}
+
+/**
+ * The admin, or a member whose current registration is enabled (M9).
+ *
+ * The one membership check, as on the server (is_active_member): writes,
+ * capability loading, tool creators and grants all go through it. Every
+ * registration in the view was checked when it was written, so its signer was
+ * active then. Removal doesn't cascade.
+ */
+export function isActiveMember(view: StateView, spaceId: string, memberId: string): boolean {
   if (isAdmin(spaceId, memberId)) return true;
   try {
     extractPublicKey(memberId);
   } catch {
     return false;
   }
-  return view.get(registrationPath(memberId)) !== null;
+  return registrationEnabled(view.get(registrationPath(memberId)));
 }
 
 // ------------------------------------------------------------------
@@ -192,12 +215,12 @@ function loadCaps(view: StateView, prefix: string): Capability[] {
 }
 
 function userCaps(view: StateView, spaceId: string, userId: string): Capability[] {
-  if (!isTrusted(view, spaceId, userId)) return [];
+  if (!isActiveMember(view, spaceId, userId)) return [];
   return loadCaps(view, `auth/users/${userId}/rights/`);
 }
 
 function roleCaps(view: StateView, spaceId: string, userId: string, atTime: number): Capability[] {
-  if (!isTrusted(view, spaceId, userId)) return [];
+  if (!isActiveMember(view, spaceId, userId)) return [];
   const caps: Capability[] = [];
   const prefix = `auth/users/${userId}/roles/`;
   for (const grantMsg of view.list(prefix)) {
@@ -217,7 +240,7 @@ function roleCaps(view: StateView, spaceId: string, userId: string, atTime: numb
 }
 
 function toolCaps(view: StateView, spaceId: string, toolId: string): Capability[] {
-  if (!isTrusted(view, spaceId, toolId)) return [];
+  if (!isActiveMember(view, spaceId, toolId)) return [];
   return loadCaps(view, `auth/tools/${toolId}/rights/`);
 }
 
@@ -306,7 +329,7 @@ export function checkPermission(
 // The whole tool rule is these three functions (backend: the methods of the
 // same names in backend/authorization.py; Python: authz.py):
 // - invalidToolRegistration: on write, a tool registration must be sent by a user;
-// - toolCreator: creator(T), valid only if a currently trusted user, else null
+// - toolCreator: creator(T), valid only if a currently active user, else null
 //   (the tool is dead);
 // - toolPermission: E(T) = R(T) ∩ R(creator(T)), for every action a tool takes.
 // Grants by a tool are also checked against the creator (capabilityGrantOk,
@@ -315,15 +338,15 @@ export function checkPermission(
 
 /**
  * The sender of the tool's registration in force (auth/tools/{toolId}), if
- * that sender is a user (U-prefixed) who is still trusted; else null, and the
- * tool has no rights. Writes of such a registration are rejected
+ * that sender is a user (U-prefixed) who is still active (registered and
+ * enabled); else null, and the tool has no rights. Writes of such a registration are rejected
  * (invalidToolRegistration); this fails closed for any that got into the state
  * anyway. So there are no chains of tools.
  */
 export function toolCreator(view: StateView, spaceId: string, toolId: string): string | null {
   const entry = view.get(`auth/tools/${toolId}`);
   if (entry === null || !entry.sender || !isUser(entry.sender)) return null;
-  if (!isTrusted(view, spaceId, entry.sender)) return null;
+  if (!isActiveMember(view, spaceId, entry.sender)) return null;
   return entry.sender;
 }
 
@@ -487,8 +510,8 @@ function stateWriteRejectionInner(view: StateView, spaceId: string, msg: Message
   const parts = strip(path).split('/');
   // A tool registration is valid only if a user sends it (H6)
   if (invalidToolRegistration(sender, path, data)) return `tool registration ${path} wasn't sent by a user`;
-  // Member creation and every other write alike: the signer must be trusted
-  if (!isTrusted(view, spaceId, sender)) return `${sender} isn't a trusted member`;
+  // Member creation and every other write alike: the signer must be active
+  if (!isActiveMember(view, spaceId, sender)) return `${sender} isn't an active member`;
 
   // A delete (empty data) revokes a grant, so it needs only delete permission
   const isDelete = data === '';

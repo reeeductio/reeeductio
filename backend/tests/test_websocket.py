@@ -119,6 +119,7 @@ class TestWebSocketEndpoint:
         admin_token = authenticate_with_challenge(space, user_id, admin_private)
 
         member_data = {
+            "enabled": True,
             "user_id": user_id
         }
         set_space_state(
@@ -157,6 +158,7 @@ class TestWebSocketEndpoint:
         admin_token = authenticate_with_challenge(space, user_id, admin_private)
 
         member_data = {
+            "enabled": True,
             "user_id": user_id
         }
         set_space_state(
@@ -296,7 +298,7 @@ def mock_socket():
 def connect(space, member_id):
     """Register a mock socket for member_id, as handle_websocket does after its checks."""
     ws = mock_socket()
-    assert space.is_member(member_id)
+    assert space.is_active_member(member_id)
     if isinstance(space.websockets, dict):
         space.websockets[ws] = member_id
     else:  # The pre-fix registry, so these tests can be run against it
@@ -342,7 +344,7 @@ def test_h7_no_broadcast_to_tools_without_the_right(h7):
     space, admin_kp, admin_token = h7
     bare, reader = make_keypair(tool=True), make_keypair(tool=True)
     for tool in (bare, reader):
-        set_space_state(space, f"auth/tools/{tool['id']}", {"tool_id": tool["id"]}, admin_token, admin_kp)
+        set_space_state(space, f"auth/tools/{tool['id']}", {"enabled": True, "tool_id": tool["id"]}, admin_token, admin_kp)
     set_space_state(space, f"auth/tools/{reader['id']}/rights/r", CHAT_READ, admin_token, admin_kp)
     ws_bare, ws_reader = connect(space, bare["id"]), connect(space, reader["id"])
 
@@ -358,7 +360,7 @@ def test_h6_tool_stream_follows_its_creator(h7, monkeypatch):
     tool = make_keypair(tool=True)
     add_user(space, admin_kp, admin_token, alice, {"tools": {"op": "create", "path": "state/auth/tools/{...}"}})
     alice_token = authenticate_with_challenge(space, alice["id"], alice["private"])
-    set_space_state(space, f"auth/tools/{tool['id']}", {"tool_id": tool["id"]}, alice_token, alice)
+    set_space_state(space, f"auth/tools/{tool['id']}", {"enabled": True, "tool_id": tool["id"]}, alice_token, alice)
     set_space_state(space, f"auth/tools/{tool['id']}/rights/r", CHAT_READ, admin_token, admin_kp)
     ws_tool = connect(space, tool["id"])
 
@@ -399,7 +401,7 @@ def test_h7_removed_member_socket_closed_and_gets_nothing(h7):
     alice = make_keypair()
     tool = make_keypair(tool=True)
     add_user(space, admin_kp, admin_token, alice, {"read": CHAT_READ})
-    set_space_state(space, f"auth/tools/{tool['id']}", {"tool_id": tool["id"]}, admin_token, admin_kp)
+    set_space_state(space, f"auth/tools/{tool['id']}", {"enabled": True, "tool_id": tool["id"]}, admin_token, admin_kp)
     set_space_state(space, f"auth/tools/{tool['id']}/rights/r", CHAT_READ, admin_token, admin_kp)
     ws_alice, ws_alice2, ws_tool = connect(space, alice["id"]), connect(space, alice["id"]), connect(space, tool["id"])
 
@@ -478,6 +480,43 @@ def test_h7_decisions_cached_until_state_changes(h7, monkeypatch):
     set_space_state(space, "profiles/z", {"z": 1}, admin_token, admin_kp)  # Moves the state head
     asyncio.run(space.broadcast_message({**msg, "message_hash": "M9"}))
     assert len(calls) == 2
+
+
+def test_m9_disabled_member_socket_closed_and_gets_nothing(h7):
+    """Disabling ("enabled": false) closes sockets at once, like deleting (M9)."""
+    space, admin_kp, admin_token = h7
+    alice = make_keypair()
+    tool = make_keypair(tool=True)
+    add_user(space, admin_kp, admin_token, alice, {"read": CHAT_READ})
+    set_space_state(space, f"auth/tools/{tool['id']}", {"enabled": True, "tool_id": tool["id"]}, admin_token, admin_kp)
+    set_space_state(space, f"auth/tools/{tool['id']}/rights/r", CHAT_READ, admin_token, admin_kp)
+    ws_alice, ws_tool = connect(space, alice["id"]), connect(space, tool["id"])
+
+    set_space_state(space, f"auth/users/{alice['id']}", {"user_id": alice["id"], "enabled": False}, admin_token, admin_kp)
+    set_space_state(space, f"auth/tools/{tool['id']}", {"tool_id": tool["id"]}, admin_token, admin_kp)  # missing: disabled
+    for ws in (ws_alice, ws_tool):
+        ws.close.assert_awaited()
+        assert ws not in space.websockets
+    post_topic_message(space, "chat", "after", admin_token, admin_kp)
+    assert all(received(ws, "chat") == [] for ws in (ws_alice, ws_tool))
+
+    # A disabled member's still-valid JWT can't reconnect
+    ws = mock_socket()
+    asyncio.run(space.handle_websocket(ws, alice["id"]))
+    ws.close.assert_awaited()
+    ws.accept.assert_not_awaited()
+
+
+def test_m9_enabled_registration_write_keeps_socket_open(h7):
+    space, admin_kp, admin_token = h7
+    alice = make_keypair()
+    add_user(space, admin_kp, admin_token, alice, {"read": CHAT_READ})
+    ws = connect(space, alice["id"])
+    set_space_state(space, f"auth/users/{alice['id']}",
+                    {"user_id": alice["id"], "enabled": True, "description": "x"}, admin_token, admin_kp)
+    assert ws in space.websockets
+    post_topic_message(space, "chat", "hi", admin_token, admin_kp)
+    assert len(received(ws, "chat")) == 1
 
 
 def test_h7_membership_rechecked_on_connect(h7):

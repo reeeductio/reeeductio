@@ -112,7 +112,7 @@ def test_load_role_capabilities(space_with_roles, user_keypair):
     admin_keypair = space_with_roles['admin_keypair']
 
     # First, add the user to the space (required for chain of trust)
-    user_info = {"user_id": user_id}
+    user_info = {"enabled": True, "user_id": user_id}
     set_space_state(
         space=space,
         path=f"auth/users/{user_id}",
@@ -156,6 +156,7 @@ def test_permission_check_with_roles(space_with_roles, user_keypair):
 
     # Add user as member of the space
     user_info = {
+        "enabled": True,
         "user_id": user_id
     }
     set_space_state(
@@ -197,7 +198,7 @@ def test_multiple_roles(space_with_roles, user_keypair):
     admin_keypair = space_with_roles['admin_keypair']
 
     # First, add the user to the space (required for chain of trust)
-    user_info = {"user_id": user_id}
+    user_info = {"enabled": True, "user_id": user_id}
     set_space_state(
         space=space,
         path=f"auth/users/{user_id}",

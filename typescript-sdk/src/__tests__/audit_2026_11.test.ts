@@ -10,7 +10,7 @@ import { describe, it, expect } from 'vitest';
 import { Space } from '../client.js';
 import { InMemoryMessageStore } from '../local_store.js';
 import { StateReplay } from '../replay.js';
-import { checkPermission, isTrusted } from '../authz.js';
+import { checkPermission, isActiveMember } from '../authz.js';
 import { computeBlobId, downloadBlob, checkPresignedUrl } from '../blobs.js';
 import { BlobError, ChainError, UnauthorizedWriteError } from '../exceptions.js';
 import { generateKeyPair, toSpaceId, toUserId, toToolId, encodeBase64, encryptAesGcm } from '../crypto.js';
@@ -121,7 +121,7 @@ describe('H1: only capabilities one segment below rights/ are loaded', () => {
       const w = await h1World();
       const tool = await generateKeyPair();
       const t = toToolId(tool.publicKey);
-      await w.s.setJson(`auth/tools/${t}`, { tool_id: t }, w.owner);
+      await w.s.setJson(`auth/tools/${t}`, { enabled: true, tool_id: t }, w.owner);
       for (const path of lookalikes(`auth/tools/${t}`)) await w.s.setJson(path, GOD, w.owner);
       if (real) await w.s.setJson(`auth/tools/${t}/rights/god`, GOD, w.owner);
       await w.s.setJson('profiles/x', 1, tool, { asTool: true });
@@ -208,7 +208,7 @@ describe('H2 / M2: server message fields must be type-checked', () => {
     } catch {
       return; // rejected during replay: secure
     }
-    expect(isTrusted(replay.view(), spaceId, a)).toBe(false);
+    expect(isActiveMember(replay.view(), spaceId, a)).toBe(false);
   });
 
   it('a non-numeric server_timestamp is rejected', async () => {
@@ -774,4 +774,135 @@ describe('M1: topic forks and cache poisoning', () => {
     await expect(w.space.handleIncomingMessage(notInChain)).rejects.toThrow(ChainError);
     expect(await w.store.getMessage(w.spaceId, 'state', notInChain.message_hash)).toBeNull();
   });
+});
+
+describe('M9: removal disables; only "enabled": true is active', () => {
+  const PROFILE = { op: 'write', path: 'state/profiles/{self}' };
+
+  async function m9World() {
+    const owner = await generateKeyPair();
+    const spaceId = toSpaceId(owner.publicKey);
+    const s = new StateChain(spaceId);
+    return { owner, spaceId, s };
+  }
+
+  async function invitation(s: StateChain, owner: KeyPair): Promise<KeyPair> {
+    const inv = await generateKeyPair();
+    const t = toToolId(inv.publicKey);
+    await s.setJson(`auth/tools/${t}`, { tool_id: t, enabled: true }, owner);
+    await s.setJson(`auth/tools/${t}/rights/add`, { op: 'create', path: 'state/auth/users/{any}' }, owner);
+    await s.setJson(`auth/tools/${t}/rights/role`, { op: 'create', path: 'state/auth/users/{any}/roles/user' }, owner);
+    return inv;
+  }
+
+  const records: Array<[string, Record<string, unknown>]> = [
+    ['false', { enabled: false }],
+    ['missing', {}],
+    ['string', { enabled: 'true' }],
+    ['one', { enabled: 1 }],
+    ['null', { enabled: null }],
+  ];
+  for (const [label, record] of records) {
+    it(`a user whose enabled is ${label} cannot write`, async () => {
+      const { owner, spaceId, s } = await m9World();
+      const alice = await generateKeyPair();
+      const a = toUserId(alice.publicKey);
+      await s.register(owner, alice, { p: PROFILE });
+      await s.setJson(`profiles/${a}`, 1, alice);
+      await s.setJson(`auth/users/${a}`, { user_id: a, ...record }, owner);
+      const replay = await replayAll(spaceId, s.messages);
+      expect(isActiveMember(replay.view(), spaceId, a)).toBe(false);
+      await s.setJson(`profiles/${a}`, 2, alice);
+      await expect(replayAll(spaceId, s.messages)).rejects.toThrow(/active member/);
+    });
+  }
+
+  it('an invitation cannot re-enable a disabled user', async () => {
+    const { owner, spaceId, s } = await m9World();
+    const inv = await invitation(s, owner);
+    const b = toUserId((await generateKeyPair()).publicKey);
+    await s.setJson(`auth/users/${b}`, { user_id: b, enabled: true }, inv, { asTool: true });
+    await s.setJson(`auth/users/${b}`, { user_id: b, enabled: false }, owner);
+    await replayAll(spaceId, s.messages);
+    await s.setJson(`auth/users/${b}`, { user_id: b, enabled: true }, inv, { asTool: true });
+    await expect(replayAll(spaceId, s.messages)).rejects.toThrow(/no modify permission/);
+  });
+
+  it('a deleted user can be re-created with create rights (accepted risk)', async () => {
+    const { owner, spaceId, s } = await m9World();
+    const inv = await invitation(s, owner);
+    const b = toUserId((await generateKeyPair()).publicKey);
+    await s.setJson(`auth/users/${b}`, { user_id: b, enabled: true }, inv, { asTool: true });
+    await s.add(`auth/users/${b}`, '', owner);
+    await s.setJson(`auth/users/${b}`, { user_id: b, enabled: true }, inv, { asTool: true });
+    const replay = await replayAll(spaceId, s.messages);
+    expect(isActiveMember(replay.view(), spaceId, b)).toBe(true);
+  });
+
+  /** A Space whose state writes and syncState are recorded instead of sent. */
+  async function recordingSpace(entries: Record<string, unknown>) {
+    const owner = await generateKeyPair();
+    const space = new Space({
+      spaceId: toSpaceId(owner.publicKey), keyPair: owner, symmetricRoot: new Uint8Array(32), baseUrl: 'https://x',
+      fetch: (async () => json(500, {})) as typeof fetch,
+    });
+    const log: unknown[][] = [];
+    const msgs = new Map<string, Message>(Object.entries(entries).map(([path, v]) => [path, {
+      message_hash: path, topic_id: 'state', type: path, prev_hash: null, sender: 'U', signature: '', server_timestamp: 1,
+      data: encodeBase64(new TextEncoder().encode(JSON.stringify(v))),
+    }]));
+    const view = {
+      get: (p: string) => msgs.get(p) ?? null,
+      list: (prefix: string) => [...msgs.keys()].filter((p) => p.startsWith(prefix)).sort().map((p) => msgs.get(p)!),
+    };
+    space.setPlaintextState = (async (path: string, data: Uint8Array) => {
+      const text = new TextDecoder().decode(data);
+      log.push(['set', path, text === '' ? '' : JSON.parse(text)]);
+      return { message_hash: 'h', server_timestamp: 1 };
+    }) as typeof space.setPlaintextState;
+    space.syncState = (async () => {
+      log.push(['sync']);
+      return { view: () => view };
+    }) as unknown as typeof space.syncState;
+    return { space, log };
+  }
+
+  it('createUser, createTool and createInvitation write enabled: true', async () => {
+    const { space, log } = await recordingSpace({});
+    await space.createUser(toUserId((await generateKeyPair()).publicKey), 'd');
+    await space.createTool('t');
+    await space.createInvitation();
+    const registrations = log.filter((e) => e[0] === 'set' && (e[1] as string).split('/').length === 3);
+    expect(registrations.map((e) => (e[1] as string).split('/')[1])).toEqual(['users', 'tools', 'tools']);
+    expect(registrations.every((e) => (e[2] as { enabled: unknown }).enabled === true)).toBe(true);
+  });
+
+  for (const purge of [false, true]) {
+    it(`removeUser disables first${purge ? ', then purges rights and roles' : ''}`, async () => {
+      const a = toUserId((await generateKeyPair()).publicKey);
+      const { space, log } = await recordingSpace({
+        [`auth/users/${a}`]: { user_id: a, enabled: true },
+        [`auth/users/${a}/rights/chat`]: { op: 'write', path: 'topics/chat/{...}' },
+        [`auth/users/${a}/roles/user`]: { user_id: a, role_id: 'user' },
+        'auth/users/Uother/rights/chat': { op: 'write', path: 'topics/chat/{...}' },
+      });
+      await space.removeUser(a, { purge });
+      const expected: unknown[][] = [['set', `auth/users/${a}`, { user_id: a, enabled: false }]];
+      if (purge) {
+        expected.push(['sync'], ['set', `auth/users/${a}/rights/chat`, ''], ['set', `auth/users/${a}/roles/user`, '']);
+      }
+      expect(log).toEqual(expected);
+    });
+
+    it(`removeTool disables first${purge ? ', then purges rights' : ''}`, async () => {
+      const t = toToolId((await generateKeyPair()).publicKey);
+      const { space, log } = await recordingSpace({
+        [`auth/tools/${t}/rights/add`]: { op: 'create', path: 'state/auth/users/{any}' },
+      });
+      await space.removeTool(t, { purge });
+      const expected: unknown[][] = [['set', `auth/tools/${t}`, { tool_id: t, enabled: false }]];
+      if (purge) expected.push(['sync'], ['set', `auth/tools/${t}/rights/add`, '']);
+      expect(log).toEqual(expected);
+    });
+  }
 });

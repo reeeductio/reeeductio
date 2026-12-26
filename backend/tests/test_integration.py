@@ -32,6 +32,7 @@ def test_end_to_end_workflow(unique_space, unique_admin_keypair, user_keypair):
     assert unique_space.authz.check_permission(space_id, admin_id, "create", f"members/{user_id}")
 
     user_member_data = {
+        "enabled": True,
         "user_id": user_id
     }
     set_space_state(

@@ -4,7 +4,8 @@ against the client-side authorization rules that the state replay uses.
 
 The backend (backend/tests/test_h6_shared_scenarios.py) and the TS SDK
 (src/__tests__/h6SharedScenarios.test.ts) run the same file, so all three
-must reach the same accept/reject decision on every step.
+must reach the same accept/reject decision on every step. The M9 scenarios
+(test_m9_shared_scenarios.py) use the same runner.
 """
 
 from __future__ import annotations
@@ -95,7 +96,7 @@ class Runner:
             by = "owner" if do == "user" else step["by"]
             member = self.ids[step["name"]]
             kind, key = ("users", "user_id") if do == "user" else ("tools", "tool_id")
-            assert self.write(by, f"auth/{kind}/{member}", {key: member}) == "accept"
+            assert self.write(by, f"auth/{kind}/{member}", {key: member, "enabled": True}) == "accept"
             for cap_id, cap in step["rights"].items():
                 assert self.write(by, f"auth/{kind}/{member}/rights/{cap_id}", cap) == "accept", cap_id
             return None
@@ -106,6 +107,8 @@ class Runner:
             return authz.check_permission(
                 self.view, self.space_id, self.ids[step["who"]], step["op"], step["resource"], self.ts
             )
+        if do == "active":
+            return authz.is_active_member(self.view, self.space_id, self.ids[step["who"]])
         sender = self.ids[step["by"]]
         if do == "state":
             return self.write(step["by"], step["path"], step["value"])
@@ -125,10 +128,14 @@ class Runner:
         raise AssertionError(f"unknown step {do}")
 
 
-@pytest.mark.parametrize("scenario", SCENARIOS, ids=[s["name"] for s in SCENARIOS])
-def test_h6_shared_scenario(scenario):
+def run_scenario(scenario):
     runner = Runner(scenario["principals"])
     for i, step in enumerate(scenario["steps"]):
         outcome = runner.run_step(step)
         if "expect" in step:
             assert outcome == step["expect"], f"{scenario['name']} step {i}: {step} gave {outcome}"
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS, ids=[s["name"] for s in SCENARIOS])
+def test_h6_shared_scenario(scenario):
+    run_scenario(scenario)

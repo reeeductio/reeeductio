@@ -999,6 +999,7 @@ export class Space {
     const tool: Tool = {
       tool_id: toolId,
       description,
+      enabled: true,
     };
 
     if (options?.useLimit !== undefined) {
@@ -1188,11 +1189,13 @@ export class Space {
   }
 
   /**
-   * Create a user entry in the space.
+   * Create a user entry in the space, enabled.
    *
-   * Users are stored at auth/users/{userId} and can have capabilities
-   * granted to them via grantCapabilityToUser() or roles assigned via
-   * assignRoleToUser().
+   * Users are stored at auth/users/{userId} with `"enabled": true`, and can
+   * have capabilities granted to them via grantCapabilityToUser() or roles
+   * assigned via assignRoleToUser(). Calling this for a user who was disabled
+   * (see removeUser) re-enables them; that is a modify, so it needs modify
+   * rights on the entry.
    *
    * @param userId - Typed user identifier (U_...)
    * @param description - Optional description of the user
@@ -1213,8 +1216,9 @@ export class Space {
     description?: string,
     prevHash?: string | null
   ): Promise<MessageCreated> {
-    const userData: { user_id: string; description?: string } = {
+    const userData: { user_id: string; enabled: true; description?: string } = {
       user_id: userId,
+      enabled: true,
     };
     if (description) {
       userData.description = description;
@@ -1223,6 +1227,63 @@ export class Space {
     const userString = JSON.stringify(userData);
     const data = stringToBytes(userString);
     return this.setPlaintextState(`auth/users/${userId}`, data, prevHash);
+  }
+
+  /**
+   * Remove a user from the space by disabling them.
+   *
+   * Writes `{"user_id": ..., "enabled": false}` at auth/users/{userId} instead
+   * of deleting the entry (AUDIT_2026_11 M9). A disabled user can't log in,
+   * write, or use their rights, and because the entry still exists, bringing
+   * them back is a modify: an invitation tool (which can only create users)
+   * can't re-admit them. To re-enable a user, call createUser() again, which
+   * needs modify rights on auth/users/{userId}.
+   *
+   * Without `purge`, the user's rights and role grants stay in place (inert
+   * while they're disabled) and come back if they're re-enabled.
+   *
+   * @param userId - Typed user identifier (U_...)
+   * @param options.purge - Also delete the user's auth/users/{userId}/rights/...
+   *   and .../roles/... entries. The user is disabled first, so they are never
+   *   active with their rights in place.
+   * @returns MessageCreated for the write that disabled the user
+   */
+  async removeUser(userId: string, options?: { purge?: boolean }): Promise<MessageCreated> {
+    return this.removeMember('users', userId, options?.purge ?? false);
+  }
+
+  /**
+   * Remove a tool from the space by disabling it.
+   *
+   * Like removeUser(): writes `{"tool_id": ..., "enabled": false}` at
+   * auth/tools/{toolId} instead of deleting it (AUDIT_2026_11 M9), so the tool
+   * can't act and can't be re-created with create rights alone.
+   *
+   * @param toolId - Typed tool identifier (T_...)
+   * @param options.purge - Also delete the tool's auth/tools/{toolId}/rights/...
+   *   entries, after disabling it.
+   * @returns MessageCreated for the write that disabled the tool
+   */
+  async removeTool(toolId: string, options?: { purge?: boolean }): Promise<MessageCreated> {
+    return this.removeMember('tools', toolId, options?.purge ?? false);
+  }
+
+  /** Disable auth/{kind}/{memberId}, then (if purge) delete its rights and role grants. */
+  private async removeMember(kind: 'users' | 'tools', memberId: string, purge: boolean): Promise<MessageCreated> {
+    const key = kind === 'users' ? 'user_id' : 'tool_id';
+    const disabled = await this.setPlaintextState(
+      `auth/${kind}/${memberId}`,
+      stringToBytes(JSON.stringify({ [key]: memberId, enabled: false }))
+    );
+    if (purge) {
+      const view = (await this.syncState()).view();
+      for (const prefix of [`auth/${kind}/${memberId}/rights/`, `auth/${kind}/${memberId}/roles/`]) {
+        for (const entry of view.list(prefix)) {
+          await this.setPlaintextState(entry.type, new Uint8Array(0));
+        }
+      }
+    }
+    return disabled;
   }
 
   /**

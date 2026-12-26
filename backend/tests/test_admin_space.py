@@ -119,6 +119,7 @@ def create_user_in_space(space, user_keypair, admin_keypair, token):
     """Helper to add a user to the space"""
     user_id = user_keypair['id']
     user_entry = {
+        "enabled": True,
         "user_id": user_id,
         "created_at": int(time.time() * 1000)
     }

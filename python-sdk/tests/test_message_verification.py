@@ -96,7 +96,7 @@ class StateChain:
     def register(self, admin, member, caps: dict | None = None):
         """Admin adds member, with optional {cap_id: capability} rights."""
         mid = member.to_user_id()
-        self.set_json(f"auth/users/{mid}", {"user_id": mid}, admin)
+        self.set_json(f"auth/users/{mid}", {"enabled": True, "user_id": mid}, admin)
         for cap_id, cap in (caps or {}).items():
             self.set_json(f"auth/users/{mid}/rights/{cap_id}", cap, admin)
 

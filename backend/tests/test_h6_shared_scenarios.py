@@ -5,7 +5,8 @@ against the backend.
 The same file is run by python-sdk/tests/test_h6_shared_scenarios.py and
 typescript-sdk/src/__tests__/h6SharedScenarios.test.ts against the clients'
 state-replay rules, so the backend and both SDKs must reach the same
-accept/reject decision on every step.
+accept/reject decision on every step. The M9 scenarios
+(test_m9_shared_scenarios.py) use the same runner.
 """
 import json
 import sys
@@ -92,7 +93,7 @@ class Runner:
             member = self.ids[step["name"]]
             kind = "users" if do == "user" else "tools"
             key = "user_id" if do == "user" else "tool_id"
-            self.set_state(by, f"auth/{kind}/{member}", {key: member})
+            self.set_state(by, f"auth/{kind}/{member}", {key: member, "enabled": True})
             for cap_id, cap in step["rights"].items():
                 self.set_state(by, f"auth/{kind}/{member}/rights/{cap_id}", cap)
             return None
@@ -101,6 +102,16 @@ class Runner:
             return None
         if do == "check":
             return self.space.check_permission(self.ids[step["who"]], step["op"], step["resource"])
+        if do == "active":
+            # M9: one membership rule for login, the stream and everything else
+            who = step["who"]
+            member = self.ids[who]
+            active = self.space.is_active_member(member)
+            assert self.space._stream_member_present(member) == active, step
+            login = self.attempt(
+                lambda: conftest.authenticate_with_challenge(self.space, member, self.keys[who]["private"]))
+            assert login == ("accept" if active else "reject"), step
+            return active
         by = step["by"]
         kp = self.keys[by]
         if do == "state":

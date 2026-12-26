@@ -101,6 +101,25 @@ def is_valid_role_grant(grant: Any, user_id: str, role_id: str) -> bool:
     return math.isfinite(expires_at)
 
 
+def registration_enabled(entry: Optional[Dict[str, Any]]) -> bool:
+    """
+    Whether a user or tool registration (the state entry at auth/users/{id}
+    or auth/tools/{id}) is enabled (AUDIT_2026_11 M9).
+
+    Only a JSON object whose "enabled" is the boolean true counts. A missing
+    entry or field, false, any non-boolean value, or data that isn't a JSON
+    object all read as disabled, so the check fails closed. The SDKs' authz
+    modules apply the same rule.
+    """
+    if not entry:
+        return False
+    try:
+        record = json.loads(base64.b64decode(entry["data"]))
+    except Exception:
+        return False
+    return isinstance(record, dict) and record.get("enabled") is True
+
+
 class AuthorizationEngine:
     """Capability-based authorization with signed permissions"""
 
@@ -283,7 +302,7 @@ class AuthorizationEngine:
     # The whole tool rule lives in these three methods:
     # - invalid_tool_registration: on write, a tool registration must be sent
     #   by a user;
-    # - tool_creator: creator(T), valid only if it is a currently trusted
+    # - tool_creator: creator(T), valid only if it is a currently active
     #   user; otherwise None and the tool is dead (fail-closed on read, for
     #   registrations that got into storage anyway);
     # - _tool_permission: E(T) = R(T) ∩ R(creator(T)), used by check_permission
@@ -298,8 +317,9 @@ class AuthorizationEngine:
         """
         creator(T): the sender of the tool's current registration at
         auth/tools/{tool_id}, if that sender is a user (U-prefixed) who is
-        still trusted (registered, not removed). Otherwise None, and the tool
-        has no rights at all.
+        still active (see is_active_member: registered and enabled).
+        Otherwise None, and the tool has no rights at all: a tool whose
+        creator is disabled or removed is powerless.
 
         A registration is valid only if sent by an active user. Writes of one
         sent by a tool (or any non-user) are rejected (see
@@ -313,7 +333,7 @@ class AuthorizationEngine:
         sender = entry.get("sender")
         if not sender or not self._is_user(sender):
             return None
-        if not self.verify_chain_of_trust(space_id, sender):
+        if not self.is_active_member(space_id, sender):
             return None
         return sender
 
@@ -547,10 +567,11 @@ class AuthorizationEngine:
         SECURITY: Also verifies the chain of trust for the user to prevent
         database tampering attacks.
         """
-        # CRITICAL: Verify user has valid chain of trust back to space admin
-        # This prevents an attacker from inserting a user directly into the database
-        if not self.verify_chain_of_trust(space_id, user_id):
-            print(f"User {user_id} has invalid chain of trust - rejecting all capabilities")
+        # CRITICAL: Only an active member has rights: registered, enabled
+        # (M9), with a chain of trust back to the space admin. This also stops
+        # an attacker inserting a user directly into the database.
+        if not self.is_active_member(space_id, user_id):
+            print(f"User {user_id} isn't an active member - rejecting all capabilities")
             return []
 
         return self._load_capability_entries(space_id, f"auth/users/{user_id}/rights/")
@@ -582,9 +603,9 @@ class AuthorizationEngine:
         SECURITY: Verifies chain of trust for user and all signers to prevent
         database tampering attacks.
         """
-        # CRITICAL: Verify user has valid chain of trust back to space admin
-        if not self.verify_chain_of_trust(space_id, user_id):
-            print(f"User {user_id} has invalid chain of trust - rejecting all role capabilities")
+        # CRITICAL: Only an active member has rights (see _load_user_capabilities)
+        if not self.is_active_member(space_id, user_id):
+            print(f"User {user_id} isn't an active member - rejecting all role capabilities")
             return []
 
         # Load user's role grants
@@ -675,9 +696,9 @@ class AuthorizationEngine:
         SECURITY: Verifies chain of trust for tool and all signers to prevent
         database tampering attacks.
         """
-        # CRITICAL: Verify tool has valid chain of trust back to space admin
-        if not self.verify_chain_of_trust(space_id, tool_public_key):
-            print(f"Tool {tool_public_key} has invalid chain of trust - rejecting all capabilities")
+        # CRITICAL: Only an active member has rights (see _load_user_capabilities)
+        if not self.is_active_member(space_id, tool_public_key):
+            print(f"Tool {tool_public_key} isn't an active member - rejecting all capabilities")
             return []
 
         return self._load_capability_entries(space_id, f"auth/tools/{tool_public_key}/rights/")
@@ -931,7 +952,7 @@ class AuthorizationEngine:
         if self._is_tool(granted_by):
             creator = self.tool_creator(space_id, granted_by)
             if creator is None:
-                print(f"Tool {granted_by} has no trusted creator who could make this grant")
+                print(f"Tool {granted_by} has no active creator who could make this grant")
                 return False
             return self.verify_capability_grant(space_id, path, capability_data, creator, at_time)
 
@@ -1223,32 +1244,43 @@ class AuthorizationEngine:
             return requested_seg != '{...}'
         return granter_seg == requested_seg
 
-    def verify_chain_of_trust(
+    def is_active_member(
         self,
         space_id: str,
         member_id: str,
         at_time: Optional[int] = None
     ) -> bool:
         """
-        Check that a member (user or tool) is trusted in the space.
+        Whether a member (user or tool) is active in the space: the one
+        membership check, used for login, every write, capability loading,
+        tool creators, grants, blobs and the WebSocket stream.
 
-        A member is trusted if it is the space admin (its key is the space key),
-        or if its registration at auth/users/{id} or auth/tools/{id} exists and
-        hasn't been deleted. A registration whose most recent message is a
-        delete (empty data) isn't trusted from that message on.
+        A member is active if it is the space admin (its key is the space key),
+        or if its registration at auth/users/{id} or auth/tools/{id} exists,
+        is enabled (see registration_enabled: only "enabled": true counts,
+        AUDIT_2026_11 M9), and was written by a signer who was active at the
+        time. A registration whose most recent message is a delete (empty
+        data), or that is disabled, isn't active from that message on.
+
+        Removing someone means disabling them, not deleting the record: a
+        disabled record still exists, so writing it again is a modify, which
+        invitation tools (create only) can't do. Deleting it outright is
+        allowed (an accepted risk): it can then be re-created with create.
 
         Incoming writes are always checked against current state (at_time is
         None). As a guard against tampering with the database, the
-        registration's signer must also have been trusted when the registration
-        was written, checked back through history to the space admin. A
-        registration inserted straight into storage fails this, because its
-        signer was never trusted. This isn't perfect (someone who can rewrite
-        the database can rewrite history too), but it catches simple insertions.
+        registration's signer must also have been active when the
+        registration was written, checked back through history to the space
+        admin. A registration inserted straight into storage fails this,
+        because its signer was never active. This isn't perfect (someone who
+        can rewrite the database can rewrite history too), but it catches
+        simple insertions.
 
-        Removal doesn't cascade: the signer only has to have been trusted when
-        they signed, so the members a removed member added stay trusted. For
-        example, deleting a used invitation tool doesn't lock out the users who
-        joined with it. Clients replaying the state chain apply the same rules.
+        Removal doesn't cascade: the signer only has to have been active when
+        they signed, so the members a removed member added stay active. For
+        example, disabling a used invitation tool doesn't lock out the users
+        who joined with it. Clients replaying the state chain apply the same
+        rules.
 
         Args:
             space_id: Space identifier
@@ -1257,7 +1289,7 @@ class AuthorizationEngine:
                 history walk; None means current state.
 
         Returns:
-            True if member is trusted, False otherwise
+            True if member is active, False otherwise
         """
         # Space admin is the root of trust
         try:
@@ -1277,14 +1309,14 @@ class AuthorizationEngine:
             entry = self.state_store.get_state(space_id, member_path)
         else:
             entry = self.state_store.get_state_at(space_id, member_path, at_time)
-        if not entry:
+        if not registration_enabled(entry):
             return False
 
         return self._registration_trusted(space_id, member_id, entry)
 
     def _registration_trusted(self, space_id: str, member_id: str, entry: Dict[str, Any]) -> bool:
         """
-        Check that a registration message was written by a signer trusted at the time.
+        Check that a registration message was written by a signer active at the time.
 
         The answer depends only on history before the message, which never
         changes, so it's cached by message hash and never invalidated.
@@ -1299,16 +1331,16 @@ class AuthorizationEngine:
             print(f"Chain validation failed: Invalid signature on registration for {member_id}")
         else:
             signer = entry.get("sender")
-            # Was the signer trusted just before this message? Timestamps
+            # Was the signer active just before this message? Timestamps
             # strictly increase along the state chain, so "before" is exact.
             # A member who rewrites their own registration (if allowed to)
-            # keeps whatever trust they had just before. A self-signed first
+            # must have been active just before. A self-signed first
             # registration has nothing before it, so it's never trusted.
-            result = bool(signer) and self.verify_chain_of_trust(
+            result = bool(signer) and self.is_active_member(
                 space_id, signer, at_time=entry["server_timestamp"] - 1
             )
             if not result:
-                print(f"Chain validation failed: {signer} wasn't trusted when it signed {member_id}'s registration")
+                print(f"Chain validation failed: {signer} wasn't active when it signed {member_id}'s registration")
 
         self._registration_cache.set(cache_key, result)
         return result

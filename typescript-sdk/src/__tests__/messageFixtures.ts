@@ -101,7 +101,7 @@ export class StateChain {
   /** Admin adds member, with optional {capId: capability} rights. */
   async register(admin: KeyPair, member: KeyPair, caps: Record<string, unknown> = {}): Promise<void> {
     const id = toUserId(member.publicKey);
-    await this.setJson(`auth/users/${id}`, { user_id: id }, admin);
+    await this.setJson(`auth/users/${id}`, { enabled: true, user_id: id }, admin);
     for (const [capId, cap] of Object.entries(caps)) {
       await this.setJson(`auth/users/${id}/rights/${capId}`, cap, admin);
     }

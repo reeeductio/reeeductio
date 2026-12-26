@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 
 import click
 
+from ...authz import registration_enabled
 from ...client import Space
 from ...crypto import get_identifier_type
 from ..utils import echo_verbose, get_credential, handle_errors, parse_private_key
@@ -62,6 +63,7 @@ def add_user(ctx, user_id: str, space_key: str, symmetric_root: str):
         "public_key": user_id,
         "added_at": int(datetime.now(timezone.utc).timestamp() * 1000),
         "added_by": admin_user_id,
+        "enabled": True,
     })
 
     with Space(
@@ -91,10 +93,19 @@ def add_user(ctx, user_id: str, space_key: str, symmetric_root: str):
     default=None,
     help="Space's symmetric root key in hex format",
 )
+@click.option(
+    "--purge",
+    is_flag=True,
+    default=False,
+    help="Also delete the user's rights and role grants (after disabling them)",
+)
 @click.pass_context
 @handle_errors
-def remove_user(ctx, user_id: str, space_key: str, symmetric_root: str):
+def remove_user(ctx, user_id: str, space_key: str, symmetric_root: str, purge: bool):
     """Remove a user from the space's authorization.
+
+    The user is disabled ("enabled": false), not deleted, so they can't be
+    re-created by anyone with only create rights (e.g. an invitation).
 
     USER_ID: The user's 44-character identifier (starting with 'U')
     """
@@ -118,8 +129,7 @@ def remove_user(ctx, user_id: str, space_key: str, symmetric_root: str):
         symmetric_root=sym_root,
         base_url=base_url,
     ) as space:
-        # Remove by setting empty state (or could use a "deleted" marker)
-        space.set_plaintext_state(f"auth/users/{user_id}", "")
+        space.remove_user(user_id, purge=purge)
 
     click.echo(f"User removed: {user_id}")
     click.echo(f"Space: {space_id}")
@@ -171,10 +181,10 @@ def list_users(ctx, space_key: str, symmetric_root: str, output_format: str):
             if msg.type.startswith("auth/users/"):
                 user_id = msg.type.replace("auth/users/", "")
                 # Track the latest state for each user
-                if msg.data:
+                if registration_enabled(msg):
                     users[user_id] = msg.data
                 else:
-                    # Empty data means removed
+                    # Disabled, or deleted (empty data): not a member
                     users.pop(user_id, None)
 
     if output_format == "json":
