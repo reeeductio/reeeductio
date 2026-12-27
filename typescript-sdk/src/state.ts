@@ -5,7 +5,7 @@
  * This module provides helpers for reading and writing state.
  */
 
-import { postMessage, verifyMessage, validateMessagesResponse } from './messages.js';
+import { postMessage, verifyMessage, validateMessagesResponse, validateMessageType } from './messages.js';
 import { debugLog, errorLog } from './debug.js';
 import type {
   Message,
@@ -38,6 +38,7 @@ export async function getState(
   spaceId: string,
   path: string
 ): Promise<Message> {
+  validateMessageType(path);
   const url = `${baseUrl}/spaces/${spaceId}/state/${path}`;
 
   debugLog('state', 'GET state', { url, spaceId, path });
@@ -91,6 +92,7 @@ export async function setState(
   senderPublicKeyTyped: string,
   senderPrivateKey: Uint8Array
 ): Promise<MessageCreated> {
+  validateMessageType(path);
   return postMessage(
     fetchFn,
     baseUrl,
@@ -101,7 +103,8 @@ export async function setState(
     data,
     prevHash,
     senderPublicKeyTyped,
-    senderPrivateKey
+    senderPrivateKey,
+    prevHash
   );
 }
 

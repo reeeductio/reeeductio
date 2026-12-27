@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import conftest
 from data_store import DataStore
 from firestore_data_store import FirestoreDataStore
+from exceptions import ChainConflictError
 from path_validation import PathValidationError
 
 
@@ -82,8 +83,8 @@ def test_space_data_operations_reject_invalid_paths_before_access(
     monkeypatch.setattr(unique_space, "authenticate_request", unexpected_access)
     monkeypatch.setattr(unique_space, "check_permission", unexpected_access)
     monkeypatch.setattr(unique_space.data_store, "get_data", unexpected_access)
-    monkeypatch.setattr(unique_space.data_store, "set_data", unexpected_access)
-    monkeypatch.setattr(unique_space.data_store, "delete_data", unexpected_access)
+    monkeypatch.setattr(unique_space.data_store, "set_data_if_state_head", unexpected_access)
+    monkeypatch.setattr(unique_space.data_store, "delete_data_if_state_head", unexpected_access)
 
     operations = [
         lambda: unique_space.get_data(path, "bad-token"),
@@ -363,9 +364,13 @@ def test_space_reads_writes_and_deletes_reject_swapped_record(unique_space, monk
         unique_space.data_store, "get_data", MagicMock(return_value=_entry("other/path"))
     )
     set_data = MagicMock()
-    delete_data = MagicMock()
-    monkeypatch.setattr(unique_space.data_store, "set_data", set_data)
-    monkeypatch.setattr(unique_space.data_store, "delete_data", delete_data)
+    raw_delete = MagicMock()
+    monkeypatch.setattr(unique_space.data_store, "set_data_if_state_head", set_data)
+    monkeypatch.setattr(unique_space.data_store, "delete_data", raw_delete)
+    monkeypatch.setattr(
+        unique_space.data_store, "_get_data_with_cursor",
+        MagicMock(return_value=_entry("other/path"))
+    )
 
     with pytest.raises(ValueError, match="Data path mismatch"):
         unique_space.get_data("a/b/c", "token")
@@ -373,10 +378,11 @@ def test_space_reads_writes_and_deletes_reject_swapped_record(unique_space, monk
         unique_space.set_data(
             "a/b/c", "ZA==", "c2ln", "U_member", int(time.time() * 1000), None, "token"
         )
-    with pytest.raises(ValueError, match="Data path mismatch"):
+    # Delete revalidates the row inside its conditional transaction.
+    with pytest.raises(ChainConflictError, match="Data path conflict"):
         unique_space.delete_data("a/b/c", "token")
     set_data.assert_not_called()
-    delete_data.assert_not_called()
+    raw_delete.assert_not_called()
 
 
 def test_opaque_readers_reject_invalid_and_mismatched_paths(unique_space, monkeypatch):

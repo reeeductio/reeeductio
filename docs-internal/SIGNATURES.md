@@ -22,19 +22,44 @@ All signatures are plain Ed25519 (RFC 8032, no prehash, no context) over the byt
 | Kind | Label | Signed bytes | Signer | Verifiers |
 |------|-------|--------------|--------|-----------|
 | Login | `reeeductio auth v1\|` | UTF-8 of `reeeductio auth v1\|{space_id}\|{member_id}\|{challenge}` | The member logging in (user `U…` or tool `T…`) | Backend, at `/auth/verify` and `/admin/auth/verify` |
-| Message / state update | `reeeductio message v1\|` | ASCII bytes of the label, then the **33 raw bytes** of the typed message ID (header byte `0x30` + 32-byte SHA-256) | The message `sender` | Backend on post; both SDKs on every read and in state replay |
+| Message / state update | `reeeductio message v2\|` | ASCII bytes of the label, then the **33 raw bytes** of the typed message ID (header byte `0x30` + 32-byte SHA-256) | The message `sender` | Backend on post; both SDKs on every read and in state replay |
 | Data entry | `reeeductio data v1\|` | UTF-8 of `reeeductio data v1\|{space_id}\|{path}\|{data}\|{signed_at}\|{state_head}` | `signed_by` | Backend on write (and on read for Firestore if configured); both SDKs on every read |
 | Admin-space registration | `reeeductio space-registration v1\|` | UTF-8 of `reeeductio space-registration v1\|{space_id}\|{created_by}\|{created_at}` | The **space** key of the space being registered | Backend, when `spaces/{space_id}` is written in the admin space |
+
+### Message v2 hash frame
+
+The message hash is SHA-256 over this binary sequence, not delimiter-joined text:
+
+```text
+ASCII("reeeductio message v2|") || u32be(7) ||
+field(space_id) || field(topic_id) || field(type) ||
+nullable_field(prev_hash) || field(data) || field(sender) ||
+nullable_field(state_head)
+
+field(value) = u32be(len(UTF8(value))) || UTF8(value)
+nullable_field(null) = u32be(0xffffffff)
+nullable_field(value) = field(value)
+```
+
+Lengths are unsigned 32-bit big-endian byte counts and must be at most `0xfffffffe`; encoders reject larger values so a real field can never be mistaken for the null sentinel. Empty data has length zero and is distinct from null; null is distinct from the string `null`. A pipe inside a field is just a byte and cannot change field boundaries. No runtime decoder is required: implementations independently build the frame from JSON fields, hash it, and verify the hash and signature.
+
+Validation is centralized in the frame builder and wire-field validation:
+
+- `topic_id` matches `^[a-z0-9][a-z0-9_-]{0,62}[a-z0-9]$` on every backend and SDK path, including empty-list requests.
+- `type` is a nonempty ASCII string of `/`-separated segments matching `[A-Za-z0-9._-]+`. Leading/trailing slashes, empty segments, `|`, whitespace, wildcards, and other characters are rejected. Existing state-path validation also applies.
+- `data` is canonical standard base64 with correct padding, or the empty string. Strict decoding followed by re-encoding must reproduce the exact input. Whitespace, URL-safe alphabet, bad padding or trailing bits, and `|` are rejected.
+- `prev_hash`, `state_head`, and `message_hash` retain required-nullable canonical typed-MESSAGE-ID checks. Missing or malformed values are never coerced to null.
 
 Field encodings:
 
 - `space_id`, `member_id`, `created_by`: typed identifiers exactly as on the wire (44 characters, URL-safe base64 with no padding, e.g. `S…`, `U…`, `T…`).
 - `challenge`: the challenge string exactly as issued (44 characters, standard base64 with `=` padding). It is signed as its text, not decoded.
-- Typed message ID: the message's `message_hash` string decoded from URL-safe base64 to its 33 bytes. The message hash itself is unchanged by this spec; it is still `SHA-256("{space_id}|{topic_id}|{type}|{prev_hash}|{data}|{sender}")` with `prev_hash` written as `null` for the first message.
+- Typed message ID: the message's `message_hash` string decoded from URL-safe base64 to its 33 bytes. For message signature v2, the hash is SHA-256 of the binary frame above. The typed-ID header remains `0x30` (identifier version 0).
 - `path`: the canonical data path, as requested (no leading or trailing `/`).
 - `data`: the entry's standard base64 (with padding) string exactly as sent and stored. It is never re-encoded before verifying.
 - `signed_at`, `created_at`: base-10 integer milliseconds, no leading zeros, no sign.
-- `state_head`: the typed message ID string of the state head the writer saw. When there was no state, or the field is absent, null or empty, it is written as the four characters `null`.
+- `state_head` in a data entry: the typed message ID string of the state head the writer saw. When there was no state, or the field is absent, null or empty, it is written as the four characters `null`.
+- `state_head` in a message v2: a required-but-nullable field containing a canonical typed message ID string or JSON `null`. Missing fields, empty strings and other types are rejected. It is encoded as `nullable_field(state_head)` after `sender` in the binary frame.
 
 Implementations:
 
@@ -67,6 +92,7 @@ The AES-GCM associated-data strings (`reeeductio message v1|…`, `reeeductio da
 - **How to bump.** Add a new label (`v2`) for that kind. Change all three codebases in the same release, in lockstep: label constant, input builder, every signer and verifier, the docs in this file and in SECURITY.md / API.md / openapi.yaml, and the test vectors (section 6). Never reuse a retired label for a different layout.
 - **Verifiers and unknown or old versions.** A verifier accepts exactly the current label for each kind and rejects everything else: older versions, unknown versions, and unlabelled input. There is no fallback and no "try the old format too". If a future release really needs a migration window, that is a separate design decision, written up here first.
 - **This release is a clean break.** v1 replaced the unlabelled signatures with no compatibility. Data, messages and state signed before it fail verification, and old clients can't log in. Existing spaces must be recreated.
+- **Message v2 (decided 2026-12-26; binary frame revised before first commit).** Message and state signatures use `reeeductio message v2|` and the binary length-prefixed frame above, including `state_head` after `sender`. V1 signatures and the superseded pipe-joined v2 encoding are rejected with no fallback; existing spaces must be recreated. The typed-ID header version and encryption AAD are unchanged. Backend, both SDKs, stores, API models and test vectors must change in lockstep.
 
 ### Adding a new signature kind
 
@@ -107,8 +133,10 @@ Ed25519 is deterministic, so any difference in a signing input between the codeb
 | Public key (hex) | `03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8` |
 | Space ID / user ID | `SAOhB7_zzhC-HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4` / `UAOhB7_zzhC-HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4` |
 | Challenge | `ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=` (bytes `0x20…0x3f`) |
-| Message hash | `MNe4FJD5dTrx-mqKQlF9QxleqxlmdNI3KyZNAbtXg1WN`, the hash of a state message at `auth/users/{user}` with data `eyJyb2xlIjoiYWRtaW4ifQ==`, sent by the user, `prev_hash` null |
-| Data entry | path `profiles/alice`, data `aGVsbG8=`, `signed_at` `1700000000000`, `state_head` the message hash (and a second case with `null`) |
+| Legacy v1 message hash (data vectors and v1-rejection tests) | `MNe4FJD5dTrx-mqKQlF9QxleqxlmdNI3KyZNAbtXg1WN`, the hash of a state message at `auth/users/{user}` with data `eyJyb2xlIjoiYWRtaW4ifQ==`, sent by the user, `prev_hash` null |
+| Message v2 null anchor (binary frame) | State topic, type `auth/users/{user}`, `prev_hash=null`, `state_head=null`, the same data and sender. Hash `MNr1AUDEsZQXLg2-zL1rLUTmASkxo9jSLQfPhUte8zUY`; signature `PnCEmIIYmXyigvkoRni+9rhHHiTWlDZM22mt2OaY9SaEwuNo1zCAEHwoBsoCjkXoLTDt867GBkrZbuz2n3mpBw==` |
+| Message v2 non-null anchor (binary frame) | Topic `chat`, type `chat.text`, `prev_hash=null`, `state_head=` the null-anchor hash above, the same data and sender. Hash `MEjp92pzwPSZ_sS4dhG109sUTMnt6OfjHotO94M_3ZL3`; signature `ixS9LhNGK5oUCPoYV0vgz4B4vkGQEzos0Ifjg0g5vWqskvsoF2z3yJQbWN6cHJzRVajUIC95BSYsfNPmXTLmAA==` |
+| Data entry | path `profiles/alice`, data `aGVsbG8=`, `signed_at` `1700000000000`, `state_head` the legacy v1 message hash (and a second case with `null`) |
 | Registration | the space ID, `created_by` the user ID, `created_at` `1700000000000` |
 
 Each suite checks the derived identities, the exact signing-input bytes, the expected signature for every kind, that the SDK or backend entry points produce or accept those signatures, and that each kind's signature (and the old unlabelled signature) is rejected by every other kind's verifier.

@@ -32,6 +32,9 @@ export interface ChainHead {
 /**
  * Whether `message` moves a topic's head on: it links to the head with a
  * later timestamp, or the topic has no head yet. Shared by the stores.
+ *
+ * Precondition: one active writer per mutable store. Per-Space queues do not
+ * serialize independent Space instances sharing that store.
  */
 export function advancesHead(head: ChainHead | null, message: Message): boolean {
   return (
@@ -49,7 +52,13 @@ export function advancesHead(head: ChainHead | null, message: Message): boolean 
  * The store holds messages the client has already verified. The client
  * (`Space`) writes only messages that extend what it has cached, after
  * checking them, so each topic's messages form one contiguous piece of its
- * hash chain. Implementations must:
+ * hash chain.
+ *
+ * Precondition: ONE ACTIVE WRITER per mutable local store. Sequential reopen
+ * and share are supported, but concurrent independent Space writers sharing
+ * one mutable store are explicitly unsupported. Per-Space queues and state
+ * locks do not serialize independent Space instances and are not a
+ * distributed transaction protocol. Implementations must:
  *
  * - never overwrite a stored message: putting a hash that's already stored
  *   keeps the stored copy (`server_timestamp` isn't covered by the hash or

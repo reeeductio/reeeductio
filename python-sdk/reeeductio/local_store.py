@@ -14,10 +14,10 @@ from typing import Iterator, NamedTuple
 
 from .models import Message
 
-# Schema version, kept in PRAGMA user_version. Version 2 added the heads table
-# and stopped overwriting rows (audit 2026-11 H4); older caches are emptied on
-# open, since their rows may have been rewritten by a malicious server.
-_SCHEMA_VERSION = 2
+# Schema version, kept in PRAGMA user_version. Version 3 adds the signed
+# state_head anchor. Older caches are dropped cleanly: a legacy row must never
+# be reinterpreted as a v2 message with an explicit null anchor.
+_SCHEMA_VERSION = 3
 
 
 class ChainHead(NamedTuple):
@@ -35,6 +35,13 @@ class LocalMessageStore:
     (Space / AsyncSpace) writes only messages that extend what it has cached,
     after checking them, so each topic's rows form one contiguous piece of its
     hash chain.
+
+    Concurrency precondition: ONE ACTIVE WRITER per mutable store. Sequential
+    close/reopen and sequential sharing are supported, but concurrent independent
+    Space / AsyncSpace writers sharing one store are unsupported. Per-Space locks
+    do not serialize independent instances, and there is no distributed transaction
+    protocol. Rejection and no-mutation guarantees apply only within that
+    single-active-writer boundary.
 
     Rows are never overwritten: putting a message whose hash is already stored
     keeps the stored row. (``server_timestamp`` isn't covered by the hash or
@@ -86,9 +93,13 @@ class LocalMessageStore:
             conn.close()
 
     def _init_db(self) -> None:
-        """Initialize database schema."""
+        """Initialize the schema, cleanly discarding caches from older protocols."""
         with self._connection() as conn:
             cursor = conn.cursor()
+            version = cursor.execute("PRAGMA user_version").fetchone()[0]
+            if version < _SCHEMA_VERSION:
+                cursor.execute("DROP TABLE IF EXISTS messages")
+                cursor.execute("DROP TABLE IF EXISTS heads")
 
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS messages (
@@ -97,26 +108,21 @@ class LocalMessageStore:
                     topic_id TEXT NOT NULL,
                     type TEXT NOT NULL,
                     prev_hash TEXT,
+                    state_head TEXT,
                     data TEXT NOT NULL,
                     sender TEXT NOT NULL,
                     signature TEXT NOT NULL,
                     server_timestamp INTEGER NOT NULL
                 )
             """)
-
-            # Index for querying by topic and timestamp
             cursor.execute("""
                 CREATE INDEX IF NOT EXISTS idx_messages_topic_time
                 ON messages(space_id, topic_id, server_timestamp)
             """)
-
-            # Index for querying by type (useful for state lookups)
             cursor.execute("""
                 CREATE INDEX IF NOT EXISTS idx_messages_type
                 ON messages(space_id, topic_id, type)
             """)
-
-            # The newest message of each topic's cached chain (the fork anchor)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS heads (
                     space_id TEXT NOT NULL,
@@ -126,12 +132,7 @@ class LocalMessageStore:
                     PRIMARY KEY (space_id, topic_id)
                 )
             """)
-
-            version = cursor.execute("PRAGMA user_version").fetchone()[0]
             if version < _SCHEMA_VERSION:
-                # Rows from older versions could have been overwritten by the server
-                cursor.execute("DELETE FROM messages")
-                cursor.execute("DELETE FROM heads")
                 cursor.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
 
     def put_message(self, space_id: str, message: Message) -> None:
@@ -169,9 +170,9 @@ class LocalMessageStore:
             cursor.executemany(
                 """
                 INSERT OR IGNORE INTO messages
-                (message_hash, space_id, topic_id, type, prev_hash,
+                (message_hash, space_id, topic_id, type, prev_hash, state_head,
                  data, sender, signature, server_timestamp)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 [
                     (
@@ -180,6 +181,7 @@ class LocalMessageStore:
                         msg.topic_id,
                         msg.type,
                         msg.prev_hash,
+                        msg.state_head,
                         msg.data,
                         msg.sender,
                         msg.signature,
@@ -247,7 +249,7 @@ class LocalMessageStore:
             cursor = conn.cursor()
             cursor.execute(
                 """
-                SELECT message_hash, topic_id, type, prev_hash,
+                SELECT message_hash, topic_id, type, prev_hash, state_head,
                        data, sender, signature, server_timestamp
                 FROM messages
                 WHERE space_id = ? AND topic_id = ? AND message_hash = ?
@@ -263,6 +265,7 @@ class LocalMessageStore:
                 topic_id=row["topic_id"],
                 type=row["type"],
                 prev_hash=row["prev_hash"],
+                state_head=row["state_head"],
                 data=row["data"],
                 sender=row["sender"],
                 signature=row["signature"],
@@ -304,7 +307,7 @@ class LocalMessageStore:
             cursor = conn.cursor()
 
             query = """
-                SELECT message_hash, topic_id, type, prev_hash,
+                SELECT message_hash, topic_id, type, prev_hash, state_head,
                        data, sender, signature, server_timestamp
                 FROM messages
                 WHERE space_id = ? AND topic_id = ?
@@ -331,6 +334,7 @@ class LocalMessageStore:
                     topic_id=row["topic_id"],
                     type=row["type"],
                     prev_hash=row["prev_hash"],
+                    state_head=row["state_head"],
                     data=row["data"],
                     sender=row["sender"],
                     signature=row["signature"],
@@ -362,7 +366,7 @@ class LocalMessageStore:
             if msg_type is not None:
                 cursor.execute(
                     """
-                    SELECT message_hash, topic_id, type, prev_hash,
+                    SELECT message_hash, topic_id, type, prev_hash, state_head,
                            data, sender, signature, server_timestamp
                     FROM messages
                     WHERE space_id = ? AND topic_id = ? AND type = ?
@@ -374,7 +378,7 @@ class LocalMessageStore:
             else:
                 cursor.execute(
                     """
-                    SELECT message_hash, topic_id, type, prev_hash,
+                    SELECT message_hash, topic_id, type, prev_hash, state_head,
                            data, sender, signature, server_timestamp
                     FROM messages
                     WHERE space_id = ? AND topic_id = ?
@@ -393,6 +397,7 @@ class LocalMessageStore:
                 topic_id=row["topic_id"],
                 type=row["type"],
                 prev_hash=row["prev_hash"],
+                state_head=row["state_head"],
                 data=row["data"],
                 sender=row["sender"],
                 signature=row["signature"],

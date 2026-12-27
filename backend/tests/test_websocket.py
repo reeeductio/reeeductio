@@ -186,7 +186,8 @@ class TestWebSocketEndpoint:
                 "data": "test_payload",
                 "sender": user_id,
                 "signature": "test_signature",
-                "server_timestamp": 12345000
+                "server_timestamp": 12345000,
+                "state_head": conftest.current_state_head(space.message_store, space_id)
             }
 
             # Broadcast message via space
@@ -225,9 +226,10 @@ class TestWebSocketMessageBroadcasting:
 
         # Post a message (this should trigger broadcast)
         topic_id = "general-chat"
-        data = "encrypted_content"
+        data = base64.b64encode(b"encrypted_content").decode()
+        state_head = conftest.current_state_head(message_store, space_id)
         msg_hash = crypto.compute_message_hash(
-            space_id, topic_id, "chat.text", None, data, admin_id
+            space_id, topic_id, "chat.text", None, data, admin_id, state_head=state_head
         )
         signature = crypto.base64_encode(
             admin_private.sign(signatures.message_signing_input(msg_hash))
@@ -242,7 +244,7 @@ class TestWebSocketMessageBroadcasting:
             data=data,
             sender=admin_id,
             signature=signature,
-            server_timestamp=12345000
+            server_timestamp=12345000, state_head=state_head
         )
 
         # Simulate the broadcast that happens in post_message endpoint
@@ -253,7 +255,8 @@ class TestWebSocketMessageBroadcasting:
             "data": data,
             "sender": admin_id,
             "signature": signature,
-            "server_timestamp": 12345000
+            "server_timestamp": 12345000,
+            "state_head": state_head
         }
         await space.broadcast_message(message_dict)
 
@@ -378,7 +381,8 @@ def test_h6_tool_stream_follows_its_creator(h7, monkeypatch):
 
     # The creator's role expires (same state head): the tool's stream stops
     msg = {"message_hash": "M1", "topic_id": "chat", "type": "chat.text", "prev_hash": None,
-           "data": "", "sender": admin_kp["user_id"], "signature": "", "server_timestamp": 1}
+           "data": "", "sender": admin_kp["user_id"], "signature": "", "server_timestamp": 1,
+           "state_head": conftest.current_state_head(space.message_store, space.space_id)}
     import space as space_module
     real_time = space_module.time.time
     monkeypatch.setattr(space_module.time, "time", lambda: (expires_at + 1) / 1000)
@@ -450,7 +454,8 @@ def test_h7_expired_role_stops_delivery(h7, monkeypatch):
                     {"user_id": bob["id"], "role_id": "reader", "expires_at": expires_at}, admin_token, admin_kp)
     ws_bob = connect(space, bob["id"])
     msg = {"message_hash": "M1", "topic_id": "chat", "type": "chat.text", "prev_hash": None,
-           "data": "", "sender": admin_kp["user_id"], "signature": "", "server_timestamp": 1}
+           "data": "", "sender": admin_kp["user_id"], "signature": "", "server_timestamp": 1,
+           "state_head": conftest.current_state_head(space.message_store, space.space_id)}
 
     asyncio.run(space.broadcast_message(msg))
     assert len(received(ws_bob, "chat")) == 1
@@ -472,7 +477,8 @@ def test_h7_decisions_cached_until_state_changes(h7, monkeypatch):
     monkeypatch.setattr(space, "check_permission",
                         lambda *a, **k: (a[1] == "read" and calls.append(a)) or real(*a, **k))
     msg = {"message_hash": "M", "topic_id": "chat", "type": "chat.text", "prev_hash": None,
-           "data": "", "sender": admin_kp["user_id"], "signature": "", "server_timestamp": 1}
+           "data": "", "sender": admin_kp["user_id"], "signature": "", "server_timestamp": 1,
+           "state_head": conftest.current_state_head(space.message_store, space.space_id)}
 
     for i in range(5):
         asyncio.run(space.broadcast_message({**msg, "message_hash": f"M{i}"}))

@@ -50,9 +50,9 @@ def insert_state(space, path, value, keypair):
     prev_hash = head["message_hash"] if head else None
     last = store.get_message_by_hash(space_id, "state", prev_hash) if prev_hash else None
     ts = max(int(time.time() * 1000), last["server_timestamp"] + 1 if last else 0)
-    message_hash = crypto.compute_message_hash(space_id, "state", path, prev_hash, data, keypair["id"])
+    message_hash = crypto.compute_message_hash(space_id, "state", path, prev_hash, data, keypair["id"], state_head=prev_hash)
     signature = crypto.base64_encode(keypair["private"].sign(signatures.message_signing_input(message_hash)))
-    store.add_message(space_id, "state", message_hash, path, prev_hash, data, keypair["id"], signature, ts)
+    store.add_message(space_id, "state", message_hash, path, prev_hash, data, keypair["id"], signature, ts, state_head=prev_hash)
 
 
 class Runner:

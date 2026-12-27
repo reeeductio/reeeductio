@@ -101,7 +101,7 @@ print(tid.data.hex())  # Raw 32-byte data as hex
 
 ### Message Signatures
 
-Signatures are computed over the label `reeeductio message v1|` followed by the **complete typed identifier** (33 bytes: header + hash), not just the raw hash. The label keeps message signatures apart from every other kind of signature made with the same key (login, data entries, registrations); see [SIGNATURES.md](SIGNATURES.md).
+Signatures are computed over the label `reeeductio message v2|` followed by the **complete typed identifier** (33 bytes: header + hash), not just the raw hash. The label keeps message signatures apart from every other kind of signature made with the same key (login, data entries, registrations); see [SIGNATURES.md](SIGNATURES.md). The identifier header remains version 0; v2 versions the message hash and signature semantics, not the identifier encoding.
 
 ```python
 # crypto.py verifies the type header before signature verification
@@ -111,7 +111,7 @@ def verify_message_signature(message_hash: str, signature: bytes,
     if tid.id_type != IdType.MESSAGE:
         raise ValueError("Expected MESSAGE type")
 
-    # "reeeductio message v1|" + full 33-byte identifier
+    # "reeeductio message v2|" + full 33-byte identifier
     return signatures.verify(
         signatures.message_signing_input(tid.to_bytes()), signature, sender_public_key
     )

@@ -55,7 +55,7 @@ export class Runner {
   msg(topic: string, path: string, sender: string, value: unknown): Message {
     this.ts += 1;
     const data = value === null ? '' : encodeBase64(new TextEncoder().encode(JSON.stringify(value)));
-    return { message_hash: `M${this.ts}`, topic_id: topic, type: path, prev_hash: null, data, sender, signature: '', server_timestamp: this.ts };
+    return { message_hash: `M${this.ts}`, topic_id: topic, type: path, prev_hash: null, state_head: null, data, sender, signature: '', server_timestamp: this.ts };
   }
 
   apply(m: Message): void {

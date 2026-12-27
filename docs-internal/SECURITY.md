@@ -23,19 +23,34 @@ Each update to the Space state is transmitted and stored as a message in the spe
 
 The validity of the state can be verified by replaying the sequence of updates, verifying that each update is authorized under the previous state.
 
+### Signed State Anchors and Live Streams (M2)
+
+Message signature v2 includes a required-but-nullable `state_head` in the message hash and signature. The hash uses a binary length-prefixed frame, so `|` inside a field cannot change field boundaries or enable re-splitting. Topic and type use restricted slug forms, and data must be canonical standard base64 (or empty), with strict validation on every posting and verification path. Regular messages authorize the sender at that signed position in the verified state chain; unknown anchors are rejected, while valid historical anchors remain readable. State messages additionally require `state_head == prev_hash`, including in direct chain validators. An honest backend checks the anchor before authorization and re-checks both destination and state heads in the append transaction. SDK APPEND retries re-sign with fresh heads; explicit CAS is one attempt. State synchronization is serialized with stream/reset/data-head operations, and durable plus Space-lifetime topic heads are reconciled before stream or historical cache commits. Every returned historical row must have proven hash-chain ancestry; proof-only fetches are authorized, store membership alone is not ancestry proof, and every proven descendant advances the Space anchor even when not cached. Unproven forks fail without cache or head mutation within the SDK's **one-active-writer-per-mutable-store** boundary. Sequential reopen/share is supported; concurrent independent Space writers on one store are unsupported and require separate stores.
+
+State-anchor conflicts use `StateHeadConflictError`, a `ChainConflictError` subclass, so existing retry handlers remain compatible while callers can distinguish them from destination-topic and KV-row conflicts. Both SDKs accept only structured `state_head_conflict` codes or exact normalized state-head details for this subclass; generic, misleading, topic, and KV path/replay/operation conflicts remain base `ChainConflictError`.
+
+The TypeScript Space-wide queue intentionally remains held across network fetches to preserve anchor atomicity, so unrelated work in one Space can wait. Firestore also retains a parent-topic read for every message list because message documents cannot prove the parent schema marker. These are documented throughput costs. Python replay copying now isolates mutable containers while sharing only immutable verified entries; its 10,000-message median fell from 44.412 ms to 0.1037 ms. Both SDKs still copy chain/history containers linearly rather than providing O(1) snapshots.
+
+V1 message signatures and the superseded pipe-joined v2 encoding are rejected with no fallback; existing spaces must be recreated, and legacy message stores fail fast rather than inventing null anchors.
+
+Live WebSocket streams also keep a connection-local high-water mark over fully verified and accepted arrivals. Older live arrivals fail explicitly, invalid messages do not advance the mark, and REST history, gap fills, and replay are exempt. Reconnects and subscription changes reset **only the mark** after a successful verified sync; topic fork heads survive, and failed sync leaves both unchanged. Both SDKs keep topic fork heads for the Space lifetime and serialize stream operations across that Space, preventing overlapping connections from committing from the same old head. TypeScript shares its heads and serialization domain across all MessageStreams from one Space; Python reuses one sync/async stream-state object and lock per Space. Each connection retains its own high-water mark. A new Space instance or client process still cannot detect forks it never observed.
+
+These mechanisms make the authorization anchor tamper-evident; they do **not** prove freshness, prevent replay or omission of old signed messages, protect an offline victim, provide global ordering, or defend against server–user collusion. Clock-based expiry remains the separate honest-server-only defense and accepted compromised-server risk described below.
+
 ### Blob Integrity
 Blobs are identified by the SHA-256 hash of their content. The server checks the hash when a blob is uploaded directly, and S3 upload URLs enforce the SHA-256 checksum. The backend doesn't re-check it on download, so the clients do: both SDKs hash every downloaded blob (direct, presigned URL or redirect) and reject content whose blob ID doesn't match the one requested, before returning any bytes. On upload, the SDKs always use the blob ID they computed themselves and reject a server reply that names a different one. Presigned URLs must be `https` (`http` only for localhost).
 
 ### KV Data Store Integrity
-Each entry the the Space's key-value store is signed by the user who uploaded it.  The signature covers both the state path (ie the key) and the data stored at that path (ie the value).
+Each entry in the Space's key-value store is signed by the user who uploaded it. The signature covers the space, state path (the key), data (the value), writer timestamp, and signed `state_head`.
+
+Automatic SDK writes require an explicit verified-head provider backed by a freshly synchronized state replay, including OPAQUE flows; every retry re-synchronizes and re-signs. An explicit string or null anchor instead selects one caller-responsible CAS attempt. Omitting both, supplying both, or supplying a malformed anchor fails before data-write I/O. A server-provided head signature alone is not proof of chain membership or currency. High-level reads synchronize and authorize the signer at the entry's verified historical anchor; low-level signature-only helpers do not prove write authorization.
+
+The honest backend captures the state head before stateful authorization and uses conditional set/delete transactions that recheck the head and KV-row path, replay ordering, and expected operation. SQLite takes its message write lock before those reads; Firestore retries with fresh snapshots. Conflicts map to HTTP 409 and unsupported store pairings fail closed. These checks prevent a new write from committing with a stale authorization anchor, but do not completely revalidate every ownership/`must_be_owner` ordering condition or make tool-use reservation crash-atomic.
 
 **WARNING**
-Unlike the event-sourced key-value store for the space's state, the "data" kv store is not backed by a block chain of messages.
-Therefore entries in the kv data are not secure against a replacement attack, where a compromised server can replace the current value for a given key with any previous value for the same key.
+Unlike the event-sourced key-value store for the space's state, the "data" kv store is not backed by a chain of messages. Historical anchors remain valid on reads, so old signed entries remain replayable, including entries written before a revocation. A compromised server can omit an entry or replace the current value for a given key with any previous signed value for the same key. Conditional writes do not provide retroactive revocation or replay prevention.
 
-The attack can be mitigated somewhat because data entries are timestamped.
-A client that has the previous entry already cached can compare timestamps and see that a newer entry has been replaced by an older entry.
-However, a new client or one querying the given key for the first time will not detect the attack.
+The attack can be mitigated somewhat because data entries are timestamped. A client that has the previous entry already cached can compare timestamps and see that a newer entry has been replaced by an older entry. However, a new client or one querying the given key for the first time will not detect the attack; client-chosen timestamps are not a compromised-server freshness guarantee.
 
 The real solution is simply to store any security-sensitive kv data in the space's state rather than in the data store.
 
@@ -45,7 +60,7 @@ One Ed25519 identity key signs several kinds of object. Every signed input start
 | Kind | Signed input |
 |------|--------------|
 | Login | `reeeductio auth v1\|{space_id}\|{member_id}\|{challenge}` |
-| Message / state update | `reeeductio message v1\|` followed by the 33-byte typed message hash |
+| Message / state update | `reeeductio message v2\|` followed by the 33-byte typed message hash |
 | Data entry | `reeeductio data v1\|{space_id}\|{path}\|{data}\|{signed_at}\|{state_head}` |
 | Admin-space registration | `reeeductio space-registration v1\|{space_id}\|{created_by}\|{created_at}` |
 

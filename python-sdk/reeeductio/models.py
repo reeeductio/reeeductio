@@ -18,6 +18,10 @@ class Message:
 
     Messages form blockchain-like chains with hash pointers.
     For state messages, the type field contains the state path.
+
+    Verified entries stored in StateReplay are treated as immutable. Use
+    ``dataclasses.replace`` to derive a changed message for validation or tests;
+    mutating a verified entry would invalidate its hash and replay indexes.
     """
 
     message_hash: str  # 44-char base64 with type header
@@ -27,6 +31,7 @@ class Message:
     signature: str  # base64-encoded Ed25519 signature
     data: str  # base64-encoded encrypted data
     prev_hash: str | None  # 44-char base64 hash of previous message
+    state_head: str | None  # Verified state-chain anchor (required on the wire, null for empty state)
     server_timestamp: int  # Unix timestamp in milliseconds
 
     def is_state_message(self) -> bool:

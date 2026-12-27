@@ -8,6 +8,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import { Space } from '../client.js';
+import { StateReplay, authorizeMessage } from '../replay.js';
 import { generateKeyPair, toSpaceId, toUserId, toToolId, encodeBase64 } from '../crypto.js';
 import { ChainError, NotFoundError, UnauthorizedWriteError } from '../exceptions.js';
 import { setData } from '../kvdata.js';
@@ -305,7 +306,12 @@ describe('state replay', () => {
         await s.register(owner, alice, { tools: MAKE_TOOLS });
         await s.setJson(`auth/tools/${tid(tool)}`, { enabled: true, tool_id: tid(tool) }, alice);
         await s.setJson(`auth/tools/${tid(tool)}/rights/chat`, CHAT_WRITE, owner);
-        const msg = await makeSignedMessage(spaceId, 'chat', 'chat.text', null, 'hi', tool, { serverTimestamp: 10_000, asTool: true });
+        const stateHead = s.messages[s.messages.length - 1].message_hash;
+        const msg = await makeSignedMessage(spaceId, 'chat', 'chat.text', null, 'hi', tool, {
+          serverTimestamp: 10_000,
+          asTool: true,
+          stateHead,
+        });
         expect(messageAllowed((await space.syncState()).view(), spaceId, msg)).toBe(false);
         await s.setJson(`auth/users/${uid(alice)}/rights/chat`, CHAT_WRITE, owner);
         expect(messageAllowed((await space.syncState()).view(), spaceId, msg)).toBe(true);
@@ -410,21 +416,115 @@ describe('state replay', () => {
     });
   });
 
+  describe('verified state-entry integrity', () => {
+    it('rejects every changed field without advancing the verified replay', async () => {
+      const { owner, spaceId } = await setup();
+      const state = new StateChain(spaceId);
+      const genesis = await state.setJson('profiles/genesis', 0, owner);
+      const original = await state.setJson('profiles/a', 1, owner);
+      const replay = new StateReplay(spaceId);
+      await replay.apply(genesis);
+      await replay.apply(original);
+
+      const changes: Array<[keyof Message, unknown]> = [
+        ['data', encodeBase64(new Uint8Array([9]))],
+        ['signature', encodeBase64(new Uint8Array(64))],
+        ['prev_hash', null],
+        ['state_head', null],
+        ['topic_id', 'chat'],
+        ['type', 'profiles/other'],
+        ['server_timestamp', original.server_timestamp + 1000],
+      ];
+      for (const [field, value] of changes) {
+        const altered = { ...original, [field]: value } as Message;
+        expect(() => authorizeMessage(replay, altered), field).toThrow(/complete verified state chain entry|changed the timestamp/);
+        expect(replay.head).toBe(original.message_hash);
+        expect(replay.messages).toEqual([genesis, original]);
+      }
+    });
+  });
+
+  describe('clone isolation and immutable entries', () => {
+    it('copies replay structure while sharing only frozen verified messages', async () => {
+      const { owner, spaceId } = await setup();
+      const state = new StateChain(spaceId);
+      const first = await state.setJson('profiles/a', 1, owner);
+      const second = await state.setJson('profiles/b', 2, owner);
+      const original = new StateReplay(spaceId);
+      const firstInput = { ...first };
+      await original.apply(firstInput);
+      // The replay owns an immutable verified copy, not mutable caller data.
+      firstInput.data = encodeBase64(new Uint8Array([9]));
+      expect(original.messages[0].data).toBe(first.data);
+      await original.apply(second);
+
+      const cloned = original.clone();
+      expect(cloned.messages).not.toBe(original.messages);
+      expect(cloned.history).not.toBe(original.history);
+      expect(cloned.historyPositions).not.toBe(original.historyPositions);
+      expect(cloned.history.get('profiles/a')).not.toBe(original.history.get('profiles/a'));
+      expect(cloned.historyPositions.get('profiles/a')).not.toBe(original.historyPositions.get('profiles/a'));
+      expect(cloned.messages[0]).toBe(original.messages[0]);
+      expect(Object.isFrozen(cloned.messages[0])).toBe(true);
+
+      const third = await makeSignedMessage(
+        spaceId, 'state', 'profiles/c', second.message_hash, '3', owner,
+        { serverTimestamp: second.server_timestamp + 1, stateHead: second.message_hash }
+      );
+      await cloned.apply(third);
+      expect(cloned.head).toBe(third.message_hash);
+      expect(original.head).toBe(second.message_hash);
+      expect(original.messages).toHaveLength(2);
+      expect(cloned.messages).toHaveLength(3);
+      expect(original.view().get('profiles/c')).toBeNull();
+      expect(cloned.view().get('profiles/c')?.message_hash).toBe(third.message_hash);
+
+      // The reverse direction is isolated too: advancing the original does
+      // not append to the already-cloned cursor or its historical views.
+      const fourth = await makeSignedMessage(
+        spaceId, 'state', 'profiles/d', second.message_hash, '4', owner,
+        { serverTimestamp: second.server_timestamp + 2, stateHead: second.message_hash }
+      );
+      await original.apply(fourth);
+      expect(original.head).toBe(fourth.message_hash);
+      expect(cloned.head).toBe(third.message_hash);
+      expect(cloned.view().get('profiles/d')).toBeNull();
+
+      // Shared entries remain subject to the complete-entry check; sharing is
+      // not a bypass for a tampered row presented under a verified hash.
+      const tampered = { ...second, data: encodeBase64(new Uint8Array([8])) };
+      expect(() => authorizeMessage(cloned, tampered)).toThrow(/complete verified state chain entry/);
+    });
+  });
+
   describe('messages on other topics', () => {
-    it('checks senders against state as of their timestamp', async () => {
+    it('checks senders against the signed state anchor, not server_timestamp', async () => {
       const { owner, spaceId, server, space } = await setup();
       const alice = await generateKeyPair();
       await server.state.register(owner, alice, { chat: CHAT_WRITE }); // 100, 101
-      await server.state.add(`auth/users/${uid(alice)}`, '', owner); // 102: removed
+      const preRemovalHead = server.state.messages[server.state.messages.length - 1].message_hash;
+      const removal = await server.state.add(`auth/users/${uid(alice)}`, '', owner); // 102: removed
 
-      const before = await makeSignedMessage(spaceId, 'chat', 'chat.text', null, 'hi', alice, { serverTimestamp: 101 });
-      server.topics.set('chat', [before]);
-      expect((await space.getMessages('chat', undefined, { useCache: false })).messages).toHaveLength(1);
-
+      // Non-expiring rights at the signed historical head remain valid even when
+      // the server timestamp is after Alice's removal.
+      const before = await makeSignedMessage(spaceId, 'chat', 'chat.text', null, 'hi', alice, {
+        serverTimestamp: 101,
+        stateHead: preRemovalHead,
+      });
       const after = await makeSignedMessage(spaceId, 'chat', 'chat.text', before.message_hash, 'hi', alice, {
-        serverTimestamp: 102 + 10_000,
+        serverTimestamp: removal.server_timestamp + 10_000,
+        stateHead: preRemovalHead,
       });
       server.topics.set('chat', [before, after]);
+      expect((await space.getMessages('chat', undefined, { useCache: false })).messages).toHaveLength(2);
+
+      // A backdated timestamp cannot make a message signed at the post-removal
+      // head authorized: authorization uses that head, not the timestamp.
+      const backdated = await makeSignedMessage(spaceId, 'chat', 'chat.text', null, 'hi', alice, {
+        serverTimestamp: 101,
+        stateHead: removal.message_hash,
+      });
+      server.topics.set('chat', [backdated]);
       await expect(space.getMessages('chat', undefined, { useCache: false })).rejects.toThrow(UnauthorizedWriteError);
     });
 
@@ -432,8 +532,29 @@ describe('state replay', () => {
       const { owner, spaceId, server, space } = await setup();
       const alice = await generateKeyPair();
       await server.state.register(owner, alice, { other: { op: 'write', path: 'topics/other/{...}' } });
-      server.topics.set('chat', [await makeSignedMessage(spaceId, 'chat', 'chat.text', null, 'hi', alice, { serverTimestamp: 200 })]);
+      const stateHead = server.state.messages[server.state.messages.length - 1].message_hash;
+      server.topics.set('chat', [
+        await makeSignedMessage(spaceId, 'chat', 'chat.text', null, 'hi', alice, { serverTimestamp: 200, stateHead }),
+      ]);
       await expect(space.getMessages('chat', undefined, { useCache: false })).rejects.toThrow(UnauthorizedWriteError);
+    });
+
+    it('rejects a message anchored to an unknown state head', async () => {
+      const { owner, spaceId, server, space } = await setup();
+      const alice = await generateKeyPair();
+      await server.state.register(owner, alice, { chat: CHAT_WRITE });
+      const head = server.state.messages[server.state.messages.length - 1].message_hash;
+      const unknownStateMessage = await makeSignedMessage(spaceId, 'state', 'profiles/unknown', head, '1', owner, {
+        serverTimestamp: 102,
+      });
+      const msg = await makeSignedMessage(spaceId, 'chat', 'chat.text', null, 'hi', alice, {
+        serverTimestamp: 200,
+        stateHead: unknownStateMessage.message_hash,
+      });
+      server.topics.set('chat', [msg]);
+      await expect(space.getMessages('chat', undefined, { useCache: false })).rejects.toThrow(
+        /isn't in the verified state chain/
+      );
     });
   });
 

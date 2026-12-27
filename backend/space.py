@@ -23,8 +23,9 @@ import signatures
 from blob_store import BlobStore
 from authorization import AuthorizationEngine
 from identifiers import extract_public_key
+from message_frame import validate_topic_id, validate_message_hash
 from path_validation import validate_data_path, validate_user_path, PathValidationError
-from exceptions import ChainConflictError
+from exceptions import ChainConflictError, StateHeadConflictError
 import secrets
 import jwt
 
@@ -484,7 +485,8 @@ class Space:
         data: str,
         message_hash: str,
         signature: str,
-        token: str
+        token: str,
+        state_head: Optional[str]
     ) -> int:
         """
         Set state value by posting a message to the "state" topic.
@@ -495,6 +497,7 @@ class Space:
         Args:
             path: State path to set (becomes the message "type")
             prev_hash: Hash of previous message in state topic chain (None for first)
+            state_head: Signed state anchor; must equal prev_hash for state messages
             data: Base64-encoded state data
             message_hash: SHA256 hash of the message (client-computed)
             signature: Ed25519 signature over message_hash by sender
@@ -517,7 +520,8 @@ class Space:
             prev_hash=prev_hash,
             data=data,
             signature=signature,
-            token=token
+            token=token,
+            state_head=state_head
         )
 
     def list_state(self, prefix: str) -> List[Dict[str, Any]]:
@@ -538,7 +542,8 @@ class Space:
         prev_hash: Optional[str],
         data: str,
         signature: str,
-        token: str
+        token: str,
+        state_head: Optional[str]
     ) -> int:
         """
         Post a message to a topic with authentication and validation.
@@ -550,6 +555,7 @@ class Space:
             message_hash: SHA256 hash of the message
             msg_type: Message type (e.g., "chat.text", "chat.image")
             prev_hash: Hash of previous message in chain (None for first)
+            state_head: Required-nullable signed anchor, current at write time
             data: Base64-encoded encrypted message content
             signature: Base64-encoded Ed25519 signature
             token: JWT authentication token
@@ -559,10 +565,37 @@ class Space:
 
         Raises:
             ValueError: If auth fails, permission denied, or validation fails
+            ChainConflictError: If the destination or state anchor is stale
         """
-        # Authenticate
+        # Authenticate and complete all stateless validation before reading
+        # authorization state. The signed anchor must be explicit and canonical.
+        validate_topic_id(topic_id)
+        validate_message_hash(message_hash)
         user = self.authenticate_request(token)
         sender = user["id"]
+
+        # Validate the binary-v2 hash and signature before any stateful authorization.
+        expected_hash = self.compute_message_hash(
+            topic_id, msg_type, prev_hash, data, sender, state_head
+        )
+        if expected_hash != message_hash:
+            raise ValueError("Message hash mismatch")
+
+        signature_bytes = self.crypto.base64_decode(signature)
+        sender_bytes = extract_public_key(sender)
+        if not self.verify_message_signature(message_hash, signature_bytes, sender_bytes):
+            raise ValueError("Invalid message signature")
+
+        # Bracket the authorization sequence with an optimistic anchor check.
+        # add_message repeats this check in its append transaction, so a state
+        # append on another instance after this read still causes a conflict.
+        head = self.message_store.get_chain_head(self.space_id, "state")
+        current_state_head = head["message_hash"] if head else None
+        if state_head != current_state_head:
+            raise StateHeadConflictError(
+                f"State head conflict: message is anchored to {state_head}, "
+                f"current state head is {current_state_head}"
+            )
 
         # The message's timestamp, fixed up front: every authorization check
         # below is made as of this time, so a client replaying the chain can
@@ -586,17 +619,6 @@ class Space:
             sender, "create", f"topics/{topic_id}/messages/", at_time=server_timestamp
         ):
             raise ValueError("No post permission")
-
-        # Validate message hash
-        expected_hash = self.compute_message_hash(topic_id, msg_type, prev_hash, data, sender)
-        if expected_hash != message_hash:
-            raise ValueError("Message hash mismatch")
-
-        # Verify signature
-        signature_bytes = self.crypto.base64_decode(signature)
-        sender_bytes = extract_public_key(sender)
-        if not self.verify_message_signature(message_hash, signature_bytes, sender_bytes):
-            raise ValueError("Invalid message signature")
 
         # For state-events topic, also check state-specific authorization
         if topic_id == "state":
@@ -641,12 +663,13 @@ class Space:
                 data=data,
                 sender=sender,
                 signature=signature,
-                server_timestamp=server_timestamp
+                server_timestamp=server_timestamp,
+                state_head=state_head
             )
-        except ChainConflictError as e:
+        except ChainConflictError:
             self._release_tool_use(sender, reserved)
-            # Chain conflict - client needs to get new head and retry
-            raise ValueError(f"Chain conflict: {e}. Please get current chain head and retry.")
+            # Preserve the typed conflict for direct callers and HTTP 409 mapping.
+            raise
         except Exception:
             self._release_tool_use(sender, reserved)
             raise
@@ -672,7 +695,8 @@ class Space:
             "data": data,
             "sender": sender,
             "signature": signature,
-            "server_timestamp": server_timestamp
+            "server_timestamp": server_timestamp,
+            "state_head": state_head
         }
         await self.broadcast_message(message_dict)
 
@@ -702,6 +726,9 @@ class Space:
         Raises:
             ValueError: If auth fails or permission denied
         """
+        # Validate even when the topic has no messages.
+        validate_topic_id(topic_id)
+
         # Authenticate
         user = self.authenticate_request(token)
 
@@ -753,6 +780,9 @@ class Space:
         Raises:
             ValueError: If auth fails, permission denied, or message not found
         """
+        validate_topic_id(topic_id)
+        validate_message_hash(message_hash)
+
         # Authenticate
         user = self.authenticate_request(token)
 
@@ -850,6 +880,7 @@ class Space:
 
         Raises:
             ValueError: If auth fails or permission denied
+            ChainConflictError: If the state head or KV row changed
             PathValidationError: If path contains invalid characters or wildcards
         """
         # Validate before authentication, permission checks, signature
@@ -864,6 +895,15 @@ class Space:
         # Get current timestamp (before db operations)
         server_timestamp = int(time.time() * 1000)
 
+        # Bracket every stateful authorization read with this initial anchor.
+        # The conditional store revalidates it again in the write transaction.
+        head = self.message_store.get_chain_head(self.space_id, "state")
+        current_head = head["message_hash"] if head else None
+        if state_head != current_head:
+            raise StateHeadConflictError(
+                f"State head conflict: entry is anchored to {state_head}, current state head is {current_head}"
+            )
+
         # Tools: active, unexpired, under their use limit (counted below)
         use_limit = self._tool_write_gate(member["id"], server_timestamp)
 
@@ -872,16 +912,6 @@ class Space:
             raise ValueError("Signature is too far in the past")
         if signed_at - server_timestamp > CLOCK_SKEW_THRESHOLD:
             raise ValueError("Signature is too far in the future")
-
-        # The entry must be anchored to the current state head. Readers check
-        # the writer's rights as of state_head; the server checks them against
-        # current state. Requiring the two to be the same keeps them in step.
-        head = self.message_store.get_chain_head(self.space_id, "state")
-        current_head = head["message_hash"] if head else None
-        if state_head != current_head:
-            raise ValueError(
-                f"State head conflict: entry is anchored to {state_head}, current state head is {current_head}"
-            )
 
         # Fetch the current data (if any), rejecting a swapped record rather
         # than treating it as absent, and verify that we're not replacing a
@@ -908,7 +938,10 @@ class Space:
         # Save the data in the store, counting a tool's use first (H9)
         reserved = self._reserve_tool_use(member["id"], use_limit)
         try:
-            self.data_store.set_data(self.space_id, path, data, signature, signed_by, signed_at, state_head)
+            self.data_store.set_data_if_state_head(
+                self.space_id, path, data, signature, signed_by, signed_at,
+                state_head, operation, self.message_store
+            )
         except Exception:
             self._release_tool_use(member["id"], reserved)
             raise
@@ -929,6 +962,7 @@ class Space:
 
         Raises:
             ValueError: If auth fails or permission denied
+            ChainConflictError: If the state head or KV row changed
             PathValidationError: If path contains invalid characters or wildcards
         """
         path = self._validate_data_path(path)
@@ -936,20 +970,23 @@ class Space:
         # Authenticate
         member = self.authenticate_request(token)
 
+        # Capture the authorization anchor before every stateful check. The
+        # conditional transaction revalidates it and the stored KV path.
+        head = self.message_store.get_chain_head(self.space_id, "state")
+        expected_head = head["message_hash"] if head else None
+
         use_limit = self._tool_write_gate(member["id"], int(time.time() * 1000))
 
         # Check permission for this specific data path
         if not self.check_permission(member["id"], "delete", f"data/{path}"):
             raise ValueError(f"No delete permission for data path: {path}")
 
-        # Do not let a store-specific delete bypass the stored-path check.
-        # This read also ensures a swapped record is never treated as deletable.
-        self._get_data_at_path(path)
-
         # Remove the data from the store, counting a tool's use first
         reserved = self._reserve_tool_use(member["id"], use_limit)
         try:
-            self.data_store.delete_data(self.space_id, path)
+            self.data_store.delete_data_if_state_head(
+                self.space_id, path, expected_head, self.message_store
+            )
         except Exception:
             self._release_tool_use(member["id"], reserved)
             raise
@@ -1871,16 +1908,18 @@ class Space:
         msg_type: str,
         prev_hash: Optional[str],
         data: str,
-        sender: str
+        sender: str,
+        state_head: Optional[str]
     ) -> str:
-        """Compute the hash for a message"""
+        """Compute the v2 hash for a message, including its signed state anchor"""
         return self.crypto.compute_message_hash(
             self.space_id,
             topic_id,
             msg_type,
             prev_hash,
             data,
-            sender
+            sender,
+            state_head
         )
 
     def verify_message_signature(

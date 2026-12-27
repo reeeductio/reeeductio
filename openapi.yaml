@@ -642,8 +642,8 @@ paths:
                   description: |
                     Hash of the current state chain head (null if the state chain is empty),
                     covered by the signature. The server rejects a head that isn't current
-                    with 409; fetch the new head, re-sign and retry. Readers check the
-                    signer's rights as of this point in state.
+                    with 409; synchronize verified state, re-sign with the verified head,
+                    and retry. Readers check the signer's rights as of this point in state.
       responses:
         '200':
           description: Data updated successfully
@@ -668,6 +668,12 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '409':
+          description: State-head or data-row conflict; synchronize verified state and retry with a fresh signature
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 
   /spaces/{space_id}/state:
     get:
@@ -778,7 +784,7 @@ paths:
           application/json:
             schema:
               type: object
-              required: [prev_hash, data, message_hash, signature, signed_at]
+              required: [prev_hash, data, message_hash, signature, signed_at, state_head]
               properties:
                 prev_hash:
                   type: string
@@ -787,21 +793,29 @@ paths:
                   maxLength: 44
                   nullable: true
                   description: Typed message identifier of previous message in state topic (null for first state message)
+                state_head:
+                  type: string
+                  pattern: '^[A-Za-z0-9_-]{44}$'
+                  minLength: 44
+                  maxLength: 44
+                  nullable: true
+                  description: Required-but-nullable signed state-chain anchor; for state messages it must equal prev_hash
                 data:
                   type: string
                   format: base64
+                  pattern: '^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$'
                   maxLength: 102400
-                  description: Base64-encoded state data (max 100 KB)
+                  description: Canonical standard base64 state data (max 100 KB) with correct padding, or empty; strict re-encoding must match
                 message_hash:
                   type: string
                   pattern: '^[A-Za-z0-9_-]{44}$'
                   minLength: 44
                   maxLength: 44
-                  description: Typed message identifier (SHA256 hash with header, client-computed)
+                  description: Typed message identifier (header 0x30 plus SHA-256 of the binary length-prefixed frame, client-computed)
                 signature:
                   type: string
                   format: base64
-                  description: Ed25519 signature by sender over the bytes `reeeductio message v1|` followed by the 33 decoded bytes of message_hash
+                  description: Ed25519 signature by sender over the bytes `reeeductio message v2|` followed by the 33 decoded bytes of message_hash
                 signed_at:
                   type: integer
                   format: int64
@@ -834,7 +848,7 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
         '409':
-          description: Chain conflict (prev_hash doesn't match current head)
+          description: Chain conflict (prev_hash or signed state_head doesn't match the current head)
           content:
             application/json:
               schema:
@@ -908,14 +922,15 @@ paths:
           application/json:
             schema:
               type: object
-              required: [type, prev_hash, data, message_hash, signature]
+              required: [type, prev_hash, data, message_hash, signature, state_head]
               properties:
                 type:
                   type: string
+                  pattern: '^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$'
                   description: |
-                    Message type/category. For state messages in the "state" topic, this contains
-                    the state path (e.g., "auth/users/U_abc123"). For regular messages, can be used
-                    for app-specific categorization (e.g., "chat", "notification").
+                    Canonical message type/category: nonempty ASCII segments matching [A-Za-z0-9._-]+,
+                    separated by single slashes, with no leading/trailing slash, empty segment, pipe,
+                    whitespace, or wildcard. For state messages, this is the canonical state path.
                   example: "chat"
                 prev_hash:
                   type: string
@@ -924,21 +939,29 @@ paths:
                   maxLength: 44
                   nullable: true
                   description: Typed message identifier of previous message (null for first message)
+                state_head:
+                  type: string
+                  pattern: '^[A-Za-z0-9_-]{44}$'
+                  minLength: 44
+                  maxLength: 44
+                  nullable: true
+                  description: Required-but-nullable signed state-chain anchor, encoded as nullable_field after sender in the binary frame
                 data:
                   type: string
                   format: base64
+                  pattern: '^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$'
                   maxLength: 102400
-                  description: Encrypted message or state data (max 100 KB, base64-encoded)
+                  description: Encrypted message or state data (max 100 KB), as canonical standard base64 with correct padding, or empty; strict re-encoding must match
                 message_hash:
                   type: string
                   pattern: '^[A-Za-z0-9_-]{44}$'
                   minLength: 44
                   maxLength: 44
-                  description: Typed message identifier (SHA256 hash with header, client-computed)
+                  description: Typed message identifier (header 0x30 plus SHA-256 of the binary length-prefixed frame, client-computed)
                 signature:
                   type: string
                   format: base64
-                  description: Ed25519 signature by sender over the bytes `reeeductio message v1|` followed by the 33 decoded bytes of message_hash
+                  description: Ed25519 signature by sender over the bytes `reeeductio message v2|` followed by the 33 decoded bytes of message_hash
       responses:
         '201':
           description: Message created successfully
@@ -967,7 +990,7 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
         '409':
-          description: Chain conflict (prev_hash doesn't match current head)
+          description: Chain conflict (prev_hash or signed state_head doesn't match the current head)
           content:
             application/json:
               schema:
@@ -1387,7 +1410,7 @@ components:
         pattern: '^[a-z0-9][a-z0-9_-]{0,62}[a-z0-9]$'
         minLength: 2
         maxLength: 64
-      description: Topic identifier (slug format - lowercase alphanumeric, hyphens, underscores)
+      description: Topic identifier (2-64 chars, lowercase alphanumeric/hyphen/underscore, starting and ending alphanumeric)
 
     UserId:
       name: user_id
@@ -1414,22 +1437,27 @@ components:
   schemas:
     Message:
       type: object
+      required: [message_hash, topic_id, type, prev_hash, data, sender, signature, server_timestamp, state_head]
       properties:
         message_hash:
           type: string
           pattern: '^[A-Za-z0-9_-]{44}$'
           minLength: 44
           maxLength: 44
-          description: Typed message identifier
+          description: Typed message identifier (header 0x30 plus SHA-256 of the binary length-prefixed frame)
         topic_id:
           type: string
           pattern: '^[a-z0-9][a-z0-9_-]{0,62}[a-z0-9]$'
+          minLength: 2
+          maxLength: 64
+          description: Topic identifier (2-64 chars, lowercase alphanumeric/hyphen/underscore, starting and ending alphanumeric)
         type:
           type: string
+          pattern: '^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$'
           description: |
-            Message type/category. For state messages in the "state" topic, this field
-            contains the state path (e.g., "auth/users/U_abc123"). For regular messages,
-            this can be used for application-specific categorization (e.g., "chat", "notification").
+            Canonical message type/category: nonempty ASCII segments matching [A-Za-z0-9._-]+,
+            separated by single slashes, with no leading/trailing slash, empty segment, pipe,
+            whitespace, or wildcard. For state messages, this is the canonical state path.
           example: "auth/users/U_abc123"
         prev_hash:
           type: string
@@ -1438,11 +1466,19 @@ components:
           maxLength: 44
           nullable: true
           description: Typed message identifier of previous message
+        state_head:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{44}$'
+          minLength: 44
+          maxLength: 44
+          nullable: true
+          description: Required-but-nullable signed state-chain anchor, encoded as nullable_field after sender in the binary frame
         data:
           type: string
           format: base64
+          pattern: '^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$'
           maxLength: 102400
-          description: Encrypted message or state data (max 100 KB, base64-encoded)
+          description: Encrypted message or state data (max 100 KB), as canonical standard base64 with correct padding, or empty; strict re-encoding must match
         sender:
           type: string
           pattern: '^[A-Za-z0-9_-]{44}$'
@@ -1452,7 +1488,7 @@ components:
         signature:
           type: string
           format: base64
-          description: Ed25519 signature by sender over the bytes `reeeductio message v1|` followed by the 33 decoded bytes of message_hash
+          description: Ed25519 signature by sender over the bytes `reeeductio message v2|` followed by the 33 decoded bytes of message_hash
         server_timestamp:
           type: integer
           format: int64

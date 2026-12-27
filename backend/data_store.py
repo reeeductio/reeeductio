@@ -16,6 +16,7 @@ from crypto import CryptoUtils
 import signatures
 from identifiers import extract_public_key
 from path_validation import PathValidationError, validate_data_path
+from exceptions import ChainConflictError
 
 
 class DataStore(ABC):
@@ -89,6 +90,80 @@ class DataStore(ABC):
         public_key_bytes = extract_public_key(entry['signed_by'])
         return signatures.verify(signing_input, signature_bytes, public_key_bytes)
 
+    def _validate_conditional_stored_path(
+        self, path: str, current: Optional[Dict[str, Any]]
+    ) -> None:
+        """Revalidate a KV row inside a conditional write transaction."""
+        if current is not None and current.get("path") != path:
+            raise ChainConflictError(
+                f"Data path conflict: requested '{path}', stored '{current.get('path')}'"
+            )
+
+    def _revalidate_conditional_set(
+        self,
+        path: str,
+        current: Optional[Dict[str, Any]],
+        data: str,
+        signed_at: int,
+        expected_operation: str,
+    ) -> str:
+        """Return the still-valid operation or raise a conditional conflict.
+
+        These checks narrow KV races but do not revalidate must_be_owner or
+        prove every ownership/operation ordering guarantee.
+        """
+        self._validate_conditional_stored_path(path, current)
+        if current is not None:
+            current_timestamp = current.get("signed_at")
+            if current_timestamp is not None and current_timestamp > signed_at:
+                raise ChainConflictError(
+                    "Data replay conflict: signature is older than current data"
+                )
+
+        actual_operation = (
+            "delete" if data == ""
+            else "modify" if current is not None
+            else "create"
+        )
+        if actual_operation != expected_operation:
+            raise ChainConflictError(
+                f"Data operation conflict: expected {expected_operation}, "
+                f"actual operation is {actual_operation}"
+            )
+        return actual_operation
+
+    def set_data_if_state_head(
+        self,
+        space_id: str,
+        path: str,
+        data: str,
+        signature: str,
+        signed_by: str,
+        signed_at: int,
+        state_head: Optional[str],
+        expected_operation: str,
+        message_store,
+    ) -> None:
+        """Conditionally write only with explicit transactional store support.
+
+        Generic backends fail closed; they never fall back to raw ``set_data``.
+        """
+        raise NotImplementedError(
+            "Conditional data writes are unsupported for this store pairing"
+        )
+
+    def delete_data_if_state_head(
+        self,
+        space_id: str,
+        path: str,
+        expected_head: Optional[str],
+        message_store,
+    ) -> bool:
+        """Conditionally delete only with explicit transactional store support."""
+        raise NotImplementedError(
+            "Conditional data deletes are unsupported for this store pairing"
+        )
+
     @abstractmethod
     def get_data(
         self,
@@ -125,8 +200,10 @@ class DataStore(ABC):
         signed_at: int,
         state_head: Optional[str] = None
     ) -> None:
-        """
-        Set data value (create or update)
+        """Unchecked create/update primitive; not used by Space.
+
+        This method provides no state-head or KV-row race protection. Callers
+        requiring those guarantees must use ``set_data_if_state_head``.
 
         Args:
             space_id: Space identifier
@@ -141,8 +218,11 @@ class DataStore(ABC):
 
     @abstractmethod
     def delete_data(self, space_id: str, path: str) -> bool:
-        """
-        Delete data value
+        """Unchecked delete primitive; not used by Space.
+
+        This method provides no state-head or stored-row race protection.
+        Callers requiring those guarantees must use
+        ``delete_data_if_state_head``.
 
         Args:
             space_id: Space identifier

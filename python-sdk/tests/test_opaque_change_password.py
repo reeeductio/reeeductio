@@ -50,8 +50,10 @@ class FakeOpaqueBackend:
 
     def __init__(self):
         self.server = OpaqueServer()
-        # username -> {"record": dict, "signed_by": str}
+        # username -> record plus signed data-write metadata
         self.records: dict[str, dict] = {}
+        self.state = None
+        self.requests: list[tuple[str, str]] = []
 
     def _owner_conflict(self, username: str, caller: str) -> bool:
         existing = self.records.get(username)
@@ -60,6 +62,16 @@ class FakeOpaqueBackend:
     def handler(self, request: httpx.Request) -> httpx.Response:
         caller = request.headers.get(CALLER_HEADER, "")
         path = request.url.path
+        self.requests.append((request.method, path))
+
+        if request.method == "GET" and path.endswith("/topics/state/messages"):
+            import dataclasses
+            from .test_message_verification import select_messages
+
+            msgs = select_messages(self.state.messages if self.state else [], request.url.params)
+            return httpx.Response(
+                200, json={"messages": [dataclasses.asdict(m) for m in msgs], "has_more": False}
+            )
 
         if request.method == "POST" and path.endswith("/opaque/register/init"):
             body = json.loads(request.content)
@@ -89,7 +101,13 @@ class FakeOpaqueBackend:
             if self._owner_conflict(username, body["signed_by"]):
                 return httpx.Response(403, text="not owner")
             record = json.loads(base64.b64decode(body["data"]))
-            self.records[username] = {"record": record, "signed_by": body["signed_by"]}
+            self.records[username] = {
+                "record": record,
+                "signed_by": body["signed_by"],
+                "state_head": body["state_head"],
+                "signed_at": body["signed_at"],
+                "signature": body["signature"],
+            }
             return httpx.Response(200, json={"signed_at": body["signed_at"]})
 
         return httpx.Response(404, text=f"unexpected request {request.method} {path}")
@@ -127,6 +145,7 @@ def backend() -> FakeOpaqueBackend:
 def alice():
     kp = generate_keypair()
     return {
+        "keypair": kp,
         "user_id": kp.to_user_id(),
         "private_key": kp.private_key,
         "symmetric_root": os.urandom(32),
@@ -135,13 +154,39 @@ def alice():
     }
 
 
-def _keys(user: dict) -> dict:
-    return {
+def _keys(user: dict, head_provider=None) -> dict:
+    kwargs = {
         "user_id": user["user_id"],
         "private_key": user["private_key"],
         "symmetric_root": user["symmetric_root"],
         "user_symmetric_key": user["user_symmetric_key"],
     }
+    if head_provider is not None:
+        kwargs["head_provider"] = head_provider
+    return kwargs
+
+
+def _verified_provider(backend, user, *, asynchronous=False):
+    """Initialize a real chain and return a freshly replaying head provider."""
+    from reeeductio.replay import StateReplay
+    from .test_message_verification import StateChain
+
+    if backend.state is None:
+        backend.state = StateChain(user["space_id"])
+        backend.state.set_json("profiles/setup", {"ready": True}, user["keypair"])
+
+    def provider():
+        replay = StateReplay(user["space_id"])
+        for msg in backend.state.messages:
+            replay.apply(msg)
+        return replay.head
+
+    if asynchronous:
+        async def async_provider():
+            return provider()
+
+        return async_provider
+    return provider
 
 
 def _expected(user: dict) -> tuple[bytes, bytes, bytes]:
@@ -150,26 +195,34 @@ def _expected(user: dict) -> tuple[bytes, bytes, bytes]:
 
 class TestChangePasswordFunctions:
     def test_change_password_replaces_password_and_keeps_keys(self, backend, alice):
+        provider = _verified_provider(backend, alice)
         with backend.sync_client(alice["user_id"]) as client:
-            opaque_register(client, alice["space_id"], "alice", "old-pass", **_keys(alice))
+            opaque_register(client, alice["space_id"], "alice", "old-pass", **_keys(alice, provider))
             assert backend.login("alice", "old-pass") == _expected(alice)
 
-            result = opaque_change_password(client, alice["space_id"], "alice", "new-pass", **_keys(alice))
+            result = opaque_change_password(
+                client, alice["space_id"], "alice", "new-pass", **_keys(alice, provider)
+            )
             assert result == "alice"
 
+        assert backend.records["alice"]["state_head"] == backend.state.messages[-1].message_hash
         assert backend.login("alice", "new-pass") == _expected(alice)
         with pytest.raises(OpaqueAuthenticationError):
             backend.login("alice", "old-pass")
 
     @pytest.mark.asyncio
     async def test_change_password_async(self, backend, alice):
+        provider = _verified_provider(backend, alice, asynchronous=True)
         async with backend.async_client(alice["user_id"]) as client:
-            await opaque_register_async(client, alice["space_id"], "alice", "old-pass", **_keys(alice))
+            await opaque_register_async(
+                client, alice["space_id"], "alice", "old-pass", **_keys(alice, provider)
+            )
             result = await opaque_change_password_async(
-                client, alice["space_id"], "alice", "new-pass", **_keys(alice)
+                client, alice["space_id"], "alice", "new-pass", **_keys(alice, provider)
             )
             assert result == "alice"
 
+        assert backend.records["alice"]["state_head"] == backend.state.messages[-1].message_hash
         assert backend.login("alice", "new-pass") == _expected(alice)
         with pytest.raises(OpaqueAuthenticationError):
             backend.login("alice", "old-pass")
@@ -182,18 +235,52 @@ class TestChangePasswordFunctions:
             "symmetric_root": alice["symmetric_root"],
             "user_symmetric_key": os.urandom(32),
         }
+        provider = _verified_provider(backend, alice)
         with backend.sync_client(alice["user_id"]) as client:
-            opaque_register(client, alice["space_id"], "alice", "alice-pass", **_keys(alice))
+            opaque_register(client, alice["space_id"], "alice", "alice-pass", **_keys(alice, provider))
 
         with backend.sync_client(mallory["user_id"]) as client:
             with pytest.raises(ValidationError, match="already registered by another user"):
-                opaque_change_password(client, alice["space_id"], "alice", "evil", **mallory)
+                opaque_change_password(client, alice["space_id"], "alice", "evil", **_keys(mallory, provider))
             with pytest.raises(ValidationError, match="already registered by another user"):
-                opaque_register(client, alice["space_id"], "alice", "evil", **mallory)
+                opaque_register(client, alice["space_id"], "alice", "evil", **_keys(mallory, provider))
 
         # Alice's record is untouched.
         assert backend.records["alice"]["signed_by"] == alice["user_id"]
         assert backend.login("alice", "alice-pass") == _expected(alice)
+
+    def test_head_spec_validation_precedes_opaque_io(self, backend, alice):
+        with backend.sync_client(alice["user_id"]) as client:
+            with pytest.raises(ValidationError, match="head_provider is required"):
+                opaque_register(client, alice["space_id"], "alice", "old-pass", **_keys(alice))
+            with pytest.raises(ValidationError, match="head_provider is required"):
+                opaque_change_password(client, alice["space_id"], "alice", "new-pass", **_keys(alice))
+
+            provider = _verified_provider(backend, alice)
+            with pytest.raises(ValidationError, match="mutually exclusive"):
+                opaque_register(
+                    client, alice["space_id"], "alice", "old-pass",
+                    state_head=None, head_provider=provider, **_keys(alice),
+                )
+        assert backend.requests == []
+
+    @pytest.mark.asyncio
+    async def test_async_head_spec_validation_precedes_opaque_io(self, backend, alice):
+        async with backend.async_client(alice["user_id"]) as client:
+            with pytest.raises(ValidationError, match="head_provider is required"):
+                await opaque_register_async(client, alice["space_id"], "alice", "old-pass", **_keys(alice))
+            with pytest.raises(ValidationError, match="head_provider is required"):
+                await opaque_change_password_async(
+                    client, alice["space_id"], "alice", "new-pass", **_keys(alice)
+                )
+
+            provider = _verified_provider(backend, alice, asynchronous=True)
+            with pytest.raises(ValidationError, match="mutually exclusive"):
+                await opaque_register_async(
+                    client, alice["space_id"], "alice", "old-pass",
+                    state_head=None, head_provider=provider, **_keys(alice),
+                )
+        assert backend.requests == []
 
 
 def _space(alice, cls=Space, user_symmetric_key="default"):
@@ -210,12 +297,14 @@ def _space(alice, cls=Space, user_symmetric_key="default"):
 
 class TestSpaceChangeOpaquePassword:
     def test_sync_uses_space_keys_and_client(self, backend, alice, monkeypatch):
+        _verified_provider(backend, alice)
         client = backend.sync_client(alice["user_id"])
         monkeypatch.setattr(Space, "client", property(lambda self: client))
         space = _space(alice)
         space.opaque_register("alice", "old-pass")
 
         assert space.change_opaque_password("alice", "new-pass") == "alice"
+        assert backend.records["alice"]["state_head"] == backend.state.messages[-1].message_hash
         assert backend.login("alice", "new-pass") == _expected(alice)
         with pytest.raises(OpaqueAuthenticationError):
             backend.login("alice", "old-pass")
@@ -231,6 +320,7 @@ class TestSpaceChangeOpaquePassword:
 
     @pytest.mark.asyncio
     async def test_async_uses_space_keys_and_client(self, backend, alice, monkeypatch):
+        _verified_provider(backend, alice, asynchronous=True)
         client = backend.async_client(alice["user_id"])
 
         async def get_client(self):
@@ -243,6 +333,7 @@ class TestSpaceChangeOpaquePassword:
         assert backend.login("alice", "old-pass") == _expected(alice)
 
         assert await space.change_opaque_password("alice", "new-pass") == "alice"
+        assert backend.records["alice"]["state_head"] == backend.state.messages[-1].message_hash
         assert backend.login("alice", "new-pass") == _expected(alice)
         with pytest.raises(OpaqueAuthenticationError):
             backend.login("alice", "old-pass")

@@ -74,6 +74,18 @@ class ChainConflictError(ChainError, ConflictError):
     pass
 
 
+class StateHeadConflictError(ChainConflictError):
+    """A write conflict (HTTP 409) caused by a stale or unverified state_head.
+
+    This is a ChainConflictError so existing automatic retries and caller
+    ``except ChainConflictError`` blocks continue to handle state-anchor races.
+    Catch this subclass when the caller needs to distinguish a state-head race
+    from an ordinary topic prev_hash conflict.
+    """
+
+    pass
+
+
 class NotFoundError(ReeeductioError):
     """Raised when a requested resource is not found."""
 

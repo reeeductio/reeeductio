@@ -15,9 +15,9 @@ import json
 import httpx
 import pytest
 
-from reeeductio import SignatureError, ValidationError
+from reeeductio import SignatureError, ValidationError, kvdata
 from reeeductio.client import AsyncSpace, Space
-from reeeductio.crypto import generate_keypair
+from reeeductio.crypto import encode_base64, generate_keypair
 
 from .parity import both_classes, call
 
@@ -262,36 +262,78 @@ async def test_user_private_entries_swapped_within_namespace_rejected(server, ow
 
 
 @both_classes
-async def test_write_retries_with_fresh_state_head(server, owner, monkeypatch, cls):
-    """The server rejects a stale state head with 409; the SDK re-signs with the new head."""
-    import dataclasses
-
-    from .test_message_verification import make_msg
+async def test_write_retries_with_fresh_verified_state_head(server, owner, monkeypatch, cls):
+    """A high-level write re-syncs a real StateChain and re-signs the new head after 409."""
+    from .test_message_verification import StateChain
 
     sid = owner.to_space_id()
-    m0 = make_msg(sid, "state", "profiles/a", None, b"a", owner, ts=1)
-    m1 = make_msg(sid, "state", "profiles/b", m0.message_hash, b"b", owner, ts=2)
-    heads = iter([m0, m1])
+    server.state = StateChain(sid)
+    m0 = server.state.set_json("profiles/a", 1, owner)
     puts = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        parts = request.url.path.strip("/").split("/", 3)
-        if parts[2] == "topics":
-            return httpx.Response(200, json={"messages": [dataclasses.asdict(next(heads))], "has_more": False})
-        body = json.loads(request.content)
-        puts.append(body["state_head"])
-        if len(puts) == 1:
-            return httpx.Response(409, json={"detail": "State head conflict"})
-        server.entries[(parts[1], parts[3])] = body
-        return httpx.Response(200, json={"path": parts[3], "signed_at": body["signed_at"]})
+        if request.method == "PUT":
+            body = json.loads(request.content)
+            puts.append(body)
+            if len(puts) == 1:
+                server.state.set_json("profiles/b", 2, owner)
+                return httpx.Response(409, json={"detail": "State head conflict"})
+        return server.handler(request)
 
     space = make_space(server, owner, space_id=sid, cls=cls)
     client_cls = httpx.AsyncClient if cls is AsyncSpace else httpx.Client
     space._test_client = client_cls(base_url=BASE_URL, transport=httpx.MockTransport(handler))
     monkeypatch.setattr("reeeductio.kvdata._head_backoff_seconds", lambda attempt: 0)
 
+    sync_calls = 0
+    original_sync = space.sync_state
+    if cls is AsyncSpace:
+        async def counted_sync():
+            nonlocal sync_calls
+            sync_calls += 1
+            return await original_sync()
+    else:
+        def counted_sync():
+            nonlocal sync_calls
+            sync_calls += 1
+            return original_sync()
+    monkeypatch.setattr(space, "sync_state", counted_sync)
+
+    class FakeNow:
+        def __init__(self, milliseconds):
+            self.milliseconds = milliseconds
+
+        def timestamp(self):
+            return self.milliseconds / 1000
+
+    class FakeDateTime:
+        values = iter([1000, 2000])
+
+        @classmethod
+        def now(cls, tz):
+            return FakeNow(next(cls.values))
+
+    monkeypatch.setattr("reeeductio.kvdata.datetime", FakeDateTime)
     await call(space.set_plaintext_data("notes/a", b"hello"))
-    assert puts == [m0.message_hash, m1.message_hash]
+
+    m1 = server.state.messages[-1]
+    assert sync_calls == 2
+    assert [body["state_head"] for body in puts] == [m0.message_hash, m1.message_hash]
+    assert [body["signed_at"] for body in puts] == [1000, 2000]
+    assert puts[0]["signature"] != puts[1]["signature"]
+    for body, head in zip(puts, (m0, m1), strict=True):
+        expected_signature = kvdata.compute_data_signature(
+            space_id=sid,
+            path="notes/a",
+            data=b"hello",
+            signed_at=body["signed_at"],
+            private_key=owner.private_key,
+            state_head=head.message_hash,
+        )
+        assert body["signature"] == encode_base64(expected_signature)
+    assert space._state_replay is not None
+    assert space._state_replay.head == m1.message_hash
+    assert space._state_replay.messages == server.state.messages
     assert server.entries[(sid, "notes/a")]["state_head"] == m1.message_hash
 
 

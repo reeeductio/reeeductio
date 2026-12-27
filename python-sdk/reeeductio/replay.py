@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 
 from .authz import state_write_rejection
 from .exceptions import ChainError, UnauthorizedWriteError
-from .messages import verify_message
+from .messages import validate_message_fields, validate_state_anchor, verify_message
 from .models import Message
 
 
@@ -60,10 +60,26 @@ class StateReplay:
     space_id: str
     messages: list[Message] = field(default_factory=list)
     _index: dict[str, int] = field(default_factory=dict)
-    _timestamps: list[int] = field(default_factory=list)
     # path -> values in chain order (None for a delete), and their positions
     _history: dict[str, list[Message | None]] = field(default_factory=dict)
     _history_positions: dict[str, list[int]] = field(default_factory=dict)
+
+    def copy(self) -> StateReplay:
+        """Copy every mutable container, sharing only immutable verified messages.
+
+        Message entries are never mutated after verification. Lists, dictionaries,
+        and per-path history remain isolated so a candidate can be applied or
+        rejected without changing the committed replay (or vice versa).
+        """
+        return StateReplay(
+            space_id=self.space_id,
+            messages=self.messages.copy(),
+            _index=self._index.copy(),
+            _history={path: values.copy() for path, values in self._history.items()},
+            _history_positions={
+                path: positions.copy() for path, positions in self._history_positions.items()
+            },
+        )
 
     @property
     def head(self) -> str | None:
@@ -85,6 +101,7 @@ class StateReplay:
             UnauthorizedWriteError: If the state before it didn't allow it
         """
         verify_message(self.space_id, msg, topic_id="state")
+        validate_state_anchor(msg.topic_id, msg.prev_hash, msg.state_head)
         if msg.prev_hash != self.head:
             raise ChainError(
                 f"State message {msg.message_hash} links to {msg.prev_hash}, but the verified head is {self.head}: "
@@ -99,7 +116,6 @@ class StateReplay:
         position = len(self.messages)
         self.messages.append(msg)
         self._index[msg.message_hash] = position
-        self._timestamps.append(msg.server_timestamp)
         # verify_message has checked that data is a string; empty data is a delete
         self._history.setdefault(msg.type, []).append(None if msg.data == "" else msg)
         self._history_positions.setdefault(msg.type, []).append(position)
@@ -142,48 +158,48 @@ class StateReplay:
         position = self._index.get(message_hash)
         return None if position is None else _View(self, position)
 
-    def view_at_time(self, timestamp: int) -> _View:
-        """State including every message with server_timestamp <= timestamp."""
-        return _View(self, bisect.bisect_right(self._timestamps, timestamp) - 1)
-
     def get(self, path: str) -> Message | None:
         """Current verified value at path, or None if there is none (never set, or deleted)."""
         return self.view().get(path)
 
 
-# How far after a message's timestamp a state change may still count for it.
-# The server gives a message its timestamp before checking permission, so a
-# grant committed while the post is in flight can have a later timestamp yet
-# still have been in force for the check. A grant within this window of a
-# message is accepted for it. Revocations aren't affected: a message after a
-# removal isn't allowed by the state at or after the removal either.
-MESSAGE_STATE_SLACK_MS = 5_000
-
-
 def authorize_message(replay: StateReplay, msg: Message) -> None:
-    """
-    Check a verified message against verified state.
+    """Authorize a verified message at its signed state anchor, never at its timestamp.
 
-    A state message must be part of the verified chain. Any other message's
-    sender must have been allowed to post to its topic as of its timestamp.
-
-    Raises:
-        ChainError: If a state message isn't in the verified chain
-        UnauthorizedWriteError: If the sender wasn't allowed to post
+    Historical anchors remain valid. Null selects the verified empty state; any
+    other anchor must identify a message in the verified state chain. Fields are
+    revalidated here so cached/legacy rows fail closed instead of becoming null.
     """
-    if msg.topic_id == "state":
-        if not replay.contains(msg.message_hash):
-            raise ChainError(f"State message {msg.message_hash} isn't in the verified state chain")
+    validate_message_fields(msg)
+    verified = replay.get_message(msg.message_hash)
+    if verified is not None:
+        # Look up the verified entry before trusting the incoming topic: changing
+        # topic_id or any other field must not bypass complete-entry comparison.
+        if verified.server_timestamp != msg.server_timestamp:
+            raise ChainError(f"The server changed the timestamp of state message {msg.message_hash}")
+        if verified != msg:
+            raise ChainError(
+                f"State message {msg.message_hash} does not match the complete verified state chain entry"
+            )
+        validate_state_anchor(verified.topic_id, verified.prev_hash, verified.state_head)
         return
+
+    validate_state_anchor(msg.topic_id, msg.prev_hash, msg.state_head)
+    if msg.topic_id == "state":
+        raise ChainError(f"State message {msg.message_hash} isn't in the verified state chain")
     from .authz import message_allowed
 
-    ts = msg.server_timestamp
-    if message_allowed(replay.view_at_time(ts), replay.space_id, msg) or message_allowed(
-        replay.view_at_time(ts + MESSAGE_STATE_SLACK_MS), replay.space_id, msg
-    ):
+    view = replay.view_at_head(msg.state_head)
+    if view is None:
+        raise ChainError(
+            f"Message {msg.message_hash} is anchored to state {msg.state_head}, "
+            "which isn't in the verified state chain"
+        )
+    if message_allowed(view, replay.space_id, msg):
         return
     raise UnauthorizedWriteError(
-        f"Message {msg.message_hash} from {msg.sender} wasn't allowed in topic {msg.topic_id!r}"
+        f"Message {msg.message_hash} from {msg.sender} wasn't allowed in topic {msg.topic_id!r} "
+        f"at state head {msg.state_head}"
     )
 
 

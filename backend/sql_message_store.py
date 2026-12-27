@@ -10,7 +10,7 @@ from abc import abstractmethod
 from typing import Optional, List, Dict, Any, ContextManager
 from contextlib import contextmanager
 from message_store import MessageStore
-from exceptions import ChainConflictError
+from exceptions import ChainConflictError, StateHeadConflictError
 
 
 class SqlMessageStore(MessageStore):
@@ -60,10 +60,12 @@ class SqlMessageStore(MessageStore):
     def _begin_write(self, cursor) -> None:
         """
         Start a write transaction that holds the database's write lock from its
-        first statement, so a read-check-write sequence (the chain head check,
-        the use-limit check) is atomic. Subclasses override this with their
-        database's syntax; the default relies on the driver's implicit
-        transaction, which is only safe for a single writer.
+        first statement, so both head checks and the append are atomic.
+        Subclasses override this with their database's syntax.
+
+        The no-op base implementation is NOT safe for a future shared
+        multi-writer SQL backend: its driver must provide a real write lock or
+        serializable compare-and-swap before this class is used there.
         """
         pass
 
@@ -85,7 +87,8 @@ class SqlMessageStore(MessageStore):
                     data TEXT NOT NULL,
                     sender TEXT NOT NULL,
                     signature TEXT NOT NULL,
-                    server_timestamp INTEGER NOT NULL
+                    server_timestamp INTEGER NOT NULL,
+                    state_head TEXT
                 )
             """)
 
@@ -138,6 +141,7 @@ class SqlMessageStore(MessageStore):
                     sender TEXT NOT NULL,
                     signature TEXT NOT NULL,
                     server_timestamp INTEGER NOT NULL,
+                    state_head TEXT,
                     PRIMARY KEY (space_id, path)
                 )
             """)
@@ -149,11 +153,46 @@ class SqlMessageStore(MessageStore):
                 )
             """)
 
+            self._check_message_schema(cursor)
             conn.commit()
 
         self._backfill_state_index()
 
-    STATE_INDEX_VERSION = "1"
+    MESSAGE_SCHEMA_VERSION = "2"
+
+    def _check_message_schema(self, cursor) -> None:
+        """Fail closed on pre-v2 schemas instead of inventing null anchors."""
+        ph = self._get_placeholder
+        try:
+            cursor.execute("SELECT state_head FROM messages LIMIT 0")
+            cursor.execute("SELECT state_head FROM state_current LIMIT 0")
+        except Exception as exc:
+            raise RuntimeError(
+                "Legacy message schema lacks state_head; recreate the space with the v2 message format"
+            ) from exc
+
+        cursor.execute(
+            f"SELECT value FROM store_meta WHERE key = {ph(0)}",
+            ("message_schema_version",)
+        )
+        marker = cursor.fetchone()
+        cursor.execute("SELECT COUNT(*) AS count FROM messages")
+        has_messages = cursor.fetchone()["count"] > 0
+        if marker is None:
+            if has_messages:
+                raise RuntimeError(
+                    "Legacy message rows have no v2 schema marker; recreate the space rather than backfilling state_head"
+                )
+            cursor.execute(
+                f"INSERT INTO store_meta (key, value) VALUES ({ph(0)}, {ph(1)})",
+                ("message_schema_version", self.MESSAGE_SCHEMA_VERSION)
+            )
+        elif marker["value"] != self.MESSAGE_SCHEMA_VERSION:
+            raise RuntimeError(
+                "Unsupported legacy message schema; recreate the space with the v2 message format"
+            )
+
+    STATE_INDEX_VERSION = "2"
 
     def _backfill_state_index(self) -> None:
         """
@@ -177,9 +216,9 @@ class SqlMessageStore(MessageStore):
                 return
             cursor.execute("""
                 INSERT INTO state_current
-                (space_id, path, message_hash, prev_hash, data, sender, signature, server_timestamp)
+                (space_id, path, message_hash, prev_hash, data, sender, signature, server_timestamp, state_head)
                 SELECT m.space_id, m.type, m.message_hash, m.prev_hash, m.data,
-                       m.sender, m.signature, m.server_timestamp
+                       m.sender, m.signature, m.server_timestamp, m.state_head
                 FROM messages m
                 WHERE m.topic_id = 'state' AND m.server_timestamp = (
                     SELECT MAX(m2.server_timestamp) FROM messages m2
@@ -202,17 +241,19 @@ class SqlMessageStore(MessageStore):
         data: str,
         sender: str,
         signature: str,
-        server_timestamp: int
+        server_timestamp: int,
+        state_head: Optional[str]
     ) -> None:
         """
-        Add a new message to a topic with atomic chain validation.
+        Add a new message with atomic destination and state-head validation.
 
         This implements compare-and-swap (CAS) on the chain head to prevent
         race conditions. The transaction ensures atomicity between checking
         the current head and inserting the new message.
 
         Raises:
-            ChainConflictError: If prev_hash doesn't match current chain head
+            ChainConflictError: If either destination prev_hash or the signed
+                state_head doesn't match its current chain head
         """
         ph = self._get_placeholder
 
@@ -251,26 +292,44 @@ class SqlMessageStore(MessageStore):
                     f"Another message was added concurrently."
                 )
 
-            # Build query with appropriate placeholders
-            placeholders = ", ".join([ph(i) for i in range(9)])
+            # Cross-topic CAS: the signed authorization anchor must still be
+            # current in this same write transaction. For a state append this
+            # reads the same head as above and enforces prev_hash == state_head.
+            cursor.execute(f"""
+                SELECT message_hash
+                FROM messages
+                WHERE space_id = {ph(0)} AND topic_id = 'state'
+                ORDER BY server_timestamp DESC
+                LIMIT 1
+            """, (space_id,))
+            state_row = cursor.fetchone()
+            current_state_head = state_row["message_hash"] if state_row else None
+            if current_state_head != state_head:
+                raise StateHeadConflictError(
+                    f"State head conflict: expected state_head={current_state_head}, "
+                    f"got {state_head}. Another state message was added concurrently."
+                )
 
-            # Insert message (chain validated - we own the new head)
+            # Build query with appropriate placeholders
+            placeholders = ", ".join([ph(i) for i in range(10)])
+
+            # Insert message (both heads validated - we own the new heads)
             cursor.execute(f"""
                 INSERT INTO messages
                 (space_id, topic_id, message_hash, type, prev_hash,
-                 data, sender, signature, server_timestamp)
+                 data, sender, signature, server_timestamp, state_head)
                 VALUES ({placeholders})
             """, (
                 space_id, topic_id, message_hash, msg_type, prev_hash,
-                data, sender, signature, server_timestamp
+                data, sender, signature, server_timestamp, state_head
             ))
 
             # Keep the current-state index in step, in the same transaction
             if topic_id == "state":
-                values = ", ".join([ph(i) for i in range(8)])
+                values = ", ".join([ph(i) for i in range(9)])
                 cursor.execute(f"""
                     INSERT INTO state_current
-                    (space_id, path, message_hash, prev_hash, data, sender, signature, server_timestamp)
+                    (space_id, path, message_hash, prev_hash, data, sender, signature, server_timestamp, state_head)
                     VALUES ({values})
                     ON CONFLICT (space_id, path) DO UPDATE SET
                         message_hash = excluded.message_hash,
@@ -278,10 +337,11 @@ class SqlMessageStore(MessageStore):
                         data = excluded.data,
                         sender = excluded.sender,
                         signature = excluded.signature,
-                        server_timestamp = excluded.server_timestamp
+                        server_timestamp = excluded.server_timestamp,
+                        state_head = excluded.state_head
                 """, (
                     space_id, msg_type, message_hash, prev_hash,
-                    data, sender, signature, server_timestamp
+                    data, sender, signature, server_timestamp, state_head
                 ))
 
             # Transaction commits on context exit
@@ -309,7 +369,7 @@ class SqlMessageStore(MessageStore):
 
             query = """
                 SELECT message_hash, topic_id, type, prev_hash,
-                       data, sender, signature, server_timestamp
+                       data, sender, signature, server_timestamp, state_head
                 FROM messages
                 WHERE space_id = {0} AND topic_id = {1}
             """
@@ -345,7 +405,8 @@ class SqlMessageStore(MessageStore):
                     "data": row["data"],
                     "sender": row["sender"],
                     "signature": row["signature"],
-                    "server_timestamp": row["server_timestamp"]
+                    "server_timestamp": row["server_timestamp"],
+                    "state_head": row["state_head"]
                 })
 
             return messages
@@ -370,7 +431,7 @@ class SqlMessageStore(MessageStore):
             cursor = conn.cursor()
             cursor.execute(f"""
                 SELECT message_hash, topic_id, type, prev_hash,
-                       data, sender, signature, server_timestamp
+                       data, sender, signature, server_timestamp, state_head
                 FROM messages
                 WHERE space_id = {ph(0)} AND topic_id = {ph(1)} AND message_hash = {ph(2)}
             """, (space_id, topic_id, message_hash))
@@ -387,7 +448,8 @@ class SqlMessageStore(MessageStore):
                 "data": row["data"],
                 "sender": row["sender"],
                 "signature": row["signature"],
-                "server_timestamp": row["server_timestamp"]
+                "server_timestamp": row["server_timestamp"],
+                "state_head": row["state_head"]
             }
 
             # Store in cache if present
@@ -447,7 +509,7 @@ class SqlMessageStore(MessageStore):
             cursor = conn.cursor()
             cursor.execute(f"""
                 SELECT message_hash, topic_id, type, prev_hash,
-                       data, sender, signature, server_timestamp
+                       data, sender, signature, server_timestamp, state_head
                 FROM messages
                 WHERE space_id = {ph(0)} AND topic_id = {ph(1)} AND type = {ph(2)}{time_filter}
                 ORDER BY server_timestamp DESC
@@ -466,7 +528,8 @@ class SqlMessageStore(MessageStore):
                 "data": row["data"],
                 "sender": row["sender"],
                 "signature": row["signature"],
-                "server_timestamp": row["server_timestamp"]
+                "server_timestamp": row["server_timestamp"],
+                "state_head": row["state_head"]
             }
 
     @staticmethod
@@ -479,7 +542,8 @@ class SqlMessageStore(MessageStore):
             "data": row["data"],
             "sender": row["sender"],
             "signature": row["signature"],
-            "server_timestamp": row["server_timestamp"]
+            "server_timestamp": row["server_timestamp"],
+            "state_head": row["state_head"]
         }
 
     def get_current_state(
@@ -492,7 +556,7 @@ class SqlMessageStore(MessageStore):
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(f"""
-                SELECT path, message_hash, prev_hash, data, sender, signature, server_timestamp
+                SELECT path, message_hash, prev_hash, data, sender, signature, server_timestamp, state_head
                 FROM state_current
                 WHERE space_id = {ph(0)} AND path = {ph(1)} AND data != ''
             """, (space_id, path))
@@ -511,7 +575,7 @@ class SqlMessageStore(MessageStore):
             # Paths are ASCII slugs, so every path starting with prefix sorts
             # in [prefix, prefix + U+FFFF). The range uses the primary key.
             cursor.execute(f"""
-                SELECT path, message_hash, prev_hash, data, sender, signature, server_timestamp
+                SELECT path, message_hash, prev_hash, data, sender, signature, server_timestamp, state_head
                 FROM state_current
                 WHERE space_id = {ph(0)} AND path >= {ph(1)} AND path < {ph(2)} AND data != ''
                 ORDER BY path

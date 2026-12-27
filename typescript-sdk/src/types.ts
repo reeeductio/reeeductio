@@ -60,8 +60,10 @@ export interface Message {
    * For regular messages, used for app-specific categorization.
    */
   type: string;
-  /** Typed message identifier of previous message (null for first message) */
+  /** Canonical typed message identifier of the previous message (null for the first message) */
   prev_hash: string | null;
+  /** Canonical typed message identifier of the verified state anchor (null for empty state) */
+  state_head: string | null;
   /** Encrypted message or state data (base64-encoded) */
   data: string;
   /** Typed user identifier of message sender (starts with 'U') */
@@ -80,6 +82,8 @@ export interface MessageCreate {
   type: string;
   /** Previous message hash (null for first message in topic) */
   prev_hash: string | null;
+  /** Verified state chain anchor (null for empty state) */
+  state_head: string | null;
   /** Encrypted data (base64-encoded) */
   data: string;
   /** Client-computed message hash */
@@ -171,6 +175,8 @@ export interface DataSetResponse {
 export interface StateSetRequest {
   /** Previous message hash in state topic */
   prev_hash: string | null;
+  /** State anchor; identical to prev_hash for every state message */
+  state_head: string | null;
   /** Base64-encoded state data */
   data: string;
   /** Client-computed message hash */

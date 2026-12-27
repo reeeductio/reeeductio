@@ -15,7 +15,7 @@ from __future__ import annotations
 import httpx
 
 from .exceptions import ValidationError
-from .messages import post_message, post_message_async, verify_message
+from .messages import message_from_dict, post_message, post_message_async, verify_message
 from .models import Message, MessageCreated
 
 
@@ -57,6 +57,7 @@ def set_state(
         prev_hash=prev_hash,
         sender_public_key_typed=sender_public_key_typed,
         sender_private_key=sender_private_key,
+        state_head=prev_hash,
     )
 
 
@@ -96,6 +97,7 @@ async def set_state_async(
         prev_hash=prev_hash,
         sender_public_key_typed=sender_public_key_typed,
         sender_private_key=sender_private_key,
+        state_head=prev_hash,
     )
 
 
@@ -136,7 +138,7 @@ def get_state_history(
         response = client.get(f"/spaces/{space_id}/state", params=params)
         response.raise_for_status()
         data = response.json()
-        messages = [Message(**msg) for msg in data.get("messages", [])]
+        messages = [message_from_dict(msg) for msg in data.get("messages", [])]
     except httpx.HTTPStatusError as e:
         raise ValidationError(f"Failed to get state history: {e.response.text}") from e
     except Exception as e:
@@ -181,7 +183,7 @@ async def get_state_history_async(
         response = await client.get(f"/spaces/{space_id}/state", params=params)
         response.raise_for_status()
         data = response.json()
-        messages = [Message(**msg) for msg in data.get("messages", [])]
+        messages = [message_from_dict(msg) for msg in data.get("messages", [])]
     except httpx.HTTPStatusError as e:
         raise ValidationError(f"Failed to get state history: {e.response.text}") from e
     except Exception as e:

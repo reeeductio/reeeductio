@@ -12,8 +12,9 @@ Total: 33 bytes raw = 44 bytes base64 (no padding)
 """
 
 import base64
+import binascii
 from enum import Enum
-from typing import Union
+from typing import Optional, Union
 
 
 class IdType(Enum):
@@ -265,6 +266,58 @@ def decode_identifier(encoded: str) -> TypedIdentifier:
         TypedIdentifier instance
     """
     return TypedIdentifier.from_base64(encoded)
+
+
+def decode_canonical_message_id(encoded: object) -> TypedIdentifier:
+    """Decode exactly a canonical, version-0 typed MESSAGE identifier.
+
+    Message anchors use this stricter decoder instead of the historically
+    lenient general identifier decoder. Padding, non-URL-safe alphabet
+    characters, non-zero trailing bits, other identifier types, and non-zero
+    identifier versions are all rejected.
+    """
+    if not isinstance(encoded, str) or len(encoded) != 44:
+        raise ValueError("Message identifier must be a 44-character string")
+    try:
+        raw = base64.b64decode(
+            encoded.encode("ascii"), altchars=b"-_", validate=True
+        )
+    except (UnicodeEncodeError, ValueError, binascii.Error) as exc:
+        raise ValueError("Message identifier is not canonical base64") from exc
+    if len(raw) != 33 or base64.urlsafe_b64encode(raw).decode("ascii") != encoded:
+        raise ValueError("Message identifier is not canonical base64")
+    tid = TypedIdentifier.from_bytes(raw)
+    if tid.id_type != IdType.MESSAGE:
+        raise ValueError(f"Expected MESSAGE type, got {tid.id_type.name}")
+    if tid.version != 0:
+        raise ValueError("Message identifier version must be 0")
+    return tid
+
+
+def validate_message_anchors(
+    topic_id: str,
+    prev_hash: object,
+    state_head: object,
+) -> tuple[Optional[str], Optional[str]]:
+    """Validate canonical anchors and the state-message predecessor invariant.
+
+    Null remains distinct from every string, including ``"null"``. The check
+    is historical and deliberately does not compare either anchor with the
+    current head; writers perform that separate freshness check.
+    """
+    validated = []
+    for field, value in (("prev_hash", prev_hash), ("state_head", state_head)):
+        if value is not None:
+            try:
+                decode_canonical_message_id(value)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Invalid {field}: expected a canonical typed MESSAGE identifier or null"
+                ) from exc
+        validated.append(value)
+    if topic_id == "state" and prev_hash != state_head:
+        raise ValueError("Invalid state_head: state messages require state_head == prev_hash")
+    return validated[0], validated[1]
 
 
 def extract_public_key(space_user_or_tool_id: str) -> bytes:

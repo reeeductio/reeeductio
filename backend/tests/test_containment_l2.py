@@ -88,15 +88,16 @@ def post_topic_message(space, topic_id, text, token, keypair):
     crypto = CryptoUtils()
     head = space.message_store.get_chain_head(space.space_id, topic_id)
     prev_hash = head["message_hash"] if head else None
+    state_head = conftest.current_state_head(space.message_store, space.space_id)
     data = base64.b64encode(text.encode()).decode()
     message_hash = crypto.compute_message_hash(
-        space.space_id, topic_id, "chat.text", prev_hash, data, keypair["id"]
+        space.space_id, topic_id, "chat.text", prev_hash, data, keypair["id"], state_head=state_head
     )
     signature = crypto.base64_encode(
         keypair["private"].sign(signatures.message_signing_input(message_hash))
     )
     return asyncio.run(space.post_message(
-        topic_id, message_hash, "chat.text", prev_hash, data, signature, token
+        topic_id, message_hash, "chat.text", prev_hash, data, signature, token, state_head=state_head
     ))
 
 

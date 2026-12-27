@@ -18,11 +18,11 @@ from __future__ import annotations
 import base64
 import binascii
 
-from .crypto import decode_urlsafe_base64, sign_data, verify_signature
+from .crypto import sign_data, verify_signature
 
 # Labels: "reeeductio <kind> v<N>|". Each ends in "|" and none is a prefix of another.
 AUTH_LABEL = b"reeeductio auth v1|"
-MESSAGE_LABEL = b"reeeductio message v1|"
+MESSAGE_LABEL = b"reeeductio message v2|"
 DATA_LABEL = b"reeeductio data v1|"
 SPACE_REGISTRATION_LABEL = b"reeeductio space-registration v1|"
 
@@ -55,14 +55,50 @@ def auth_signing_input(space_id: str, member_id: str, challenge: str) -> bytes:
     return AUTH_LABEL + f"{space_id}|{member_id}|{challenge}".encode("utf-8")
 
 
+def decode_canonical_message_id(value: object, *, field: str = "message_hash", nullable: bool = False) -> bytes | None:
+    """Decode a canonical typed MESSAGE ID, or an explicit null when ``nullable`` is true.
+
+    Canonical means unpadded URL-safe base64 which re-encodes to the exact input,
+    exactly 33 decoded bytes, and the MESSAGE header 0x30. No other identifier
+    type, empty string, padded/non-canonical encoding, or implicit null is accepted.
+    """
+    if value is None:
+        if nullable:
+            return None
+        raise ValueError(f"{field} must be a canonical typed MESSAGE ID, not null")
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{field} must be a canonical typed MESSAGE ID string" + (" or null" if nullable else ""))
+    try:
+        encoded = value.encode("ascii")
+        padded = encoded + b"=" * (-len(encoded) % 4)
+        raw = base64.b64decode(padded, altchars=b"-_", validate=True)
+    except (UnicodeEncodeError, binascii.Error, ValueError) as e:
+        raise ValueError(f"{field} is not canonical URL-safe base64") from e
+    canonical = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    if len(raw) != 33 or raw[0] != _MESSAGE_ID_HEADER or canonical != value:
+        raise ValueError(f"{field} is not a canonical typed MESSAGE ID")
+    return raw
+
+
+def validate_nullable_message_id(value: object, *, field: str) -> str | None:
+    """Validate and return a required-but-nullable typed MESSAGE ID without coercion."""
+    decode_canonical_message_id(value, field=field, nullable=True)
+    return value  # type: ignore[return-value]
+
+
 def message_signing_input(message_hash: str | bytes) -> bytes:
-    """``"reeeductio message v1|" + typed message ID bytes`` (33 bytes: 0x30 header + SHA-256).
+    """``"reeeductio message v2|" + typed message ID bytes`` (33 bytes: 0x30 header + SHA-256).
 
     Args:
-        message_hash: The typed message identifier, as its 44-char URL-safe
-            base64 string or its 33 raw bytes.
+        message_hash: The typed message identifier, as its canonical 44-char
+            URL-safe base64 string or its 33 raw bytes.
     """
-    typed = decode_urlsafe_base64(message_hash) if isinstance(message_hash, str) else bytes(message_hash)
+    typed = (
+        decode_canonical_message_id(message_hash)
+        if isinstance(message_hash, str)
+        else bytes(message_hash)
+    )
+    assert typed is not None
     if len(typed) != 33 or typed[0] != _MESSAGE_ID_HEADER:
         raise ValueError("Not a typed message identifier")
     return MESSAGE_LABEL + typed

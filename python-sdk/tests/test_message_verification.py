@@ -30,13 +30,19 @@ from .parity import both_classes, call
 BASE_URL = "http://fake-backend"
 
 
+_UNSET = object()
+
+
 def make_msg(
-    space_id, topic_id, msg_type, prev_hash, data: bytes, keypair, *, ts=1000, signer=None, as_tool=False
+    space_id, topic_id, msg_type, prev_hash, data: bytes, keypair, *, ts=1000, signer=None, as_tool=False,
+    state_head=_UNSET,
 ) -> Message:
-    """Build a message the way an honest client would, optionally signed by the wrong key."""
+    """Build a v2 message with a coherent anchor unless a test explicitly overrides it."""
     sender = keypair.to_tool_id() if as_tool else keypair.to_user_id()
     data_b64 = encode_base64(data)
-    message_hash = compute_message_hash(space_id, topic_id, msg_type, prev_hash, data_b64, sender)
+    if state_head is _UNSET:
+        state_head = prev_hash if topic_id == "state" else None
+    message_hash = compute_message_hash(space_id, topic_id, msg_type, prev_hash, data_b64, sender, state_head)
     signature = signatures.sign(signatures.message_signing_input(message_hash), (signer or keypair).private_key)
     return Message(
         message_hash=message_hash,
@@ -46,14 +52,18 @@ def make_msg(
         signature=encode_base64(signature),
         data=data_b64,
         prev_hash=prev_hash,
+        state_head=state_head,
         server_timestamp=ts,
     )
 
 
-def chain(space_id, topic_id, keypair, count, *, msg_type="chat.text", start_ts=1000) -> list[Message]:
+def chain(space_id, topic_id, keypair, count, *, msg_type="chat.text", start_ts=1000, state_head=_UNSET) -> list[Message]:
     msgs, prev = [], None
     for i in range(count):
-        m = make_msg(space_id, topic_id, msg_type, prev, f"m{i}".encode(), keypair, ts=start_ts + i)
+        m = make_msg(
+            space_id, topic_id, msg_type, prev, f"m{i}".encode(), keypair,
+            ts=start_ts + i, state_head=state_head,
+        )
         msgs.append(m)
         prev = m.message_hash
     return msgs
@@ -276,7 +286,15 @@ async def test_missing_data_rejected(space, server, owner, cls):
         await call(space.get_messages("chat", use_cache=False, validate_chain=False))
 
 
-@pytest.mark.parametrize("field,value", [("data", encode_base64(b"forged")), ("type", "chat.other"), ("prev_hash", None)])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("data", encode_base64(b"forged")),
+        ("type", "chat.other"),
+        ("prev_hash", None),
+        ("state_head", "MNr1AUDEsZQXLg2-zL1rLUTmASkxo9jSLQfPhUte8zUY"),
+    ],
+)
 @both_classes
 async def test_altered_message_rejected(space, server, owner, field, value, cls):
     msgs = chain(space.space_id, "chat", owner, 2)
@@ -478,8 +496,28 @@ BAD_FIELDS = [
     ("data", []),
     ("data", 0),
     ("data", {}),
+    ("data", "not base64!"),
+    ("data", "aGVsbG8"),
+    ("data", "aB=="),
+    ("data", "aGVsbG8-"),
+    ("data", "b|null"),
+    ("data", " "),
     ("topic_id", 1),
+    ("topic_id", ""),
+    ("topic_id", "a"),
+    ("topic_id", "Chat"),
+    ("topic_id", "chat|other"),
+    ("topic_id", "chat "),
     ("type", ["chat.text"]),
+    ("type", ""),
+    ("type", "/chat.text"),
+    ("type", "chat.text/"),
+    ("type", "chat//text"),
+    ("type", "chat|text"),
+    ("type", "chat text"),
+    ("type", "chat/{any}"),
+    ("type", "é"),
+    ("type", "t|MNr1AUDEsZQXLg2-zL1rLUTmASkxo9jSLQfPhUte8zUY"),
     ("sender", None),
     ("signature", 7),
     ("message_hash", {}),
@@ -489,6 +527,15 @@ BAD_FIELDS = [
     ("server_timestamp", True),
     ("server_timestamp", -(2**60)),
     ("prev_hash", 0),
+    ("prev_hash", ""),
+    ("prev_hash", "not base64!"),
+    ("prev_hash", "UAOhB7_zzhC-HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4"),
+    ("state_head", 0),
+    ("state_head", ""),
+    ("state_head", []),
+    ("state_head", "UAOhB7_zzhC-HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4"),
+    ("state_head", "MNr1AUDEsZQXLg2-zL1rLUTmASkxo9jSLQfPhUte8zUY="),
+    ("state_head", "MEjp92pzwPSZ/sS4dhG109sUTMnt6OfjHotO94M/3ZL3"),
 ]
 BAD_FIELD_IDS = [f"{f}={v!r}" for f, v in BAD_FIELDS]
 

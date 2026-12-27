@@ -22,17 +22,19 @@ export async function makeSignedMessage(
   prevHash: string | null,
   data: Uint8Array | string,
   keyPair: KeyPair,
-  options: { serverTimestamp?: number; signer?: KeyPair; asTool?: boolean } = {}
+  options: { serverTimestamp?: number; signer?: KeyPair; asTool?: boolean; stateHead?: string | null } = {}
 ): Promise<Message> {
   const sender = options.asTool ? toToolId(keyPair.publicKey) : toUserId(keyPair.publicKey);
   const dataB64 = encodeBase64(typeof data === 'string' ? stringToBytes(data) : data);
-  const messageHash = computeMessageHash(spaceId, topicId, type, prevHash, dataB64, sender);
+  const stateHead = options.stateHead !== undefined ? options.stateHead : topicId === 'state' ? prevHash : null;
+  const messageHash = computeMessageHash(spaceId, topicId, type, prevHash, dataB64, sender, stateHead);
   const signature = await sign(messageSigningInput(messageHash), (options.signer ?? keyPair).privateKey);
   return {
     message_hash: messageHash,
     topic_id: topicId,
     type,
     prev_hash: prevHash,
+    state_head: stateHead,
     data: dataB64,
     sender,
     signature: encodeBase64(signature),
@@ -46,13 +48,15 @@ export async function makeChain(
   topicId: string,
   keyPair: KeyPair,
   count: number,
-  type = 'chat.text'
+  type = 'chat.text',
+  stateHead: string | null = null
 ): Promise<Message[]> {
   const messages: Message[] = [];
   let prev: string | null = null;
   for (let i = 0; i < count; i++) {
     const msg = await makeSignedMessage(spaceId, topicId, type, prev, `m${i}`, keyPair, {
       serverTimestamp: 1000 + i,
+      stateHead: topicId === 'state' ? prev : stateHead,
     });
     messages.push(msg);
     prev = msg.message_hash;
@@ -89,6 +93,7 @@ export class StateChain {
     const msg = await makeSignedMessage(this.spaceId, 'state', path, last?.message_hash ?? null, data, signer, {
       serverTimestamp: last ? last.server_timestamp + 1 : 100,
       asTool: options.asTool,
+      stateHead: last?.message_hash ?? null,
     });
     this.messages.push(msg);
     return msg;

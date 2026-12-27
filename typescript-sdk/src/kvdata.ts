@@ -4,7 +4,8 @@
  * Provides utilities for reading and writing signed data entries.
  */
 
-import { dataSigningInput, sign, verify } from './signatures.js';
+import { dataSigningInput, isCanonicalNullableMessageId, sign, verify } from './signatures.js';
+import { createApiError, NotFoundError, SignatureError, ChainConflictError, ValidationError } from './exceptions.js';
 import {
   extractPublicKey,
   encodeBase64,
@@ -25,29 +26,30 @@ function headBackoff(attempt: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/**
- * Fetch and verify the current head of the state chain (null if empty).
- */
-export async function fetchStateHead(
-  fetchFn: typeof fetch,
-  baseUrl: string,
-  token: string,
-  spaceId: string
-): Promise<string | null> {
-  const url = `${baseUrl}/spaces/${spaceId}/topics/state/messages?from=${Number.MAX_SAFE_INTEGER}&to=0&limit=1`;
-  const response = await fetchFn(url, { method: 'GET', headers: { 'Authorization': `Bearer ${token}` } });
-  if (response.status === 404) return null; // Empty topic
-  if (!response.ok) {
-    throw createApiError(response.status, await parseError(response));
+export type HeadProvider = () => Promise<string | null>;
+
+function validateDataHeadAnchor(stateHead: unknown): asserts stateHead is string | null {
+  if (!isCanonicalNullableMessageId(stateHead)) {
+    throw new ValidationError('state_head must be null or a canonical typed message identifier');
   }
-  const result: unknown = await response.json();
-  validateMessagesResponse(result);
-  if (result.messages.length === 0) return null;
-  await verifyMessage(spaceId, result.messages[0], { topicId: 'state' });
-  return result.messages[0].message_hash;
 }
-import { createApiError, NotFoundError, SignatureError, ChainConflictError, ValidationError } from './exceptions.js';
-import { verifyMessage, validateMessagesResponse } from './messages.js';
+
+/** Validate that exactly one explicit anchor or verified-head provider was supplied. */
+export function validateHeadSpecification(
+  stateHead: string | null | undefined,
+  headProvider: HeadProvider | undefined
+): void {
+  if (stateHead !== undefined && headProvider !== undefined) {
+    throw new ValidationError('Provide either stateHead or headProvider, not both');
+  }
+  if (stateHead === undefined && headProvider === undefined) {
+    throw new ValidationError('An explicit stateHead or a verified headProvider is required');
+  }
+  if (headProvider !== undefined && typeof headProvider !== 'function') {
+    throw new ValidationError('headProvider must be a function returning a verified state head');
+  }
+  if (stateHead !== undefined) validateDataHeadAnchor(stateHead);
+}
 
 /**
  * Compute signature for data entry.
@@ -62,6 +64,9 @@ import { verifyMessage, validateMessagesResponse } from './messages.js';
  * @param privateKey - Signer's Ed25519 private key
  * @param stateHead - State chain head the entry is anchored to
  * @returns 64-byte signature
+ *
+ * The caller selects this anchor. Signing it proves neither currency, chain
+ * membership, nor authorization.
  */
 export async function computeDataSignature(
   spaceId: string,
@@ -105,6 +110,10 @@ export function validateDataEntryFields(entry: unknown, path: string): asserts e
 /**
  * Verify that a data entry was signed for this space and path.
  *
+ * This is only a signature/expected-signer check, not state-chain
+ * authorization. High-level callers must synchronize verified state and call
+ * authorizeDataEntry; valid historical anchors remain replayable.
+ *
  * The signature is checked against the space and path the caller asked for,
  * not anything the server reports, so the server cannot serve one path's
  * value in place of another's.
@@ -144,7 +153,8 @@ export async function verifyDataEntry(
 }
 
 /**
- * Get data value at path.
+ * Get data value at path. This low-level helper performs signature and
+ * expected-signer checks only, not state-chain authorization.
  *
  * @param fetchFn - Fetch function
  * @param baseUrl - API base URL
@@ -192,24 +202,17 @@ export async function getData(
 }
 
 /**
- * Set data value at path with cryptographic signature, anchored to a state head.
+ * Set data with exactly one explicit stateHead or a verified headProvider.
  *
- * By default the current state head is fetched and signed, and the write is
- * retried with a fresh head if state moves on first. Pass stateHead (a hash,
- * or null for an empty chain) to make exactly one attempt with it.
+ * A provider must return the head of a freshly synchronized, fully verified
+ * StateReplay. It is called afresh for every attempt; signed_at and the
+ * signature are recomputed each time. Only ChainConflictError is retried, up
+ * to four attempts. An explicit hash or null makes exactly one signing
+ * operation and one PUT, with no retry. Omission or supplying both is a
+ * ValidationError before any data-write HTTP request.
  *
- * @param fetchFn - Fetch function
- * @param baseUrl - API base URL
- * @param token - JWT bearer token
- * @param spaceId - Typed space identifier
- * @param path - Data path
- * @param data - Data to store
- * @param signedBy - Typed user/tool identifier of signer
- * @param privateKey - Signer's Ed25519 private key
- * @param stateHead - Omit to use the current state head. The server requires
- *   the current head; readers check the writer's rights as of this point in state.
- * @returns DataSetResponse with the path and timestamp
- * @throws ChainConflictError if the state head moved (on every attempt)
+ * Explicit anchors are caller-responsible: signing one does not prove its
+ * currency, chain membership, or the writer's authorization.
  */
 export async function setData(
   fetchFn: typeof fetch,
@@ -220,14 +223,16 @@ export async function setData(
   data: Uint8Array,
   signedBy: string,
   privateKey: Uint8Array,
-  stateHead?: string | null
+  stateHead?: string | null,
+  headProvider?: HeadProvider
 ): Promise<DataSetResponse> {
+  validateHeadSpecification(stateHead, headProvider);
   if (stateHead !== undefined) {
     return putData(fetchFn, baseUrl, token, spaceId, path, data, signedBy, privateKey, stateHead);
   }
   for (let attempt = 1; ; attempt++) {
-    const head = await fetchStateHead(fetchFn, baseUrl, token, spaceId);
     try {
+      const head = await headProvider!();
       return await putData(fetchFn, baseUrl, token, spaceId, path, data, signedBy, privateKey, head);
     } catch (e) {
       if (!(e instanceof ChainConflictError) || attempt >= MAX_STATE_HEAD_ATTEMPTS) throw e;
@@ -248,6 +253,8 @@ async function putData(
   privateKey: Uint8Array,
   stateHead: string | null
 ): Promise<DataSetResponse> {
+  // Provider results and explicit anchors are both checked before signing/I/O.
+  validateDataHeadAnchor(stateHead);
   // Current timestamp in milliseconds
   const signedAt = Date.now();
 

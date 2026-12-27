@@ -50,16 +50,9 @@ def pytest_addoption(parser):
 
 
 @pytest.fixture
-def temp_db_path():
-    """Create a temporary database file and clean it up after the test"""
-    with tempfile.NamedTemporaryFile(suffix='.db', delete=False) as f:
-        db_path = f.name
-
-    yield db_path
-
-    # Cleanup
-    if os.path.exists(db_path):
-        os.unlink(db_path)
+def temp_db_path(tmp_path):
+    """Return fresh SQLite storage; tmp_path also removes all sidecar DBs."""
+    return str(tmp_path / "test.db")
 
 
 @pytest.fixture
@@ -175,19 +168,9 @@ def user_keypair():
 #region Spaces
 
 @pytest.fixture
-def unique_admin_keypair(request):
-    """
-    Generate a unique admin keypair for each test to avoid conflicts.
-
-    Uses the test name to ensure uniqueness by hashing it and deriving
-    an ed25519 keypair, then encoding the space ID from the public key.
-    """
-    msg_to_hash = f"test-{request.node.name}"
-    hash_bytes = CryptoUtils.sha256_hash_str(msg_to_hash)
-
-    # Derive an ed25519 private key from the hash (use first 32 bytes)
-    private_key = ed25519.Ed25519PrivateKey.from_private_bytes(hash_bytes[:32])
-    
+def unique_admin_keypair():
+    """Generate a random admin identity, independent of test names or runs."""
+    private_key = ed25519.Ed25519PrivateKey.generate()
     public_key = private_key.public_key()
     public_key_bytes = public_key.public_bytes_raw()
     user_id = encode_user_id(public_key_bytes)
@@ -216,9 +199,35 @@ def unique_space(unique_admin_keypair, message_store, data_store):
     return space
 
 
+@pytest.fixture(autouse=True)
+def isolate_global_space_manager(tmp_path, monkeypatch):
+    """Keep the app manager's cached spaces and SQLite files test-local."""
+    main_module = sys.modules.get("main")
+    if main_module is None:
+        yield
+        return
+
+    manager = main_module.space_manager
+    def clear_cached_spaces():
+        for space in manager._spaces.values():
+            space.close()
+        manager._spaces.clear()
+
+    clear_cached_spaces()
+    monkeypatch.setattr(manager, "base_storage_dir", str(tmp_path / "spaces"))
+    yield
+    clear_cached_spaces()
+
+
 ############################################################
 #region Helper Functions
 ############################################################
+
+def current_state_head(message_store, space_id):
+    """Explicit current anchor for regular-topic v2 test messages."""
+    head = message_store.get_chain_head(space_id, "state")
+    return head["message_hash"] if head else None
+
 
 def sign_data_entry(
     space_id: str,
@@ -340,7 +349,7 @@ def set_space_state(space, path, contents, token, keypair):
             path,
             prev_hash,
             data,
-            keypair['id']
+            keypair['id'], state_head=prev_hash
         )
 
         # Sign the message hash
@@ -353,7 +362,7 @@ def set_space_state(space, path, contents, token, keypair):
         print(f"Saving state at {path} with signature {signature}")
 
         # Call async function from sync context
-        return asyncio.run(space.set_state(path, prev_hash, data, message_hash, signature, token))
+        return asyncio.run(space.set_state(path, prev_hash, data, message_hash, signature, token, state_head=prev_hash))
 
 
 def authenticate_with_challenge(space, user_id, private_key):
@@ -385,7 +394,7 @@ def delete_space_state(space: Space, path: str, token: str, keypair: Dict[str,An
         path,
         prev_hash,
         "",
-        keypair['id']
+        keypair['id'], state_head=prev_hash
     )
 
     # Sign the message hash
@@ -404,7 +413,7 @@ def delete_space_state(space: Space, path: str, token: str, keypair: Dict[str,An
         prev_hash,
         "",
         signature,
-        token
+        token, state_head=prev_hash
     ))
 
 
@@ -492,75 +501,53 @@ def firestore_emulator(request):
 
 
 def _clear_firestore_data(project_id: str = 'test-project'):
-    """Helper to delete all Firestore data"""
-    from google.cloud import firestore
-    import time
+    """Synchronously delete every emulator document, including subcollections."""
+    import urllib.parse
+    import urllib.request
 
-    client = firestore.Client(project=project_id)
+    host = os.environ.get('FIRESTORE_EMULATOR_HOST')
+    if not host:
+        raise RuntimeError("Firestore cleanup requires FIRESTORE_EMULATOR_HOST")
+    project = urllib.parse.quote(project_id, safe='')
+    database = urllib.parse.quote('(default)', safe='()')
+    url = (
+        f"http://{host}/emulator/v1/projects/{project}"
+        f"/databases/{database}/documents"
+    )
+    request = urllib.request.Request(url, method='DELETE')
+    # Emulator cleanup must not depend on proxy settings or asynchronous
+    # recursive client deletes. The emulator endpoint clears the whole DB.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=30) as response:
+        if response.status != 200:
+            raise RuntimeError(f"Firestore emulator cleanup returned {response.status}")
 
-    # Delete the main 'spaces' collection which contains all our data
-    # as subcollections (spaces/{id}/state and spaces/{id}/topics/{id}/messages)
-    spaces_ref = client.collection('spaces')
-    _delete_collection(spaces_ref, batch_size=100)
 
-    # Give the emulator time to process deletions
-    # (Firestore emulator processes deletes asynchronously)
-    time.sleep(1.0)
+@pytest.fixture(autouse=True)
+def hermetic_firestore_emulator(request):
+    """Clean the whole emulator before and after every Firestore test."""
+    if "firestore_emulator" not in request.fixturenames:
+        yield
+        return
 
-
-def _delete_collection(coll_ref, batch_size: int = 100):
-    """Recursively delete all documents in a collection"""
-    docs = coll_ref.limit(batch_size).stream()
-    deleted = 0
-
-    for doc in docs:
-        # Delete subcollections first
-        for subcollection in doc.reference.collections():
-            _delete_collection(subcollection, batch_size)
-
-        # Delete the document
-        doc.reference.delete()
-        deleted += 1
-
-    # Continue if there might be more documents
-    if deleted >= batch_size:
-        return _delete_collection(coll_ref, batch_size)
+    request.getfixturevalue("firestore_emulator")
+    _clear_firestore_data('test-project')
+    yield
+    _clear_firestore_data('test-project')
 
 
 @pytest.fixture
 def firestore_data_store(firestore_emulator):
-    """
-    Get FirestoreDataStore for testing.
-
-    Note: Use the unique_space_id fixture in your tests to avoid
-    conflicts between tests when the emulator cleanup is slow.
-    """
+    """Get a FirestoreDataStore; the autouse fixture cleans the emulator."""
     from firestore_data_store import FirestoreDataStore
-
-    store = FirestoreDataStore(project_id='test-project')
-
-    yield store
-
-    # Cleanup after test (best effort - may not complete before next test)
-    _clear_firestore_data('test-project')
+    return FirestoreDataStore(project_id='test-project')
 
 
 @pytest.fixture
 def firestore_message_store(firestore_emulator):
-    """
-    Get FirestoreMessageStore for testing.
-
-    Note: Use the unique_space_id fixture in your tests to avoid
-    conflicts between tests when the emulator cleanup is slow.
-    """
+    """Get a FirestoreMessageStore; the autouse fixture cleans the emulator."""
     from firestore_message_store import FirestoreMessageStore
-
-    store = FirestoreMessageStore(project_id='test-project')
-
-    yield store
-
-    # Cleanup after test (best effort - may not complete before next test)
-    _clear_firestore_data('test-project')
+    return FirestoreMessageStore(project_id='test-project')
 
 
 #region S3 Blob Store

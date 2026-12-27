@@ -23,7 +23,7 @@ def generic_message_add_and_get(message_store: MessageStore, space_id: str):
         data="encrypted_content",
         sender="alice_key",
         signature="dummy_signature",
-        server_timestamp=12346000
+        server_timestamp=12346000, state_head=None
     )
 
     messages = message_store.get_messages(space_id, "general")
@@ -46,7 +46,7 @@ def generic_message_chain(message_store: MessageStore, space_id: str):
         data="msg1",
         sender="alice_key",
         signature="sig1",
-        server_timestamp=12346000
+        server_timestamp=12346000, state_head=None
     )
 
     # Add second message
@@ -59,7 +59,7 @@ def generic_message_chain(message_store: MessageStore, space_id: str):
         data="msg2",
         sender="bob_key",
         signature="sig2",
-        server_timestamp=12347000
+        server_timestamp=12347000, state_head=None
     )
 
     messages = message_store.get_messages(space_id, "general")
@@ -77,7 +77,7 @@ def generic_chain_head_tracking(message_store: MessageStore, space_id: str):
         data="encrypted_content",
         sender="alice_key",
         signature="dummy_signature",
-        server_timestamp=12346000
+        server_timestamp=12346000, state_head=None
     )
 
     head = message_store.get_chain_head(space_id, "general")
@@ -93,7 +93,7 @@ def generic_chain_head_tracking(message_store: MessageStore, space_id: str):
         data="encrypted_content",
         sender="bob_key",
         signature="dummy_signature",
-        server_timestamp=12347000
+        server_timestamp=12347000, state_head=None
     )
 
     head = message_store.get_chain_head(space_id, "general")
@@ -111,7 +111,7 @@ def generic_time_based_queries(message_store: MessageStore, space_id: str):
         data="encrypted_content",
         sender="alice_key",
         signature="dummy_signature",
-        server_timestamp=12346000
+        server_timestamp=12346000, state_head=None
     )
 
     # Query within time range
@@ -138,7 +138,7 @@ def generic_message_by_hash_lookup(message_store: MessageStore, space_id: str):
         data="encrypted_content",
         sender="alice_key",
         signature="dummy_signature",
-        server_timestamp=12346000
+        server_timestamp=12346000, state_head=None
     )
 
     message = message_store.get_message_by_hash(
@@ -168,7 +168,7 @@ def generic_message_limit(message_store: MessageStore, space_id: str):
             data=f"msg{i}",
             sender="alice_key",
             signature=f"sig{i}",
-            server_timestamp=12346000 + i * 1000
+            server_timestamp=12346000 + i * 1000, state_head=None
         )
 
     # Get only 5 messages
@@ -187,7 +187,7 @@ def generic_multiple_topics(message_store: MessageStore, space_id: str):
         data="msg1",
         sender="alice_key",
         signature="sig1",
-        server_timestamp=12346000
+        server_timestamp=12346000, state_head=None
     )
 
     message_store.add_message(
@@ -199,7 +199,7 @@ def generic_multiple_topics(message_store: MessageStore, space_id: str):
         data="msg2",
         sender="bob_key",
         signature="sig2",
-        server_timestamp=12347000
+        server_timestamp=12347000, state_head=None
     )
 
     general_msgs = message_store.get_messages(space_id, "general")
@@ -225,7 +225,7 @@ def generic_multiple_spaces(message_store: MessageStore, space_id: str):
         data="msg1",
         sender="alice_key",
         signature="sig1",
-        server_timestamp=12346000
+        server_timestamp=12346000, state_head=None
     )
 
     message_store.add_message(
@@ -237,7 +237,7 @@ def generic_multiple_spaces(message_store: MessageStore, space_id: str):
         data="msg2",
         sender="bob_key",
         signature="sig2",
-        server_timestamp=12347000
+        server_timestamp=12347000, state_head=None
     )
 
     space1_msgs = message_store.get_messages(space1_id, "general")

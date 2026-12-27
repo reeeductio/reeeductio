@@ -12,6 +12,7 @@ function createMessage(overrides: Partial<Message> = {}): Message {
     topic_id: 'test-topic',
     type: 'text',
     prev_hash: null,
+    state_head: null,
     data: 'SGVsbG8gV29ybGQh', // "Hello World!" base64
     sender: 'U' + 'a'.repeat(43),
     signature: 'sig' + Math.random().toString(36).substring(2),
@@ -37,6 +38,26 @@ function createMessageChain(count: number, topicId = 'test-topic'): Message[] {
   }
 
   return messages;
+}
+
+const CANONICAL_STATE_HEAD = 'MNr1AUDEsZQXLg2-zL1rLUTmASkxo9jSLQfPhUte8zUY';
+
+async function expectStateHeadRoundTrips(
+  store: MessageStore,
+  spaceId: string,
+  messages: Message[]
+): Promise<void> {
+  for (const msg of messages) {
+    const retrieved = await store.getMessage(spaceId, msg.topic_id, msg.message_hash);
+    expect(retrieved).toHaveProperty('state_head', msg.state_head);
+
+    const listed = await store.getMessages(spaceId, msg.topic_id);
+    expect(listed).toHaveLength(1);
+    expect(listed[0]).toHaveProperty('state_head', msg.state_head);
+
+    const latest = await store.getLatestMessage(spaceId, msg.topic_id);
+    expect(latest).toHaveProperty('state_head', msg.state_head);
+  }
 }
 
 // Test suite that runs against any MessageStore implementation
@@ -67,6 +88,23 @@ function testMessageStore(name: string, createStore: () => Promise<MessageStore>
         expect(retrieved!.message_hash).toBe(msg.message_hash);
         expect(retrieved!.data).toBe(msg.data);
         expect(retrieved!.sender).toBe(msg.sender);
+      });
+
+      it('round-trips explicit null and non-null canonical state_head values', async () => {
+        const messages = [
+          createMessage({ topic_id: 'null-state-head', state_head: null, server_timestamp: 1_000 }),
+          createMessage({
+            topic_id: 'anchored-state-head',
+            state_head: CANONICAL_STATE_HEAD,
+            server_timestamp: 2_000,
+          }),
+        ];
+
+        for (const msg of messages) {
+          await store.putMessage(spaceId, msg);
+        }
+
+        await expectStateHeadRoundTrips(store, spaceId, messages);
       });
 
       it('should return null for non-existent message', async () => {
@@ -474,6 +512,23 @@ describe('IndexedDBMessageStore specific', () => {
     expect(retrieved!.message_hash).toBe(msg.message_hash);
   });
 
+  it('preserves explicit null and non-null state_head values across close and reopen', async () => {
+    const messages = [
+      createMessage({ topic_id: 'persistent-null-state-head', state_head: null, server_timestamp: 1_000 }),
+      createMessage({
+        topic_id: 'persistent-anchored-state-head',
+        state_head: CANONICAL_STATE_HEAD,
+        server_timestamp: 2_000,
+      }),
+    ];
+    await store.putMessages(spaceId, messages);
+
+    store.close();
+    await store.open();
+
+    await expectStateHeadRoundTrips(store, spaceId, messages);
+  });
+
   it('should persist data across store instances', async () => {
     const dbName = 'test-persistence';
     const store1 = new IndexedDBMessageStore(dbName);
@@ -529,6 +584,52 @@ describe('IndexedDBMessageStore specific', () => {
     expect(await upgraded.countMessages()).toBe(0);
     await upgraded.putMessages(spaceId, createMessageChain(1));
     expect(await upgraded.countMessages()).toBe(1);
+    await upgraded.deleteDatabase();
+  });
+
+  it('discards schema version 2 messages without state_head and legacy heads on upgrade', async () => {
+    const dbName = 'test-v2-upgrade';
+    const legacy = createMessage({ topic_id: 'legacy-topic' });
+    const legacyRow: Record<string, unknown> = {
+      ...legacy,
+      _key: `${spaceId}|${legacy.topic_id}|${legacy.message_hash}`,
+      _spaceId: spaceId,
+    };
+    delete legacyRow.state_head;
+
+    await new Promise<void>((resolve, reject) => {
+      const request = indexedDB.open(dbName, 2);
+      request.onupgradeneeded = () => {
+        const v2 = request.result;
+        const messages = v2.createObjectStore('messages', { keyPath: '_key' });
+        messages.createIndex('space_topic_time', ['_spaceId', 'topic_id', 'server_timestamp']);
+        messages.createIndex('space_topic_type', ['_spaceId', 'topic_id', 'type']);
+        messages.createIndex('space', '_spaceId');
+        messages.put(legacyRow);
+
+        const heads = v2.createObjectStore('heads', { keyPath: '_key' });
+        heads.put({
+          _key: `${spaceId}|${legacy.topic_id}`,
+          message_hash: legacy.message_hash,
+          server_timestamp: legacy.server_timestamp,
+        });
+      };
+      request.onsuccess = () => {
+        request.result.close();
+        resolve();
+      };
+      request.onerror = () => reject(request.error);
+    });
+
+    const upgraded = new IndexedDBMessageStore(dbName);
+    await upgraded.open();
+
+    expect(await upgraded.countMessages()).toBe(0);
+    expect(await upgraded.getMessage(spaceId, legacy.topic_id, legacy.message_hash)).toBeNull();
+    expect(await upgraded.getMessages(spaceId, legacy.topic_id)).toEqual([]);
+    expect(await upgraded.getLatestMessage(spaceId, legacy.topic_id)).toBeNull();
+    expect(await upgraded.getHead(spaceId, legacy.topic_id)).toBeNull();
+
     await upgraded.deleteDatabase();
   });
 

@@ -58,6 +58,7 @@ class StateStore(ABC):
                 - topic_id: Topic identifier
                 - type: Message type (== state path)
                 - prev_hash: Hash of previous message in chain
+                - state_head: Required-nullable signed state anchor
                 - data: Message data (base64 encoded)
                 - sender: Public key of sender
                 - signature: Cryptographic signature
@@ -86,6 +87,7 @@ class StateStore(ABC):
                 - topic_id: Topic identifier
                 - type: Message type (== state path)
                 - prev_hash: Hash of previous message in chain
+                - state_head: Required-nullable signed state anchor
                 - data: Message data (base64 encoded)
                 - sender: Public key of sender
                 - signature: Cryptographic signature

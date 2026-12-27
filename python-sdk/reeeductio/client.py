@@ -14,13 +14,15 @@ import random
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from typing import Any, Final, TypeVar
 
 import httpx
 import websockets
 from websockets.asyncio.client import ClientConnection
+from websockets.sync.client import ClientConnection as SyncClientConnection
+from websockets.sync.client import connect as connect_sync
 
 from . import blobs, kvdata, messages, state, topic_cache
 from .auth import AsyncAuthSession, AuthSession
@@ -33,10 +35,18 @@ from .crypto import (
     generate_keypair,
     message_aad,
 )
-from .exceptions import AuthenticationError, ChainConflictError, ChainError, NotFoundError, StreamError
+from .exceptions import (
+    AuthenticationError,
+    ChainConflictError,
+    ChainError,
+    NotFoundError,
+    StateHeadConflictError,
+    StreamError,
+)
 from .messages import verify_message
 from .local_store import ChainHead, LocalMessageStore
 from .replay import StateReplay, authorize_data_entry, authorize_message
+from .streaming import AsyncStreamState, SyncStreamState
 from .models import BlobCreated, EncryptedBlobCreated, DataEntry, Message, MessageCreated
 
 
@@ -72,6 +82,83 @@ _T = TypeVar("_T")
 def _append_backoff_seconds(attempt: int) -> float:
     """Short randomised pause between append attempts, so racing writers spread out."""
     return (10 * 2**attempt + random.random() * 20) / 1000
+
+
+def _advance_validated_space_head(
+    heads: dict[str, ChainHead], topic_id: str, candidate: ChainHead | None
+) -> None:
+    """Install a planner-proven candidate without moving the Space anchor back.
+
+    Ancestry is established by the planner under the Space lock; timestamps here
+    only distinguish a newer candidate, an older ancestor/replay, and an invalid
+    equal-timestamp fork. ONE ACTIVE WRITER per mutable store is required:
+    per-Space locks do not serialize independent Space instances.
+    """
+    if candidate is None:
+        return
+    current = heads.get(topic_id)
+    if current is None:
+        heads[topic_id] = candidate
+        return
+    if current.message_hash == candidate.message_hash:
+        if current.server_timestamp != candidate.server_timestamp:
+            raise ChainError(f"The server changed the timestamp of message {current.message_hash}")
+        return
+    if current.server_timestamp == candidate.server_timestamp:
+        raise ChainError(f"Topic {topic_id!r} has different heads with the same timestamp")
+    if candidate.server_timestamp > current.server_timestamp:
+        heads[topic_id] = candidate
+
+
+def _commit_topic_read_locked(
+    store: LocalMessageStore,
+    space_id: str,
+    heads: dict[str, ChainHead],
+    topic_id: str,
+    read: topic_cache.TopicRead,
+) -> None:
+    """Commit authorized cache rows and independently advance the Space anchor.
+
+    The caller holds the Space-lifetime lock throughout planning, authorization,
+    and this commit. Validated noncacheable durable/Space divergence is retained
+    for a later reconciliation. Rejection/no-mutation guarantees require ONE
+    ACTIVE WRITER per mutable store; independent Space locks do not compose.
+    """
+    if read.to_cache:
+        store.put_messages(space_id, read.to_cache)
+    _advance_validated_space_head(heads, topic_id, read.head)
+
+
+def _commit_stream_step_locked(
+    store: LocalMessageStore | None,
+    space_id: str,
+    heads: dict[str, ChainHead],
+    topic_id: str,
+    step: topic_cache.StreamStep,
+) -> None:
+    """Commit authorized stream rows and advance only the validated Space head.
+
+    Durable cacheability and durable-head equality do not control Space-head
+    advancement. ONE ACTIVE WRITER per mutable store is required; per-Space
+    locks do not serialize independent Space instances or provide a distributed
+    transaction protocol.
+    """
+    if step.cacheable and store is not None:
+        store.put_messages(space_id, step.cache_messages)
+    _advance_validated_space_head(heads, topic_id, step.head)
+
+
+def _authorize_stream_step(replay: StateReplay, step: topic_cache.StreamStep) -> None:
+    """Authorize each outgoing/cache message once, rejecting timestamp rewrites."""
+    seen: dict[str, int] = {}
+    for msg in step.authorization_messages:
+        timestamp = seen.get(msg.message_hash)
+        if timestamp is not None:
+            if timestamp != msg.server_timestamp:
+                raise ChainError(f"The server changed the timestamp of message {msg.message_hash}")
+            continue
+        authorize_message(replay, msg)
+        seen[msg.message_hash] = msg.server_timestamp
 
 
 class _BearerAuth(httpx.Auth):
@@ -195,6 +282,8 @@ class Space:
         self._client: httpx.Client | None = None
         # Verified state, replayed from the start of the state chain (see sync_state)
         self._state_replay: StateReplay | None = None
+        # Verified state and client-lifetime topic anchors share one Space-lifetime lock.
+        self._stream_state = SyncStreamState()
 
     def __enter__(self):
         """Context manager entry."""
@@ -244,6 +333,110 @@ class Space:
         return self.auth.authenticate()
 
     # ============================================================
+    # WebSocket Streaming
+    # ============================================================
+
+    def _get_websocket_url(self) -> str:
+        ws_url = self.base_url.replace("http://", "ws://").replace("https://", "wss://")
+        return f"{ws_url}/spaces/{self.space_id}/stream"
+
+    @contextmanager
+    def connect(self) -> Iterator[SyncClientConnection]:
+        """Connect one sync WebSocket stream."""
+        token = self.auth.ensure_authenticated()
+        ws_url = f"{self._get_websocket_url()}?token={token}"
+        try:
+            with connect_sync(ws_url) as ws:
+                yield ws
+        except websockets.ConnectionClosedError as e:
+            raise StreamError(f"WebSocket connection closed: {e}") from e
+        except Exception as e:
+            raise StreamError(f"WebSocket error: {e}") from e
+
+    def stream(self, include_pings: bool = False) -> Iterator[dict[str, Any]]:
+        """Yield unverified dictionaries from one sync WebSocket connection.
+
+        Message dictionaries include the signed ``prev_hash`` and ``state_head``
+        anchors, but this raw transport method does not verify them, authorize
+        senders, or cache anything; use :meth:`stream_messages` for those checks.
+        Ping control frames are filtered unless ``include_pings`` is true, and
+        non-JSON control frames are ignored. A JSON frame that is not an object
+        is malformed and raises StreamError. Normal closure ends iteration;
+        abnormal closure and transport failures raise StreamError.
+        """
+        with self.connect() as ws:
+            for raw_message in ws:
+                try:
+                    data = json.loads(raw_message)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                if not isinstance(data, dict):
+                    raise StreamError("WebSocket frame must contain a JSON object")
+                if data.get("type") == "ping" and not include_pings:
+                    continue
+                yield data
+
+    def stream_messages(self) -> Iterator[Message]:
+        """Verify, authorize, chain-check and cache one sync live stream.
+
+        Every message's hash, signature, ``prev_hash`` topic anchor and signed
+        ``state_head`` are checked. ``prev_hash`` must extend the client-lifetime
+        topic head (with verified gap filling); ``state_head`` selects the
+        verified state view used for authorization, including historical heads.
+        State messages additionally require ``state_head == prev_hash``.
+
+        Each arrival synchronizes an isolated candidate through the same verified
+        ``sync_state`` path. Only after all checks pass is that candidate committed
+        to verified memory and the local state cache; state messages never use
+        ordinary topic-cache writes. Rejection advances no state, cache or mark.
+        A connection-epoch high-water mark rejects old outer live arrivals, never
+        REST history or gap fills. Topic fork anchors and their lock are
+        client-lifetime state.
+        """
+        stream_state = self._new_stream_state()
+        for data in self.stream(include_pings=False):
+            if "message_hash" not in data:
+                continue
+            with stream_state.lock:
+                msg = messages.message_from_dict(data)
+                verify_message(self.space_id, msg)
+                replay, anchor = self._state_candidate()
+                self._sync_state_candidate(replay)
+
+                if msg.topic_id == "state":
+                    # authorize_message requires the verified chain entry and
+                    # rejects any change to its unsigned transport timestamp.
+                    authorize_message(replay, msg)
+                    stream_state.watermark.check(msg)
+                    self._commit_state(replay, anchor)
+                    stream_state.watermark.advance(msg)
+                    outgoing = [msg]
+                else:
+                    step = self._run_plan(
+                        msg.topic_id,
+                        topic_cache.stream_step(self._local_store, self.space_id, stream_state.heads, msg),
+                    )
+                    _authorize_stream_step(replay, step)
+                    stream_state.watermark.check(msg)
+                    self._commit_state(replay, anchor)
+                    _commit_stream_step_locked(
+                        self._local_store, self.space_id, stream_state.heads, msg.topic_id, step
+                    )
+                    stream_state.watermark.advance(msg)
+                    outgoing = step.messages
+
+            for accepted in outgoing:
+                yield accepted
+
+    def _new_stream_state(self) -> SyncStreamState:
+        """Reuse client-lifetime heads; reset only the mark after verified sync."""
+        state = self._stream_state
+        with state.lock:
+            self._sync_state_locked()
+            state.watermark.reset()
+        return state
+
+    # ============================================================
     # State Management
     # ============================================================
     
@@ -276,27 +469,46 @@ class Space:
             SignatureError: If a state message's signature is invalid
             UnauthorizedWriteError: If a state change wasn't allowed
         """
+        with self._stream_state.lock:
+            return self._sync_state_locked()
+
+    def _sync_state_locked(self) -> StateReplay:
+        """Synchronize and commit while the caller holds the Space-lifetime lock."""
+        replay, anchor = self._state_candidate()
+        self._sync_state_candidate(replay)
+        return self._commit_state(replay, anchor)
+
+    def _state_candidate(self) -> tuple[StateReplay, ChainHead | None]:
+        """Build an isolated replay without advancing memory or the local store."""
         store = self._local_store
-        # The newest state message this client has verified, before anything new is added
         anchor = store.get_head(self.space_id, "state") if store is not None else None
-        replay = self._state_replay
-        if replay is None:
-            replay = StateReplay(self.space_id)
-            if store is not None:
-                # Empty if the cache doesn't reach back to the start; then the server replays it all
-                for msg in topic_cache.cached_chain(store, self.space_id, "state"):
-                    replay.apply(msg)
-            self._state_replay = replay
+        if self._state_replay is not None:
+            return self._state_replay.copy(), anchor
+        replay = StateReplay(self.space_id)
+        if store is not None:
+            # Empty if the cache doesn't reach back to the start; then the server replays it all.
+            for msg in topic_cache.cached_chain(store, self.space_id, "state"):
+                replay.apply(msg)
+        return replay, anchor
+
+    def _sync_state_candidate(self, replay: StateReplay) -> None:
+        """Fetch and verify new state into an isolated candidate replay."""
         while True:
             head_ts = replay.head_timestamp
-            batch = self._fetch_messages_from_server("state", head_ts if head_ts is not None else 0, None, self._STATE_PAGE)
+            batch = self._fetch_messages_from_server(
+                "state", head_ts if head_ts is not None else 0, None, self._STATE_PAGE
+            )
             for msg in self._new_state_messages(replay, batch):
                 replay.apply(msg)
             if len(batch) < self._STATE_PAGE:
                 break
+
+    def _commit_state(self, replay: StateReplay, anchor: ChainHead | None) -> StateReplay:
+        """Atomically publish a fully verified candidate to memory and the cache."""
         self._check_cached_state_head(replay, anchor)
-        if store is not None:
+        if self._local_store is not None:
             self._store_state(replay, anchor)
+        self._state_replay = replay
         return replay
 
     def _new_state_messages(self, replay: StateReplay, batch: list[Message]) -> list[Message]:
@@ -468,10 +680,11 @@ class Space:
             MessageCreated with message_hash and server_timestamp
 
         """
+        messages.require_valid_message_type(path)
         return self._write_to_chain(
             "state",
             prev_hash,
-            lambda prev: state.set_state(
+            lambda prev, _state_head: state.set_state(
                 client=self.client,
                 space_id=self.space_id,
                 path=path,
@@ -487,23 +700,35 @@ class Space:
         msgs = self._fetch_messages_from_server(topic_id, _CHAIN_HEAD_FROM, 0, 1)
         return msgs[0].message_hash if msgs else None
 
-    def _write_to_chain(self, topic_id: str, prev_hash: PrevHash, write: Callable[[str | None], _T]) -> _T:
-        """
-        Run a write against a topic's hash chain.
+    def _write_to_chain(
+        self,
+        topic_id: str,
+        prev_hash: PrevHash,
+        write: Callable[[str | None, str | None], _T],
+    ) -> _T:
+        """Sign against fresh verified heads; only APPEND retries a conflict.
 
-        - ``prev_hash`` given (a hash, or ``None`` for "the topic must be empty"):
-          compare-and-swap. Tried once; if the topic has moved on, the server's
-          409 is raised as ChainConflictError.
-        - ``prev_hash`` is APPEND: fetch the head from the server and write,
-          retrying with a fresh head if another writer gets in first.
+        Every retry re-synchronizes state and recomputes/re-signs with fresh
+        topic and state heads. Explicit prev_hash CAS is always one attempt.
         """
+        messages.require_valid_topic_id(topic_id)
         if not isinstance(prev_hash, _AppendType):
-            return write(prev_hash)
+            replay = self.sync_state()
+            state_head = prev_hash if topic_id == "state" else replay.head
+            return write(prev_hash, state_head)
 
         attempt = 1
         while True:
             try:
-                return write(self._chain_head(topic_id))
+                replay = self.sync_state()
+                topic_head = self._chain_head(topic_id)
+                if topic_id == "state":
+                    if topic_head != replay.head:
+                        raise StateHeadConflictError("The state head changed while preparing an append")
+                    # The equality check detects a race; the signed anchors come
+                    # only from verified replay, never from the server response.
+                    return write(replay.head, replay.head)
+                return write(topic_head, replay.head)
             except ChainConflictError:
                 if attempt >= MAX_APPEND_ATTEMPTS:
                     raise
@@ -557,13 +782,13 @@ class Space:
         Get messages from a topic, verified and authorized.
 
         Each message's hash and signature are checked, and its sender must
-        have been allowed to post to the topic as of its timestamp, according
-        to the verified state (see sync_state). Messages must form one chain,
+        have been allowed to post at its signed state_head in the verified
+        state replay (see sync_state). Messages must form one chain,
         with strictly increasing timestamps, inside the requested range.
 
-        With a local store, new messages must extend the cached head (see
-        topic_cache.read_cached): a server that forks or rolls back a topic
-        this client has cached raises ChainError. Messages are cached only
+        With a local store, new messages must extend the reconciled durable /
+        Space-lifetime head (see topic_cache.read_cached): a server that forks
+        or rolls back a topic this client has verified raises ChainError. Messages are cached only
         after they've been authorized, and only if they extend the cached
         chain. Reverse ranges (from_timestamp > to_timestamp) and
         validate_chain=False bypass the cache.
@@ -584,6 +809,7 @@ class Space:
             SignatureError: If a message's signature is invalid
             UnauthorizedWriteError: If a message's sender wasn't allowed to post it
         """
+        messages.require_valid_topic_id(topic_id)
         if topic_id == "state":
             return self.sync_state().messages_in_range(from_timestamp, to_timestamp, limit)
         store = self._local_store
@@ -594,18 +820,29 @@ class Space:
             self._authorize_messages(msgs)
             return msgs
 
-        read = self._run_plan(
-            topic_id, topic_cache.read_cached(store, self.space_id, topic_id, from_timestamp, to_timestamp, limit)
-        )
-        # Authorize before caching, so nothing unauthorized is ever stored
-        self._authorize_messages(read.messages + read.to_cache)
-        store.put_messages(self.space_id, read.to_cache)
-        return read.messages
+        with self._stream_state.lock:
+            read = self._run_plan(
+                topic_id,
+                topic_cache.read_cached(
+                    store, self.space_id, topic_id, from_timestamp, to_timestamp, limit, self._stream_state.heads
+                ),
+            )
+            # Authorize before caching, so nothing unauthorized is ever stored.
+            self._authorize_messages_locked(read.authorization_messages)
+            _commit_topic_read_locked(store, self.space_id, self._stream_state.heads, topic_id, read)
+            return read.messages
 
     def _authorize_messages(self, msgs: list[Message]) -> None:
         """Check each message's sender against the verified state."""
         if msgs:
             replay = self.sync_state()
+            for msg in msgs:
+                authorize_message(replay, msg)
+
+    def _authorize_messages_locked(self, msgs: list[Message]) -> None:
+        """Authorize while the caller holds the Space lock, without reacquiring it."""
+        if msgs:
+            replay = self._sync_state_locked()
             for msg in msgs:
                 authorize_message(replay, msg)
 
@@ -654,7 +891,7 @@ class Space:
 
         A state message comes from the verified state replay. Any other
         message is checked against the verified state, and cached only if it
-        extends the cached chain (see topic_cache.extends_cache).
+        extends the reconciled durable/Space chain (see topic_cache.message_step).
 
         Args:
             topic_id: Topic identifier
@@ -672,6 +909,7 @@ class Space:
             UnauthorizedWriteError: If the message's sender wasn't allowed to post it
             ValidationError: If the request fails
         """
+        messages.require_valid_topic_id(topic_id)
         if topic_id == "state":
             replay = self.sync_state()
             verified = replay.get_message(message_hash)
@@ -679,22 +917,24 @@ class Space:
                 return verified
 
         store = self._local_store if use_cache and topic_id != "state" else None
-        if store is not None:
-            cached = store.get_message(self.space_id, topic_id, message_hash)
-            if cached is not None:
-                authorize_message(self.sync_state(), cached)
-                return cached
+        if store is None:
+            # Fetch from server; hash, signature and topic are verified.
+            message = messages.get_message(self.client, self.space_id, topic_id, message_hash)
+            assert message is not None
+            authorize_message(self.sync_state(), message)
+            return message
 
-        # Fetch from server; hash, signature and topic are verified
-        message = messages.get_message(self.client, self.space_id, topic_id, message_hash)
-        assert message is not None
-        authorize_message(self.sync_state(), message)
-
-        # Cache the message, now that it's verified and authorized, if it extends the cached chain
-        if store is not None and topic_cache.extends_cache(store, self.space_id, message):
-            store.put_message(self.space_id, message)
-
-        return message
+        with self._stream_state.lock:
+            message = store.get_message(self.space_id, topic_id, message_hash)
+            if message is None:
+                message = messages.get_message(self.client, self.space_id, topic_id, message_hash)
+                assert message is not None
+            read = self._run_plan(
+                topic_id, topic_cache.message_step(store, self.space_id, self._stream_state.heads, message)
+            )
+            self._authorize_messages_locked(read.authorization_messages)
+            _commit_topic_read_locked(store, self.space_id, self._stream_state.heads, topic_id, read)
+            return message
 
     def post_message(
         self,
@@ -718,10 +958,11 @@ class Space:
             MessageCreated with message_hash and server_timestamp
 
         """
+        messages.require_valid_message_type(msg_type)
         return self._write_to_chain(
             topic_id,
             prev_hash,
-            lambda prev: messages.post_message(
+            lambda prev, state_head: messages.post_message(
                 client=self.client,
                 space_id=self.space_id,
                 topic_id=topic_id,
@@ -730,6 +971,7 @@ class Space:
                 prev_hash=prev,
                 sender_public_key_typed=self.member_id,
                 sender_private_key=self.private_key,
+                state_head=state_head,
             ),
         )
 
@@ -1032,6 +1274,7 @@ class Space:
             data=data,
             signed_by=self.member_id,
             private_key=self.private_key,
+            head_provider=lambda: self.sync_state().head,
         )
 
     # ============================================================
@@ -1400,6 +1643,7 @@ class Space:
             private_key=private_key,
             symmetric_root=self.symmetric_root,
             user_symmetric_key=user_symmetric_key,
+            head_provider=lambda: self.sync_state().head,
         )
 
     def change_opaque_password(
@@ -1471,6 +1715,7 @@ class Space:
             private_key=private_key,
             symmetric_root=self.symmetric_root,
             user_symmetric_key=self.user_symmetric_key,
+            head_provider=lambda: self.sync_state().head,
         )
 
     def enable_opaque(self) -> dict[str, bool]:
@@ -2237,6 +2482,8 @@ class AsyncSpace:
         self._client: httpx.AsyncClient | None = None
         # Verified state, replayed from the start of the state chain (see sync_state)
         self._state_replay: StateReplay | None = None
+        # Verified state and client-lifetime topic anchors share one Space-lifetime lock.
+        self._stream_state = AsyncStreamState()
 
     async def __aenter__(self):
         """Async context manager entry."""
@@ -2325,28 +2572,17 @@ class AsyncSpace:
             raise StreamError(f"WebSocket error: {e}") from e
 
     async def stream(self, include_pings: bool = False) -> AsyncIterator[dict[str, Any]]:
-        """
-        Stream messages from the space in real-time.
+        """Yield unverified dictionaries from one async WebSocket connection.
 
-        This is a convenience method that connects to the WebSocket and
-        yields parsed message dictionaries.
-
-        Args:
-            include_pings: If True, yield server ping messages. Default False.
-
-        Yields:
-            Message dictionaries with keys like:
-            - message_hash: Typed message identifier
-            - topic_id: Topic the message was posted to
-            - type: Message type
-            - data: Base64-encoded message data
-            - sender: Typed user identifier
-            - signature: Base64-encoded signature
-            - server_timestamp: Server timestamp in milliseconds
-
-        Raises:
-            StreamError: If connection fails or is lost
-            AuthenticationError: If authentication fails
+        Message dictionaries include ``message_hash``, ``topic_id``, ``type``,
+        ``data``, ``sender``, ``signature``, ``server_timestamp`` and the signed
+        ``prev_hash`` and ``state_head`` anchors. This raw transport method does
+        not verify those anchors, authorize senders, or cache anything; use
+        :meth:`stream_messages` for those checks. Ping control frames are filtered
+        unless ``include_pings`` is true, and non-JSON control frames are ignored.
+        A JSON frame that is not an object is malformed and raises StreamError.
+        Normal closure ends iteration; abnormal closure and transport failures
+        raise StreamError.
 
         Example:
             async for msg in space.stream():
@@ -2356,74 +2592,94 @@ class AsyncSpace:
             async for raw_message in ws:
                 try:
                     data = json.loads(raw_message)
-
-                    # Filter out ping messages unless requested
-                    if data.get("type") == "ping" and not include_pings:
-                        continue
-
-                    yield data
-                except json.JSONDecodeError:
-                    # Handle non-JSON messages (like "pong")
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    # Handle non-JSON messages (like "pong").
                     continue
+                if not isinstance(data, dict):
+                    raise StreamError("WebSocket frame must contain a JSON object")
+                if data.get("type") == "ping" and not include_pings:
+                    continue
+                yield data
 
     async def stream_messages(self) -> AsyncIterator[Message]:
-        """
-        Stream messages from the space as Message objects.
+        """Verify, authorize, chain-check and cache one async live stream.
 
-        Like stream(), but returns parsed Message model instances.
-        Only yields actual messages (not pings or other control messages).
+        Every message's hash, signature, ``prev_hash`` topic anchor and signed
+        ``state_head`` are checked before it is yielded. ``prev_hash`` must extend
+        the client-lifetime topic head, reconciling the durable cache and filling
+        gaps by hash; missed messages are yielded first. ``state_head`` selects
+        the verified state view used for authorization, including historical
+        heads. State messages additionally require ``state_head == prev_hash``.
 
-        Each message's hash and signature are verified, and its sender is
-        checked against the verified state, before it is yielded. A message
-        must also extend its topic's chain: the cached head if the topic is
-        in the local store, otherwise the last message this stream yielded
-        for the topic. A gap is filled by hash, and the missed messages are
-        yielded first. Messages that extend the cached chain are cached
-        (state messages never are; sync_state does that). A message that
-        fails any check ends the stream with an error.
+        Each arrival synchronizes an isolated candidate through the same verified
+        ``sync_state`` path. Only after all checks pass is that candidate committed
+        to verified memory and the local state cache; state messages never use
+        ordinary topic-cache writes. Authorized non-state messages may then be
+        cached. Rejection advances no state, cache or mark, and ends the stream.
+        A connection-epoch high-water mark rejects old outer live arrivals, never
+        REST history or gap fills.
 
         Yields:
-            Message objects
+            Verified Message objects, not pings or other control messages.
 
         Raises:
             StreamError: If connection fails or is lost
             AuthenticationError: If authentication fails
-            ChainError: If a message's hash is wrong, or it doesn't extend its topic's chain
+            ChainError: If a hash/anchor is wrong or the topic chain does not extend
             SignatureError: If a message's signature is invalid
-            UnauthorizedWriteError: If a message's sender wasn't allowed to post it
+            UnauthorizedWriteError: If a message's sender wasn't allowed at state_head
 
         Example:
             async for msg in space.stream_messages():
                 print(f"Message {msg.message_hash} from {msg.sender}")
         """
-        # The last message yielded per topic, for topics with no cached head
-        heads: dict[str, ChainHead] = {}
+        stream_state = await self._new_stream_state()
         async for data in self.stream(include_pings=False):
-            # Only yield if it looks like a message (has message_hash)
             if "message_hash" not in data:
                 continue
-            msg = Message(**data)
-            verify_message(self.space_id, msg)
-            replay = await self.sync_state()
-            if msg.topic_id == "state":
-                # Must be in the verified chain, which sync_state has just checked
-                authorize_message(replay, msg)
-                yield msg
-                continue
+            # Serialize verification, gap fetches, authorization and every commit
+            # with the client-lifetime lock. Yield only after releasing it.
+            async with stream_state.lock:
+                msg = messages.message_from_dict(data)
+                verify_message(self.space_id, msg)
+                replay, anchor = self._state_candidate()
+                await self._sync_state_candidate(replay)
 
-            step = await self._run_plan(
-                msg.topic_id, topic_cache.stream_step(self._local_store, self.space_id, heads, msg)
-            )
-            for m in step.messages:
-                authorize_message(replay, m)
-            if step.cacheable and self._local_store is not None:
-                self._local_store.put_messages(self.space_id, step.messages)
-            last = step.messages[-1]
-            seen = heads.get(msg.topic_id)
-            if seen is None or last.server_timestamp > seen.server_timestamp:
-                heads[msg.topic_id] = ChainHead(last.message_hash, last.server_timestamp)
-            for m in step.messages:
-                yield m
+                if msg.topic_id == "state":
+                    # authorize_message requires the verified chain entry and
+                    # rejects any change to its unsigned transport timestamp.
+                    authorize_message(replay, msg)
+                    stream_state.watermark.check(msg)
+                    self._commit_state(replay, anchor)
+                    stream_state.watermark.advance(msg)
+                    outgoing = [msg]
+                else:
+                    step = await self._run_plan(
+                        msg.topic_id,
+                        topic_cache.stream_step(self._local_store, self.space_id, stream_state.heads, msg),
+                    )
+                    _authorize_stream_step(replay, step)
+                    # The outer live message alone is watermark-checked. REST gap
+                    # fills are exempt. Within the single-active-writer store
+                    # boundary, nothing is committed if this raises.
+                    stream_state.watermark.check(msg)
+                    self._commit_state(replay, anchor)
+                    _commit_stream_step_locked(
+                        self._local_store, self.space_id, stream_state.heads, msg.topic_id, step
+                    )
+                    stream_state.watermark.advance(msg)
+                    outgoing = step.messages
+
+            for accepted in outgoing:
+                yield accepted
+
+    async def _new_stream_state(self) -> AsyncStreamState:
+        """Reuse client-lifetime heads; reset only the mark after verified sync."""
+        state = self._stream_state
+        async with state.lock:
+            await self._sync_state_locked()
+            state.watermark.reset()
+        return state
 
     # ============================================================
     # Async Message Operations
@@ -2439,6 +2695,7 @@ class AsyncSpace:
         validate_chain: bool = True,
     ) -> list[Message]:
         """Async version of Space.get_messages: messages verified, chain-checked and authorized."""
+        messages.require_valid_topic_id(topic_id)
         if topic_id == "state":
             return (await self.sync_state()).messages_in_range(from_timestamp, to_timestamp, limit)
         store = self._local_store
@@ -2449,18 +2706,29 @@ class AsyncSpace:
             await self._authorize_messages(msgs)
             return msgs
 
-        read = await self._run_plan(
-            topic_id, topic_cache.read_cached(store, self.space_id, topic_id, from_timestamp, to_timestamp, limit)
-        )
-        # Authorize before caching, so nothing unauthorized is ever stored
-        await self._authorize_messages(read.messages + read.to_cache)
-        store.put_messages(self.space_id, read.to_cache)
-        return read.messages
+        async with self._stream_state.lock:
+            read = await self._run_plan(
+                topic_id,
+                topic_cache.read_cached(
+                    store, self.space_id, topic_id, from_timestamp, to_timestamp, limit, self._stream_state.heads
+                ),
+            )
+            # Authorize before caching, so nothing unauthorized is ever stored.
+            await self._authorize_messages_locked(read.authorization_messages)
+            _commit_topic_read_locked(store, self.space_id, self._stream_state.heads, topic_id, read)
+            return read.messages
 
     async def _authorize_messages(self, msgs: list[Message]) -> None:
         """Check each message's sender against the verified state."""
         if msgs:
             replay = await self.sync_state()
+            for msg in msgs:
+                authorize_message(replay, msg)
+
+    async def _authorize_messages_locked(self, msgs: list[Message]) -> None:
+        """Authorize while the caller holds the Space lock, without reacquiring it."""
+        if msgs:
+            replay = await self._sync_state_locked()
             for msg in msgs:
                 authorize_message(replay, msg)
 
@@ -2507,6 +2775,7 @@ class AsyncSpace:
 
     async def get_message(self, topic_id: str, message_hash: str, use_cache: bool = True) -> Message:
         """Async version of Space.get_message: one message, verified and authorized against verified state."""
+        messages.require_valid_topic_id(topic_id)
         if topic_id == "state":
             replay = await self.sync_state()
             verified = replay.get_message(message_hash)
@@ -2514,23 +2783,26 @@ class AsyncSpace:
                 return verified
 
         store = self._local_store if use_cache and topic_id != "state" else None
-        if store is not None:
-            cached = store.get_message(self.space_id, topic_id, message_hash)
-            if cached is not None:
-                authorize_message(await self.sync_state(), cached)
-                return cached
+        if store is None:
+            # Fetch from server; hash, signature and topic are verified.
+            client = await self.get_client()
+            message = await messages.get_message_async(client, self.space_id, topic_id, message_hash)
+            assert message is not None
+            authorize_message(await self.sync_state(), message)
+            return message
 
-        # Fetch from server; hash, signature and topic are verified
-        client = await self.get_client()
-        message = await messages.get_message_async(client, self.space_id, topic_id, message_hash)
-        assert message is not None
-        authorize_message(await self.sync_state(), message)
-
-        # Cache the message, now that it's verified and authorized, if it extends the cached chain
-        if store is not None and topic_cache.extends_cache(store, self.space_id, message):
-            store.put_message(self.space_id, message)
-
-        return message
+        async with self._stream_state.lock:
+            message = store.get_message(self.space_id, topic_id, message_hash)
+            if message is None:
+                client = await self.get_client()
+                message = await messages.get_message_async(client, self.space_id, topic_id, message_hash)
+                assert message is not None
+            read = await self._run_plan(
+                topic_id, topic_cache.message_step(store, self.space_id, self._stream_state.heads, message)
+            )
+            await self._authorize_messages_locked(read.authorization_messages)
+            _commit_topic_read_locked(store, self.space_id, self._stream_state.heads, topic_id, read)
+            return message
 
     async def post_message(
         self,
@@ -2553,7 +2825,7 @@ class AsyncSpace:
         Returns:
             MessageCreated with message_hash and server_timestamp
         """
-        async def write(prev: str | None) -> MessageCreated:
+        async def write(prev: str | None, state_head: str | None) -> MessageCreated:
             client = await self.get_client()
             return await messages.post_message_async(
                 client=client,
@@ -2564,8 +2836,10 @@ class AsyncSpace:
                 prev_hash=prev,
                 sender_public_key_typed=self.member_id,
                 sender_private_key=self.private_key,
+                state_head=state_head,
             )
 
+        messages.require_valid_message_type(msg_type)
         return await self._write_to_chain(topic_id, prev_hash, write)
 
     def derive_topic_key(self, topic_id: str) -> bytes:
@@ -2659,27 +2933,46 @@ class AsyncSpace:
             SignatureError: If a state message's signature is invalid
             UnauthorizedWriteError: If a state change wasn't allowed
         """
+        async with self._stream_state.lock:
+            return await self._sync_state_locked()
+
+    async def _sync_state_locked(self) -> StateReplay:
+        """Synchronize and commit while the caller holds the Space-lifetime lock."""
+        replay, anchor = self._state_candidate()
+        await self._sync_state_candidate(replay)
+        return self._commit_state(replay, anchor)
+
+    def _state_candidate(self) -> tuple[StateReplay, ChainHead | None]:
+        """Build an isolated replay without advancing memory or the local store."""
         store = self._local_store
-        # The newest state message this client has verified, before anything new is added
         anchor = store.get_head(self.space_id, "state") if store is not None else None
-        replay = self._state_replay
-        if replay is None:
-            replay = StateReplay(self.space_id)
-            if store is not None:
-                # Empty if the cache doesn't reach back to the start; then the server replays it all
-                for msg in topic_cache.cached_chain(store, self.space_id, "state"):
-                    replay.apply(msg)
-            self._state_replay = replay
+        if self._state_replay is not None:
+            return self._state_replay.copy(), anchor
+        replay = StateReplay(self.space_id)
+        if store is not None:
+            # Empty if the cache doesn't reach back to the start; then the server replays it all.
+            for msg in topic_cache.cached_chain(store, self.space_id, "state"):
+                replay.apply(msg)
+        return replay, anchor
+
+    async def _sync_state_candidate(self, replay: StateReplay) -> None:
+        """Fetch and verify new state into an isolated candidate replay."""
         while True:
             head_ts = replay.head_timestamp
-            batch = await self._fetch_messages_from_server("state", head_ts if head_ts is not None else 0, None, self._STATE_PAGE)
+            batch = await self._fetch_messages_from_server(
+                "state", head_ts if head_ts is not None else 0, None, self._STATE_PAGE
+            )
             for msg in self._new_state_messages(replay, batch):
                 replay.apply(msg)
             if len(batch) < self._STATE_PAGE:
                 break
+
+    def _commit_state(self, replay: StateReplay, anchor: ChainHead | None) -> StateReplay:
+        """Atomically publish a fully verified candidate to memory and the cache."""
         self._check_cached_state_head(replay, anchor)
-        if store is not None:
+        if self._local_store is not None:
             self._store_state(replay, anchor)
+        self._state_replay = replay
         return replay
 
     def _new_state_messages(self, replay: StateReplay, batch: list[Message]) -> list[Message]:
@@ -2803,7 +3096,7 @@ class AsyncSpace:
     async def _set_state(self, path: str, data: bytes, prev_hash: PrevHash = APPEND) -> MessageCreated:
         """Internal: set state value at path."""
 
-        async def write(prev: str | None) -> MessageCreated:
+        async def write(prev: str | None, _state_head: str | None) -> MessageCreated:
             client = await self.get_client()
             return await state.set_state_async(
                 client=client,
@@ -2815,6 +3108,7 @@ class AsyncSpace:
                 sender_private_key=self.private_key,
             )
 
+        messages.require_valid_message_type(path)
         return await self._write_to_chain("state", prev_hash, write)
 
     async def _chain_head(self, topic_id: str) -> str | None:
@@ -2823,16 +3117,30 @@ class AsyncSpace:
         return msgs[0].message_hash if msgs else None
 
     async def _write_to_chain(
-        self, topic_id: str, prev_hash: PrevHash, write: Callable[[str | None], Awaitable[_T]]
+        self,
+        topic_id: str,
+        prev_hash: PrevHash,
+        write: Callable[[str | None, str | None], Awaitable[_T]],
     ) -> _T:
-        """Async version of Space._write_to_chain: compare-and-swap if prev_hash is given, else append with retry."""
+        """Async APPEND retries re-synchronize and re-sign; explicit CAS is one attempt."""
+        messages.require_valid_topic_id(topic_id)
         if not isinstance(prev_hash, _AppendType):
-            return await write(prev_hash)
+            replay = await self.sync_state()
+            state_head = prev_hash if topic_id == "state" else replay.head
+            return await write(prev_hash, state_head)
 
         attempt = 1
         while True:
             try:
-                return await write(await self._chain_head(topic_id))
+                replay = await self.sync_state()
+                topic_head = await self._chain_head(topic_id)
+                if topic_id == "state":
+                    if topic_head != replay.head:
+                        raise StateHeadConflictError("The state head changed while preparing an append")
+                    # The equality check detects a race; the signed anchors come
+                    # only from verified replay, never from the server response.
+                    return await write(replay.head, replay.head)
+                return await write(topic_head, replay.head)
             except ChainConflictError:
                 if attempt >= MAX_APPEND_ATTEMPTS:
                     raise
@@ -3025,8 +3333,12 @@ class AsyncSpace:
         return await self.set_encrypted_data(f"user/{self.member_id}/{path}", data, key=self.user_data_key)
 
     async def _set_data(self, path: str, data: bytes) -> int:
-        """Internal: set data value at path, anchored to the current state head."""
+        """Internal: set data value at path, anchored to a freshly verified head."""
         client = await self.get_client()
+
+        async def head_provider() -> str | None:
+            return (await self.sync_state()).head
+
         return await kvdata.set_data_async(
             client=client,
             space_id=self.space_id,
@@ -3034,6 +3346,7 @@ class AsyncSpace:
             data=data,
             signed_by=self.member_id,
             private_key=self.private_key,
+            head_provider=head_provider,
         )
 
     # ============================================================
@@ -3390,6 +3703,10 @@ class AsyncSpace:
         user_symmetric_key = self.user_symmetric_key or os.urandom(32)
 
         client = await self.get_client()
+
+        async def head_provider() -> str | None:
+            return (await self.sync_state()).head
+
         return await _opaque_register_async(
             client=client,
             space_id=self.space_id,
@@ -3399,6 +3716,7 @@ class AsyncSpace:
             private_key=private_key,
             symmetric_root=self.symmetric_root,
             user_symmetric_key=user_symmetric_key,
+            head_provider=head_provider,
         )
 
     async def change_opaque_password(
@@ -3433,6 +3751,10 @@ class AsyncSpace:
             )
 
         client = await self.get_client()
+
+        async def head_provider() -> str | None:
+            return (await self.sync_state()).head
+
         return await _opaque_change_password_async(
             client=client,
             space_id=self.space_id,
@@ -3442,6 +3764,7 @@ class AsyncSpace:
             private_key=private_key,
             symmetric_root=self.symmetric_root,
             user_symmetric_key=self.user_symmetric_key,
+            head_provider=head_provider,
         )
 
     async def enable_opaque(self) -> dict[str, bool]:

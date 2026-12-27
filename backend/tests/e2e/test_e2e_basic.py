@@ -170,7 +170,7 @@ class TestMessages:
             "chat.text",  # msg_type
             None,  # prev_hash
             data_b64,
-            user_id
+            user_id, state_head=None
         )
 
         # Sign the message hash
@@ -188,7 +188,8 @@ class TestMessages:
                 "prev_hash": None,
                 "data": data_b64,
                 "message_hash": message_hash,
-                "signature": signature
+                "signature": signature,
+                "state_head": None
             }
         )
         assert response.status_code == 201, f"POST failed: {response.text}"
@@ -238,7 +239,7 @@ class TestState:
             path,  # msg_type (for state messages, this is the path)
             None,  # prev_hash
             data_b64,
-            user_id
+            user_id, state_head=None
         )
 
         # Sign the message hash
@@ -256,7 +257,8 @@ class TestState:
                 "prev_hash": None,
                 "data": data_b64,
                 "message_hash": message_hash,
-                "signature": signature
+                "signature": signature,
+                "state_head": None
             }
         )
         assert response.status_code == 200, f"PUT state failed: {response.text}"

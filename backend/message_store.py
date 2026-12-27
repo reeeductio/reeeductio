@@ -42,10 +42,15 @@ class MessageStore(ABC):
         data: str,
         sender: str,
         signature: str,
-        server_timestamp: int
+        server_timestamp: int,
+        state_head: Optional[str]
     ) -> None:
         """
-        Add a new message to a topic
+        Add a new message to a topic.
+
+        The append transaction compares both the destination chain head with
+        prev_hash and the current state-topic head with state_head. A mismatch
+        raises ChainConflictError; state-head mismatches are identified as such.
 
         Args:
             space_id: Space identifier
@@ -57,6 +62,8 @@ class MessageStore(ABC):
             sender: Public key of the sender
             signature: Cryptographic signature of the message
             server_timestamp: Unix timestamp when server received the message
+            state_head: Required-nullable signed state anchor. The append must
+                atomically verify it against the current state-topic head.
         """
         pass
 
@@ -94,6 +101,7 @@ class MessageStore(ABC):
                 - sender: Public key of sender
                 - signature: Cryptographic signature
                 - server_timestamp: Unix timestamp from server
+                - state_head: Required-nullable signed state anchor
         """
         pass
 
@@ -122,6 +130,7 @@ class MessageStore(ABC):
                 - sender: Public key of sender
                 - signature: Cryptographic signature
                 - server_timestamp: Unix timestamp from server
+                - state_head: Required-nullable signed state anchor
             None if message doesn't exist
         """
         pass
@@ -175,6 +184,7 @@ class MessageStore(ABC):
                 - sender: Public key of sender
                 - signature: Cryptographic signature
                 - server_timestamp: Unix timestamp from server
+                - state_head: Required-nullable signed state anchor
             None if topic has no messages
         """
 

@@ -23,10 +23,20 @@ import {
   getMessages,
   getMessage,
   verifyMessage,
+  validateTopicId,
+  validateMessageType,
+  validateMessageFields,
+  validateMessageHash,
 } from './messages.js';
 import type { ChainHead, MessageStore } from './local_store.js';
 import * as topicCache from './topic_cache.js';
-import { ChainError, ChainConflictError, ValidationError, NotFoundError } from './exceptions.js';
+import {
+  ChainError,
+  ChainConflictError,
+  StateHeadConflictError,
+  ValidationError,
+  NotFoundError,
+} from './exceptions.js';
 import { StateReplay, authorizeMessage, authorizeDataEntry } from './replay.js';
 import { setState, getStateHistory } from './state.js';
 import { getData, setData } from './kvdata.js';
@@ -80,6 +90,29 @@ function appendBackoff(attempt: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** One logical WebSocket connection's view over a Space's live streams. */
+export interface MessageStream {
+  handleIncomingMessage(message: Message): Promise<void>;
+  /** Sync verified state, then reset only this connection's highWaterMark. */
+  reset(): Promise<void>;
+}
+
+/** Connection-local state; topic heads deliberately do not live here. */
+interface StreamSession {
+  highWaterMark: number | null;
+}
+
+/** Space-lifetime fork anchors and the one queue shared by every stream. */
+interface SpaceStreamState {
+  heads: Map<string, ChainHead>;
+  queue: Promise<void>;
+}
+
+interface PreparedStateSync {
+  replay: StateReplay;
+  toCache: Message[];
+}
+
 /**
  * High-level client for interacting with a reeeductio space.
  *
@@ -116,10 +149,24 @@ export class Space {
   private localStore: MessageStore | null;
   /** Verified state, replayed from the start of the state chain (see syncState) */
   private stateReplay: StateReplay | null = null;
-  /** Serializes syncState calls so concurrent reads share one replay */
-  private stateSync: Promise<StateReplay> | null = null;
-  /** Last message handleIncomingMessage accepted per topic, for topics with no cached head */
-  private streamHeads = new Map<string, ChainHead>();
+  /** Serializes state preparation and commit across REST and live streams. */
+  private stateSync: Promise<unknown> | null = null;
+  /**
+   * Space-lifetime topic fork anchors and the single serialization domain for
+   * live streams and historical topic-cache writes. Every MessageStream is a
+   * connection view over this state.
+   *
+   * Intentional throughput tradeoff: the queue is held across network gap and
+   * state fetches as well as authorization and commit. Thus unrelated topics
+   * and connections in one Space can wait for one another, but head selection,
+   * verification, and anchor advancement remain atomic. Do not narrow this to
+   * a CPU-only lock to improve benchmarks. Independent Space instances have
+   * independent queues and remain concurrent (subject to the store's one-writer
+   * precondition when they share a mutable store).
+   */
+  private streamState: SpaceStreamState = { heads: new Map(), queue: Promise.resolve() };
+  /** Backwards-compatible default connection view over the Space stream state. */
+  private defaultMessageStream: MessageStream;
 
   constructor(options: {
     spaceId: string;
@@ -170,8 +217,10 @@ export class Space {
       this.userDataKey = null;
     }
 
-    // Create authentication session
+    // Create authentication session and the backwards-compatible default
+    // connection view. Its heads and queue come from the Space, not the view.
     this.auth = new AuthSession(this.baseUrl, spaceId, keyPair, this.fetchFn);
+    this.defaultMessageStream = this.makeMessageStream();
   }
 
   /**
@@ -188,6 +237,7 @@ export class Space {
    * @returns 32-byte topic key
    */
   deriveTopicKey(topicId: string): Uint8Array {
+    validateTopicId(topicId);
     return deriveKey(this.messageKey, `topic key | ${topicId}`);
   }
 
@@ -230,8 +280,10 @@ export class Space {
    * following prev_hash, never by timestamp. Each fetch starts at the verified
    * head's timestamp, and the server must send the head back first, so a chain
    * that dropped or replaced it is caught even when nothing new has been
-   * added. Only this method writes the state topic to the local store, after
-   * the whole sync has been checked.
+   * added. Only the verified state-sync preparation/commit path writes the
+   * state topic to the local store, after the whole sync has been checked.
+   * Live state arrivals use that same staged commit only after authorization
+   * and the connection watermark check pass.
    *
    * @returns The verified state replay
    * @throws ChainError if the chain forks, rolls back or fails hash checks
@@ -239,33 +291,51 @@ export class Space {
    * @throws UnauthorizedWriteError if a state change wasn't allowed
    */
   async syncState(): Promise<StateReplay> {
-    // One sync at a time: a second caller waits for the first, then syncs again
+    return this.withStateSync(() => this._syncState());
+  }
+
+  /** Serialize the whole prepare/check/commit operation, not just network fetches. */
+  private async withStateSync<T>(operation: () => Promise<T>): Promise<T> {
     while (this.stateSync) {
       await this.stateSync.catch(() => undefined);
     }
-    this.stateSync = this._syncState();
+    const pending = operation();
+    this.stateSync = pending;
     try {
-      return await this.stateSync;
+      return await pending;
     } finally {
-      this.stateSync = null;
+      if (this.stateSync === pending) this.stateSync = null;
     }
   }
 
+  /**
+   * Serialize every live and historical topic-cache operation on the Space queue.
+   * Operations taking both locks must call this before withStateSync/syncState.
+   */
+  private async withStreamSync<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.streamState.queue.then(operation);
+    this.streamState.queue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
   private async _syncState(): Promise<StateReplay> {
+    const prepared = await this._prepareStateSync();
+    return this._commitStateSync(prepared);
+  }
+
+  /** Verify into an isolated replay without mutating the current replay or cache. */
+  private async _prepareStateSync(): Promise<PreparedStateSync> {
     const PAGE = 1000;
     const store = this.localStore;
     // The newest state message this client has verified, before anything new is added
     const anchor = store ? await store.getHead(this.spaceId, 'state') : null;
-    let replay = this.stateReplay;
-    if (replay === null) {
-      replay = new StateReplay(this.spaceId);
-      if (store) {
-        // Empty if the cache doesn't reach back to the start; then the server replays it all
-        for (const msg of await topicCache.cachedChain(store, this.spaceId, 'state')) {
-          await replay.apply(msg);
-        }
+    const current = this.stateReplay;
+    const replay = current ? current.clone() : new StateReplay(this.spaceId);
+    if (current === null && store) {
+      // Empty if the cache doesn't reach back to the start; then the server replays it all
+      for (const msg of await topicCache.cachedChain(store, this.spaceId, 'state')) {
+        await replay.apply(msg);
       }
-      this.stateReplay = replay;
     }
     for (;;) {
       const headTs = replay.headTimestamp;
@@ -276,12 +346,23 @@ export class Space {
       if (response.messages.length < PAGE) break;
     }
     this.checkCachedStateHead(replay, anchor);
-    if (store) {
-      // Cache the verified messages after the anchor; the store's head follows them
-      const start = anchor ? replay.positionOf(anchor.message_hash) + 1 : 0;
-      await store.putMessages(this.spaceId, replay.messages.slice(start));
+    const start = anchor ? replay.positionOf(anchor.message_hash) + 1 : 0;
+    return { replay, toCache: replay.messages.slice(start) };
+  }
+
+  /**
+   * Commit only after every verification and live-watermark check has passed.
+   * The caller must uphold the MessageStore precondition of one active writer;
+   * this Space's queue/state lock does not serialize independent Space instances.
+   */
+  private async _commitStateSync(prepared: PreparedStateSync, additional: Message[] = []): Promise<StateReplay> {
+    const toCache = additional.length > 0 ? [...prepared.toCache, ...additional] : prepared.toCache;
+    if (this.localStore && toCache.length > 0) {
+      // One store transaction covers state and topic messages for live accepts.
+      await this.localStore.putMessages(this.spaceId, toCache);
     }
-    return replay;
+    this.stateReplay = prepared.replay;
+    return prepared.replay;
   }
 
   /**
@@ -319,6 +400,7 @@ export class Space {
   }
 
   private async verifiedState(path: string): Promise<Message> {
+    validateMessageType(path);
     const msg = (await this.syncState()).get(path);
     if (msg === null) {
       throw new NotFoundError(`No state found at path: ${path}`);
@@ -363,6 +445,7 @@ export class Space {
     data: Uint8Array,
     prevHash?: string | null
   ): Promise<MessageCreated> {
+    validateMessageType(path);
     return this._setState(path, data, prevHash);
   }
 
@@ -381,6 +464,7 @@ export class Space {
     data: Uint8Array,
     prevHash?: string | null
   ): Promise<MessageCreated> {
+    validateMessageType(path);
     // Encrypt using state key
     const encryptedBytes = encryptAesGcm(data, this.stateKey, messageAad(this.spaceId, 'state', path, this.getUserId()));
 
@@ -396,6 +480,7 @@ export class Space {
     data: Uint8Array,
     prevHash?: string | null
   ): Promise<MessageCreated> {
+    validateMessageType(path);
     return this._writeToChain('state', prevHash, async (prev) => {
       const token = await this.auth.getToken();
       return setState(
@@ -426,18 +511,39 @@ export class Space {
   private async _writeToChain<T>(
     topicId: string,
     prevHash: string | null | undefined,
-    write: (prevHash: string | null) => Promise<T>
+    write: (prevHash: string | null, stateHead: string | null) => Promise<T>
   ): Promise<T> {
     if (prevHash !== undefined) {
-      return write(prevHash);
+      // Explicit compare-and-swap is always one attempt. It still signs the
+      // current verified state view (or its own previous head for state).
+      return this.withStateSync(async () => {
+        const prepared = await this._prepareStateSync();
+        const value = await write(prevHash, topicId === 'state' ? prevHash : prepared.replay.head);
+        await this._commitStateSync(prepared);
+        return value;
+      });
     }
 
     for (let attempt = 1; ; attempt++) {
-      const msgs = await this._fetchMessagesFromServer(topicId, CHAIN_HEAD_QUERY);
-      const head = msgs.messages.length > 0 ? msgs.messages[0].message_hash : null;
       try {
-        return await write(head);
+        // Hold the state lock across head selection, signing, and commit so a
+        // local operation cannot change the replay between those steps.
+        return await this.withStateSync(async () => {
+          const prepared = await this._prepareStateSync();
+          const replay = prepared.replay;
+          const msgs = await this._fetchMessagesFromServer(topicId, CHAIN_HEAD_QUERY);
+          const headMessage = msgs.messages.length > 0 ? msgs.messages[0] : null;
+          const head = headMessage?.message_hash ?? null;
+          if (topicId === 'state' && head !== replay.head) {
+            throw new StateHeadConflictError('The state head changed while preparing an append');
+          }
+          const value = await write(head, topicId === 'state' ? head : replay.head);
+          await this._commitStateSync(prepared);
+          return value;
+        });
       } catch (e) {
+        // Every conflict starts over with newly verified topic and state heads;
+        // the callback therefore recomputes the hash and signature each time.
         if (!(e instanceof ChainConflictError) || attempt >= MAX_APPEND_ATTEMPTS) {
           throw e;
         }
@@ -455,10 +561,7 @@ export class Space {
   async getStateHistory(query?: MessageQuery): Promise<MessagesResponse> {
     const token = await this.auth.getToken();
     const response = await getStateHistory(this.fetchFn, this.baseUrl, token, this.spaceId, query);
-    if (response.messages.length > 0) {
-      const replay = await this.syncState();
-      for (const msg of response.messages) authorizeMessage(replay, msg);
-    }
+    await this.authorizeMessages(response.messages);
     return response;
   }
 
@@ -470,16 +573,18 @@ export class Space {
    * Get messages from a topic, verified and authorized.
    *
    * Each message's hash and signature are checked, and its sender must have
-   * been allowed to post to the topic as of its timestamp, according to the
-   * verified state (see syncState). Messages must form one chain, with
+   * been allowed to post to the topic at its signed state_head, according to
+   * the verified state (see syncState). Messages must form one chain, with
    * strictly increasing timestamps, inside the requested range.
    *
-   * With a local store, new messages must extend the cached head (see
-   * `readCached` in topic_cache.ts): a server that forks or rolls back a topic
-   * this client has cached is caught with a ChainError. Messages are cached
-   * only after they've been authorized, and only if they extend the cached
-   * chain. Reverse ranges (from > to) and `validateChain: false` bypass the
-   * cache.
+   * With a local store, new messages must extend the reconciled durable and
+   * Space-lifetime heads (see `readCached` and `planHistoricalCache` in
+   * topic_cache.ts): a server that forks or rolls back a topic this client has
+   * verified is caught with a ChainError. Planning, authorization, and caching
+   * share the Space queue. Every fresh server row is chain-proven before it
+   * is returned or cached; messages are cached only after authorization and
+   * complete-segment validation. Reverse ranges (from > to) and
+   * `validateChain: false` bypass the cache, not fresh-row validation.
    *
    * The state topic is served from the verified state replay, never from the
    * server's answer or the cache.
@@ -502,6 +607,7 @@ export class Space {
       validateChain?: boolean;
     }
   ): Promise<MessagesResponse> {
+    validateTopicId(topicId);
     const useCache = options?.useCache ?? true;
     const validateChain = options?.validateChain ?? true;
     const from = query?.from;
@@ -515,28 +621,142 @@ export class Space {
 
     const store = this.localStore;
     if (!useCache || !store || !validateChain || topicCache.isReverse(from, to)) {
-      const response = await this._fetchMessagesFromServer(topicId, query);
-      const msgs = validateChain ? topicCache.checkChain(response.messages, topicId, from, to) : response.messages;
-      await this.authorizeMessages(msgs);
-      return { messages: msgs, has_more: response.has_more };
+      return this.withStreamSync(async () => {
+        const response = await this._fetchMessagesFromServer(topicId, query);
+        const msgs = validateChain ? topicCache.checkChain(response.messages, topicId, from, to) : response.messages;
+        if (msgs.length === 0) return { messages: msgs, has_more: response.has_more };
+        const fetcher = this.topicFetcher(topicId);
+        return this.withStateSync(async () => {
+          const prepared = await this._prepareStateSync();
+          for (const msg of msgs) authorizeMessage(prepared.replay, msg);
+          const validation = await this.validateAndAuthorizeFreshRows(prepared, msgs, msgs, store, topicId, fetcher);
+          this.checkSpaceHeadAdvance(topicId, validation.head);
+          await this._commitStateSync(prepared);
+          this.advanceSpaceHead(topicId, validation.head);
+          return { messages: msgs, has_more: response.has_more };
+        });
+      });
     }
 
-    let hasMore = false;
-    const fetcher = this.topicFetcher(topicId, (more) => {
-      hasMore = hasMore || more;
+    return this.withStreamSync(async () => {
+      let hasMore = false;
+      const fetcher = this.topicFetcher(topicId, (more) => {
+        hasMore = hasMore || more;
+      });
+      const read = await topicCache.readCached(store, this.spaceId, topicId, from, to, limit, fetcher);
+      // Older/custom read planners may not provide fresh metadata; validating
+      // all returned rows is the fail-closed compatibility fallback.
+      const fresh = read.fresh ?? [...read.messages, ...read.toCache];
+      const offered = [...read.messages, ...read.toCache, ...fresh];
+      if (offered.length === 0) {
+        return { messages: read.messages, has_more: hasMore || read.messages.length >= limit };
+      }
+      return this.withStateSync(async () => {
+        const prepared = await this._prepareStateSync();
+        // Preserve the existing authorization error ordering for server rows,
+        // but keep the replay staged until reconciliation has succeeded.
+        for (const msg of offered) authorizeMessage(prepared.replay, msg);
+        // Plan the optional durable write without mutating anything, then
+        // validate returned, cache, and proof evidence together. Cache
+        // membership is not ancestry proof, and cacheability does not control
+        // whether a proven descendant advances the Space anchor.
+        const plan = await topicCache.planHistoricalCache(
+          store,
+          this.spaceId,
+          topicId,
+          this.streamState.heads,
+          read.toCache,
+          fetcher
+        );
+        const evidence = [...offered, ...plan.authorize, ...plan.toCache];
+        const validation = await this.validateAndAuthorizeFreshRows(
+          prepared,
+          offered,
+          evidence,
+          store,
+          topicId,
+          fetcher
+        );
+        this.checkSpaceHeadAdvance(topicId, validation.head);
+        // One commit covers verified state and the complete validated topic
+        // segment. Within this Space and the one-active-writer store boundary,
+        // a failed plan or authorization mutates neither head map.
+        await this._commitStateSync(prepared, plan.toCache);
+        this.advanceSpaceHead(topicId, validation.head);
+        return { messages: read.messages, has_more: hasMore || read.messages.length >= limit };
+      });
     });
-    const read = await topicCache.readCached(store, this.spaceId, topicId, from, to, limit, fetcher);
-    // Authorize before caching, so nothing unauthorized is ever stored
-    await this.authorizeMessages([...read.messages, ...read.toCache]);
-    await store.putMessages(this.spaceId, read.toCache);
-    return { messages: read.messages, has_more: hasMore || read.messages.length >= limit };
   }
 
-  /** Check each message's sender against the verified state. */
+  /** Filter already-authorized rows without hiding timestamp disagreement. */
+  private additionalAuthorizationMessages(offered: Message[], planned: Message[]): Message[] {
+    const offeredTimestamps = new Map<string, number>();
+    for (const msg of offered) {
+      const previous = offeredTimestamps.get(msg.message_hash);
+      if (previous !== undefined && previous !== msg.server_timestamp) {
+        throw new ChainError(`The server changed the timestamp of message ${msg.message_hash}`);
+      }
+      offeredTimestamps.set(msg.message_hash, msg.server_timestamp);
+    }
+    return planned.filter((msg) => {
+      const previous = offeredTimestamps.get(msg.message_hash);
+      if (previous !== undefined && previous !== msg.server_timestamp) {
+        throw new ChainError(`The server changed the timestamp of message ${msg.message_hash}`);
+      }
+      return previous === undefined;
+    });
+  }
+
+  /** Validate offered rows and authorize every proof row in the staged replay. */
+  private async validateAndAuthorizeFreshRows(
+    prepared: PreparedStateSync,
+    offered: Message[],
+    rows: Message[],
+    store: MessageStore | null,
+    topicId: string,
+    fetcher: topicCache.TopicFetcher
+  ): Promise<topicCache.FreshRowValidation> {
+    const validation = await topicCache.validateFreshRows(
+      store,
+      this.spaceId,
+      topicId,
+      this.streamState.heads,
+      rows,
+      fetcher
+    );
+    const additional = this.additionalAuthorizationMessages(offered, validation.authorize);
+    for (const msg of additional) authorizeMessage(prepared.replay, msg);
+    return validation;
+  }
+
+  /** Authorize against a staged replay, committing only if every message passes. */
   private async authorizeMessages(msgs: Message[]): Promise<void> {
     if (msgs.length === 0) return;
-    const replay = await this.syncState();
-    for (const msg of msgs) authorizeMessage(replay, msg);
+    await this.withStateSync(async () => {
+      const prepared = await this._prepareStateSync();
+      for (const msg of msgs) authorizeMessage(prepared.replay, msg);
+      await this._commitStateSync(prepared);
+    });
+  }
+
+  /** Find a proof row through verified list pages when by-hash lookup is unavailable. */
+  private async findMessageInLists(topicId: string, messageHash: string): Promise<Message | null> {
+    let from: number | undefined;
+    try {
+      for (;;) {
+        const response = await this._fetchMessagesFromServer(topicId, { from, limit: 1000 });
+        const found = response.messages.find((msg) => msg.message_hash === messageHash);
+        if (found) return found;
+        if (!response.has_more || response.messages.length === 0) return null;
+        const last = response.messages[response.messages.length - 1];
+        if (last.server_timestamp >= Number.MAX_SAFE_INTEGER) return null;
+        if (from !== undefined && last.server_timestamp < from) return null;
+        from = last.server_timestamp + 1;
+      }
+    } catch (e) {
+      if (e instanceof ChainError || e instanceof ValidationError) throw e;
+      return null;
+    }
   }
 
   /** Fetches one topic's messages for topic_cache: verified, not yet authorized. */
@@ -555,8 +775,9 @@ export class Space {
           // A message that fails verification is an error, not a missing message
           // (ValidationError covers SignatureError and the field type checks)
           if (e instanceof ChainError || e instanceof ValidationError) throw e;
-          return null;
+          if (!(e instanceof NotFoundError)) return null;
         }
+        return this.findMessageInLists(topicId, messageHash);
       },
     };
   }
@@ -564,9 +785,10 @@ export class Space {
   /**
    * Get a specific message by hash.
    *
-   * A state message comes from the verified state replay. Any other message
-   * is checked against the verified state, and cached only if it extends the
-   * cached chain.
+   * A state message comes from the verified state replay. Every other fresh
+   * server row is hash/signature and ancestry checked before it is returned;
+   * it is cached only if its complete segment extends the reconciled durable
+   * and Space-lifetime heads.
    *
    * @param topicId - Topic identifier
    * @param messageHash - Typed message identifier
@@ -578,32 +800,74 @@ export class Space {
     messageHash: string,
     options?: { useCache?: boolean }
   ): Promise<Message> {
+    validateTopicId(topicId);
+    validateMessageHash(messageHash);
     if (topicId === 'state') {
       const verified = (await this.syncState()).getMessage(messageHash);
       if (verified) return verified;
     }
     const store = (options?.useCache ?? true) && topicId !== 'state' ? this.localStore : null;
 
-    // Check local cache first
-    if (store) {
-      const cached = await store.getMessage(this.spaceId, topicId, messageHash);
-      if (cached) {
-        authorizeMessage(await this.syncState(), cached);
-        return cached;
+    return this.withStreamSync(async () => {
+      // Check local cache first. Membership is not ancestry proof, so cached
+      // rows are reverified and validated before they can be returned.
+      if (store) {
+        const cached = await store.getMessage(this.spaceId, topicId, messageHash);
+        if (cached) {
+          return this.withStateSync(async () => {
+            const prepared = await this._prepareStateSync();
+            authorizeMessage(prepared.replay, cached);
+            const validation = await this.validateAndAuthorizeFreshRows(
+              prepared,
+              [cached],
+              [cached],
+              store,
+              topicId,
+              this.topicFetcher(topicId)
+            );
+            this.checkSpaceHeadAdvance(topicId, validation.head);
+            await this._commitStateSync(prepared);
+            this.advanceSpaceHead(topicId, validation.head);
+            return cached;
+          });
+        }
       }
-    }
 
-    // Fetch from server (verified), then check the sender
-    const token = await this.auth.getToken();
-    const message = await getMessage(this.fetchFn, this.baseUrl, token, this.spaceId, topicId, messageHash);
-    authorizeMessage(await this.syncState(), message);
-
-    // Cache it, now that it's verified and authorized, if it extends the cached chain
-    if (store && (await topicCache.extendsCache(store, this.spaceId, message))) {
-      await store.putMessage(this.spaceId, message);
-    }
-
-    return message;
+      // Fetch from server (verified), preserving the existing authorization
+      // error ordering before any cache planning or mutation.
+      const token = await this.auth.getToken();
+      const message = await getMessage(this.fetchFn, this.baseUrl, token, this.spaceId, topicId, messageHash);
+      return this.withStateSync(async () => {
+        const prepared = await this._prepareStateSync();
+        authorizeMessage(prepared.replay, message);
+        const fetcher = this.topicFetcher(topicId);
+        const plan = store && (await topicCache.extendsCache(store, this.spaceId, message))
+          ? await topicCache.planHistoricalCache(
+              store,
+              this.spaceId,
+              topicId,
+              this.streamState.heads,
+              [message],
+              fetcher
+            )
+          : null;
+        const evidence = [message, ...(plan?.authorize ?? []), ...(plan?.toCache ?? [])];
+        const validation = await this.validateAndAuthorizeFreshRows(
+          prepared,
+          [message],
+          evidence,
+          store,
+          topicId,
+          fetcher
+        );
+        // Cacheability controls only the optional durable write. Every proven
+        // forward descendant installs its validated Space head before return.
+        this.checkSpaceHeadAdvance(topicId, validation.head);
+        await this._commitStateSync(prepared, plan?.toCache ?? []);
+        this.advanceSpaceHead(topicId, validation.head);
+        return message;
+      });
+    });
   }
 
   /**
@@ -613,6 +877,7 @@ export class Space {
     topicId: string,
     query?: MessageQuery
   ): Promise<MessagesResponse> {
+    validateTopicId(topicId);
     const token = await this.auth.getToken();
     return getMessages(this.fetchFn, this.baseUrl, token, this.spaceId, topicId, query);
   }
@@ -634,7 +899,9 @@ export class Space {
     data: Uint8Array,
     prevHash?: string | null
   ): Promise<MessageCreated> {
-    const message = await this._writeToChain(topicId, prevHash, async (prev) => {
+    validateTopicId(topicId);
+    validateMessageType(msgType);
+    const message = await this._writeToChain(topicId, prevHash, async (prev, stateHead) => {
       const token = await this.auth.getToken();
       return postMessage(
         this.fetchFn,
@@ -646,7 +913,8 @@ export class Space {
         data,
         prev,
         this.getUserId(),
-        this.keyPair.privateKey
+        this.keyPair.privateKey,
+        stateHead
       );
     });
 
@@ -672,6 +940,8 @@ export class Space {
     plaintext: Uint8Array,
     prevHash?: string | null
   ): Promise<MessageCreated> {
+    validateTopicId(topicId);
+    validateMessageType(msgType);
     const topicKey = this.deriveTopicKey(topicId);
     const encrypted = encryptAesGcm(plaintext, topicKey, messageAad(this.spaceId, topicId, msgType, this.getUserId()));
     return this.postMessage(topicId, msgType, encrypted, prevHash);
@@ -687,6 +957,8 @@ export class Space {
    * @returns Decrypted plaintext bytes
    */
   decryptMessageData(msg: Message, topicId: string): Uint8Array {
+    validateTopicId(topicId);
+    validateMessageFields(msg);
     const topicKey = this.deriveTopicKey(topicId);
     const encryptedBytes = decodeBase64(msg.data);
     return decryptAesGcm(encryptedBytes, topicKey, messageAad(this.spaceId, topicId, msg.type, msg.sender));
@@ -819,8 +1091,9 @@ export class Space {
   }
 
   /**
-   * Internal: write a data entry. setData anchors it to the current state
-   * head, retrying with a fresh head if state moves on before the write lands.
+   * Internal: write a data entry using a freshly verified StateReplay head.
+   * The provider is called again after each conflict, never the old server
+   * reverse-head endpoint.
    */
   private async _setData(path: string, data: Uint8Array): Promise<DataSetResponse> {
     const token = await this.auth.getToken();
@@ -832,7 +1105,9 @@ export class Space {
       path,
       data,
       this.getUserId(),
-      this.keyPair.privateKey
+      this.keyPair.privateKey,
+      undefined,
+      async () => (await this.syncState()).head
     );
   }
 
@@ -894,7 +1169,11 @@ export class Space {
    * @returns WebSocket URL with token
    */
   async getWebSocketConnectionUrl(): Promise<string> {
+    // Finish token acquisition before taking the Space stream queue. Stream
+    // operations take queue -> withStateSync and may request auth themselves;
+    // keeping auth outside that order avoids an authentication/reset deadlock.
     const token = await this.auth.getToken();
+    await this.resetMessageStream();
     return `${this.getWebSocketUrl()}?token=${token}`;
   }
 
@@ -906,13 +1185,21 @@ export class Space {
    * streamed messages are verified, whether or not a local store is set.
    *
    * The message's hash and signature are verified, and its sender is checked
-   * against the verified state. It must also extend its topic's chain: the
-   * cached head if the topic is in the local store, otherwise the last
-   * message this method accepted for the topic. If its `prev_hash` doesn't
-   * match, the missing messages are fetched from the server to fill the gap
-   * (and cached with it). A message that starts a new chain, links elsewhere
-   * or isn't later than the one it links to is rejected. State messages must
-   * be in the verified state chain, and are never cached here.
+   * against the verified state at its signed `state_head`. Its `prev_hash`
+   * must extend the topic's verified chain: the cached head if the topic is
+   * in the local store, otherwise the last message any stream on this Space
+   * accepted for the topic. Those no-store heads persist for the Space
+   * lifetime and are shared by every connection. If `prev_hash` doesn't match,
+   * the missing messages are fetched from the server to fill the gap (and
+   * cached with it). A message that starts a new chain, links elsewhere or
+   * isn't later than the one it links to is rejected.
+   *
+   * State messages additionally require `state_head == prev_hash` and must be
+   * in the verified state chain. They are committed (and cached when a store
+   * is configured) only through the verified `syncState` preparation/commit
+   * path after replay, authorization, and the live-watermark check all pass;
+   * they are never written as ordinary topic-cache messages. The high-water
+   * mark remains connection-local.
    *
    * @param message - Parsed Message object from the WebSocket stream
    *
@@ -922,32 +1209,127 @@ export class Space {
    * @throws UnauthorizedWriteError if the sender wasn't allowed to post it
    */
   async handleIncomingMessage(message: Message): Promise<void> {
-    // Verify the message's hash and signature, then its sender's permission
-    await verifyMessage(this.spaceId, message);
-    const replay = await this.syncState();
-    if (message.topic_id === 'state') {
-      authorizeMessage(replay, message);
-      return;
-    }
+    return this.defaultMessageStream.handleIncomingMessage(message);
+  }
 
-    const step = await topicCache.streamStep(
-      this.localStore,
-      this.spaceId,
-      this.streamHeads,
-      message,
-      this.topicFetcher(message.topic_id)
-    );
-    for (const msg of step.messages) authorizeMessage(replay, msg);
-    if (step.cacheable && this.localStore) {
-      await this.localStore.putMessages(this.spaceId, step.messages);
+  /** Reset only the default connection's mark after reconnecting and a verified sync. */
+  async resetMessageStream(): Promise<void> {
+    return this.defaultMessageStream.reset();
+  }
+
+  /**
+   * Create another connection view over the Space's persistent topic heads.
+   * Only the new view's mark is re-baselined; existing marks and shared heads
+   * are left untouched. Independent logical streams require separate Spaces.
+   */
+  async createMessageStream(): Promise<MessageStream> {
+    const stream = this.makeMessageStream();
+    await stream.reset();
+    return stream;
+  }
+
+  /** Build a connection view whose operations use the Space-wide stream queue. */
+  private makeMessageStream(): MessageStream {
+    const session: StreamSession = { highWaterMark: null };
+    return {
+      handleIncomingMessage: (message) => this.withStreamSync(() => this.acceptIncomingMessage(message, session)),
+      reset: () => this.withStreamSync(async () => {
+        // The Space queue makes sync + mark reset atomic with respect to every
+        // other stream and historical cache write. Do not hold withStateSync
+        // here: syncState acquires it after the queue.
+        await this.syncState();
+        // Shared topic heads are Space-lifetime fork anchors. Only this
+        // connection's mark changes, and only after a successful verified sync.
+        session.highWaterMark = null;
+      }),
+    };
+  }
+
+  /** Fully verify and accept one live arrival within the Space-wide queue. */
+  private async acceptIncomingMessage(message: Message, session: StreamSession): Promise<void> {
+    // The caller holds the Space queue across planning, gap fetches,
+    // authorization, commits, and head updates. withStateSync also excludes
+    // REST state preparation/commit. Live and cached historical operations
+    // take queue -> state; uncached REST/state operations take state only.
+    await this.withStateSync(async () => {
+      await verifyMessage(this.spaceId, message);
+
+      if (message.topic_id === 'state') {
+        const prepared = await this._prepareStateSync();
+        // State replay is staged: an older-than-mark or otherwise rejected
+        // live state message cannot advance the verified head or local cache.
+        authorizeMessage(prepared.replay, message);
+        this.checkLiveWatermark(session, message);
+        await this._commitStateSync(prepared);
+        this.advanceLiveWatermark(session, message);
+        return;
+      }
+
+      const step = await topicCache.streamStep(
+        this.localStore,
+        this.spaceId,
+        this.streamState.heads,
+        message,
+        this.topicFetcher(message.topic_id)
+      );
+      const prepared = await this._prepareStateSync();
+      // Authorize outgoing rows and proof-only rows, but apply the watermark
+      // only to the newly arriving live message, never to history or gap fills.
+      for (const msg of step.authorize) authorizeMessage(prepared.replay, msg);
+      this.checkLiveWatermark(session, message);
+
+      // Within this Space and under the single-active-writer store precondition,
+      // no cache or topic head moves before every check, including the mark
+      // and the explicit reconciled head returned by streamStep. Independent
+      // Space instances sharing a mutable store are not serialized or supported.
+      this.checkSpaceHeadAdvance(message.topic_id, step.head);
+      // State and topic rows share one store transaction on acceptance.
+      await this._commitStateSync(prepared, step.cacheable ? step.messages : []);
+      this.advanceSpaceHead(message.topic_id, step.head);
+      this.advanceLiveWatermark(session, message);
+    });
+  }
+
+  /**
+   * Validate a planned Space-head advance before any cache/head mutation.
+   * This is a per-Space check, not a lock against independent Space writers.
+   */
+  private checkSpaceHeadAdvance(topicId: string, head: ChainHead | null): void {
+    if (head === null) return;
+    const seen = this.streamState.heads.get(topicId);
+    if (seen === undefined) return;
+    if (seen.message_hash === head.message_hash && seen.server_timestamp !== head.server_timestamp) {
+      throw new ChainError(`The server changed the timestamp of message ${head.message_hash}`);
     }
-    const last = step.messages[step.messages.length - 1];
-    const seen = this.streamHeads.get(message.topic_id);
-    if (!seen || last.server_timestamp > seen.server_timestamp) {
-      this.streamHeads.set(message.topic_id, {
-        message_hash: last.message_hash,
-        server_timestamp: last.server_timestamp,
-      });
+    if (seen.server_timestamp === head.server_timestamp && seen.message_hash !== head.message_hash) {
+      throw new ChainError(`Different topic heads in '${topicId}' have the same timestamp`);
+    }
+    if (seen.server_timestamp > head.server_timestamp) {
+      throw new ChainError(`Refusing to move topic '${topicId}' back from ${seen.message_hash} to ${head.message_hash}`);
+    }
+  }
+
+  /**
+   * Install only a head whose ancestry and advance were validated pre-commit.
+   * Requires the MessageStore's one-active-writer precondition; per-Space
+   * queues do not make concurrent independent shared-store writers safe.
+   */
+  private advanceSpaceHead(topicId: string, head: ChainHead | null): void {
+    if (head !== null) this.streamState.heads.set(topicId, { ...head });
+  }
+
+  private checkLiveWatermark(session: StreamSession, message: Message): void {
+    if (session.highWaterMark !== null && message.server_timestamp < session.highWaterMark) {
+      throw new ChainError(
+        `Live message ${message.message_hash} has server_timestamp ${message.server_timestamp}, ` +
+          `older than this connection's high-water mark ${session.highWaterMark}`
+      );
+    }
+  }
+
+  private advanceLiveWatermark(session: StreamSession, message: Message): void {
+    if (session.highWaterMark === null || message.server_timestamp > session.highWaterMark) {
+      session.highWaterMark = message.server_timestamp;
     }
   }
 
@@ -1421,6 +1803,7 @@ export class Space {
       userSymmetricKey: this.userSymmetricKey,
       signingPrivateKey: this.keyPair.privateKey,
       signerId: this.getUserId(),
+      headProvider: async () => (await this.syncState()).head,
     });
   }
 

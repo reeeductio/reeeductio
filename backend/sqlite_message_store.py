@@ -16,7 +16,8 @@ class SqliteMessageStore(SqlMessageStore):
     # Each space's SQLite file belongs to one server process. Even so, only
     # immutable facts (messages by hash) are cached; writes take the write lock
     # up front (BEGIN IMMEDIATE), so the chain check stays atomic even if
-    # several processes do share a file.
+    # several processes do share a file. BEGIN IMMEDIATE is issued before
+    # either the destination-head or state-head read in add_message.
     single_process = True
 
     def __init__(self, db_path: str, cache_size: int = 1000):
@@ -50,7 +51,7 @@ class SqliteMessageStore(SqlMessageStore):
             conn.close()
 
     def _begin_write(self, cursor) -> None:
-        """Take SQLite's write lock now rather than at the first write"""
+        """Take SQLite's write lock before either dual-head CAS read."""
         cursor.execute("BEGIN IMMEDIATE")
 
     def _get_placeholder(self, position: int = 0) -> str:

@@ -12,10 +12,12 @@ import json
 from typing import Optional
 import signatures
 from identifiers import (
-    TypedIdentifier, IdType,
+    TypedIdentifier,
     encode_space_id, encode_user_id, encode_message_id, encode_blob_id,
-    extract_public_key, extract_hash, decode_identifier
+    extract_public_key, extract_hash,
+    decode_canonical_message_id
 )
+from message_frame import encode_message_frame
 
 
 class CryptoUtils:
@@ -43,37 +45,14 @@ class CryptoUtils:
         msg_type: str,
         prev_hash: Optional[str],
         data: str,
-        sender: str
+        sender: str,
+        state_head: Optional[str]
     ) -> str:
-        """
-        Compute SHA256 hash of a message and return as typed message identifier
-
-        The hash includes all message fields to ensure integrity.
-        This is what gets signed and forms the blockchain link.
-
-        Args:
-            space_id: Typed space identifier (44 chars)
-            topic_id: Topic identifier string
-            msg_type: Message type (state path for state messages)
-            prev_hash: Typed message identifier of previous message (or None)
-            data: Base64-encoded message content
-            sender: Typed user identifier (44 chars)
-
-        Returns:
-            Typed message identifier (44-char base64)
-        """
-        # Construct canonical message representation
-        prev_hash_str = prev_hash if prev_hash else "null"
-
-        message_data = (
-            f"{space_id}|{topic_id}|{msg_type}|{prev_hash_str}|{data}|{sender}"
+        """Hash the canonical binary frame as a typed message identifier."""
+        frame = encode_message_frame(
+            space_id, topic_id, msg_type, prev_hash, data, sender, state_head
         )
-
-        # Compute SHA256
-        hash_bytes = hashlib.sha256(message_data.encode('utf-8')).digest()
-
-        # Return as typed message identifier
-        return encode_message_id(hash_bytes)
+        return encode_message_id(hashlib.sha256(frame).digest())
 
     def verify_message_signature(
         self,
@@ -96,9 +75,7 @@ class CryptoUtils:
             ValueError: If message_hash is not a MESSAGE type identifier
         """
         # The signature covers the labelled typed identifier (see signatures.py).
-        tid = decode_identifier(message_hash)
-        if tid.id_type != IdType.MESSAGE:
-            raise ValueError(f"Expected MESSAGE type, got {tid.id_type.name}")
+        tid = decode_canonical_message_id(message_hash)
         return signatures.verify(
             signatures.message_signing_input(tid.to_bytes()), signature, sender_public_key
         )

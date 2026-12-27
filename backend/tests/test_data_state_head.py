@@ -16,6 +16,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).parent))
 
 import conftest
+from exceptions import ChainConflictError
 
 set_space_state = conftest.set_space_state
 sign_data_entry = conftest.sign_data_entry
@@ -65,7 +66,7 @@ def test_stale_head_is_a_conflict(unique_space, admin):
     stale = current_head(unique_space)
     set_space_state(unique_space, "profiles/bob", {"name": "bob"}, token, admin_kp)
 
-    with pytest.raises(ValueError, match="conflict"):
+    with pytest.raises(ChainConflictError, match="conflict"):
         put(unique_space, admin_kp, token, "notes/a", {"v": 1}, stale)
     # Retrying with the new head succeeds
     put(unique_space, admin_kp, token, "notes/a", {"v": 1}, current_head(unique_space))
@@ -74,7 +75,7 @@ def test_stale_head_is_a_conflict(unique_space, admin):
 def test_missing_head_is_a_conflict_once_state_exists(unique_space, admin):
     admin_kp, token = admin
     set_space_state(unique_space, "profiles/alice", {"name": "alice"}, token, admin_kp)
-    with pytest.raises(ValueError, match="conflict"):
+    with pytest.raises(ChainConflictError, match="conflict"):
         put(unique_space, admin_kp, token, "notes/a", {"v": 1}, None)
 
 

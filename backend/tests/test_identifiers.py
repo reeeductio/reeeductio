@@ -110,7 +110,7 @@ def test_crypto_integration(crypto):
         "test",  # msg_type
         None,  # First message
         payload,
-        sender_id
+        sender_id, state_head=None
     )
     assert len(message_hash) == 44
 

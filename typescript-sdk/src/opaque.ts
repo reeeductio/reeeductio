@@ -37,6 +37,7 @@ import type {
   OpaqueCredentials,
   OpaqueRegistrationResult,
 } from './types.js';
+import type { HeadProvider } from './kvdata.js';
 
 /** Info string for HKDF when deriving credential wrapping key */
 const CREDENTIAL_WRAP_INFO = 'reeeductio-credential-wrap';
@@ -468,7 +469,16 @@ export async function performOpaqueRegistration(options: {
   signingPrivateKey: Uint8Array;
   /** Public key of the signer (for signed_by field) */
   signerId: string;
+  /** Explicit data-write anchor; exactly one of stateHead/headProvider is required. */
+  stateHead?: string | null;
+  /** Fresh verified StateReplay head provider; exactly one of stateHead/headProvider is required. */
+  headProvider?: HeadProvider;
 }): Promise<OpaqueRegistrationResult> {
+  // Validate before key generation or any OPAQUE network flow. In particular,
+  // omission must not fall back to the insecure server reverse-head endpoint.
+  const { setData, validateHeadSpecification } = await import('./kvdata.js');
+  validateHeadSpecification(options.stateHead, options.headProvider);
+
   const {
     fetchFn,
     baseUrl,
@@ -543,9 +553,6 @@ export async function performOpaqueRegistration(options: {
   const recordJson = JSON.stringify(record);
   const recordData = stringToBytes(recordJson);
 
-  // Import setData function dynamically to avoid circular dependency
-  const { setData } = await import('./kvdata.js');
-
   await setData(
     fetchFn,
     baseUrl,
@@ -554,7 +561,9 @@ export async function performOpaqueRegistration(options: {
     `opaque/users/${username}`,
     recordData,
     signerId,
-    signingPrivateKey
+    signingPrivateKey,
+    options.stateHead,
+    options.headProvider
   );
 
   return {

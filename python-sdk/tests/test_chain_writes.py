@@ -18,11 +18,13 @@ import json
 import httpx
 import pytest
 
-from reeeductio import APPEND, ChainConflictError, ChainError
+from reeeductio import APPEND, ChainConflictError, ChainError, StateHeadConflictError
 from reeeductio.client import MAX_APPEND_ATTEMPTS, AsyncSpace, Space
 from reeeductio.crypto import generate_keypair
 from reeeductio.exceptions import AuthorizationError
 from reeeductio.local_store import LocalMessageStore
+
+from .parity import both_classes, call
 
 BASE_URL = "http://fake-backend"
 CALLER_HEADER = "X-Test-Caller"
@@ -35,12 +37,15 @@ class FakeChainServer:
         self.topics: dict[str, list[dict]] = {}
         self.clock = 1_000
         self.gets = 0
+        self.get_topics: list[str] = []
         self.posts: list[tuple[str, str | None]] = []  # (caller, prev_hash sent)
+        self.post_bodies: list[tuple[str, dict]] = []
         # Before each of the victim's next `racers` POSTs reaches the chain
         # check, `rival` appends a message to the same topic.
         self.victim: str | None = None
         self.rival: Space | None = None
         self.racers = 0
+        self.race_topic: str | None = None
         self.forbid = False
 
     def head(self, topic: str) -> str | None:
@@ -56,16 +61,28 @@ class FakeChainServer:
 
         if request.method == "GET":
             self.gets += 1
+            self.get_topics.append(topic)
             return self._get(topic, request.url.params)
 
         if request.method == "POST":
             body = json.loads(request.content)
             self.posts.append((caller, body["prev_hash"]))
+            self.post_bodies.append((caller, body))
             if self.forbid:
                 return httpx.Response(403, json={"detail": "No create permission"})
+            if "state_head" not in body:
+                return httpx.Response(400, json={"detail": "Missing state_head"})
             if caller == self.victim and self.racers > 0 and self.rival is not None:
                 self.racers -= 1
-                self.rival.post_message(topic, "rival", b"r", prev_hash=self.head(topic))
+                race_topic = self.race_topic or topic
+                if race_topic == "state":
+                    self.rival.set_plaintext_state("profiles/rival", "r", prev_hash=self.head(race_topic))
+                else:
+                    self.rival.post_message(race_topic, "rival", b"r", prev_hash=self.head(race_topic))
+            if topic == "state" and body.get("state_head") != body.get("prev_hash"):
+                return httpx.Response(400, json={"detail": "State anchor mismatch"})
+            if body.get("state_head") != self.head("state"):
+                return httpx.Response(409, json={"detail": "State head conflict"})
             if body["prev_hash"] != self.head(topic):
                 return httpx.Response(409, json={"detail": "Chain conflict"})
             self.clock += 1
@@ -77,6 +94,7 @@ class FakeChainServer:
                 "signature": body["signature"],
                 "data": body["data"],
                 "prev_hash": body["prev_hash"],
+                "state_head": body["state_head"],
                 "server_timestamp": self.clock,
             }
             self.topics.setdefault(topic, []).append(msg)
@@ -123,10 +141,10 @@ def _patch_clients(monkeypatch):
     monkeypatch.setattr(AsyncSpace, "get_client", get_client)
 
 
-def make_space(server, keypair, *, cls=Space, local_store=None, space_id=None):
+def make_space(server, keypair, *, cls=Space, local_store=None, space_id=None, member_id=None):
     space = cls(
         space_id=space_id or keypair.to_space_id(),
-        member_id=keypair.to_user_id(),
+        member_id=member_id or keypair.to_user_id(),
         private_key=keypair.private_key,
         symmetric_root=b"\x01" * 32,
         base_url=BASE_URL,
@@ -136,19 +154,26 @@ def make_space(server, keypair, *, cls=Space, local_store=None, space_id=None):
     space._test_client = client_cls(
         base_url=BASE_URL,
         transport=httpx.MockTransport(server.handler),
-        headers={CALLER_HEADER: keypair.to_user_id()},
+        headers={CALLER_HEADER: member_id or keypair.to_user_id()},
     )
     return space
 
 
 def add_racer(server, owner, victim: Space, racers: int):
     server.victim = victim.member_id
-    # The rival has its own keypair, so its POSTs are told apart from the victim's
-    server.rival = make_space(server, generate_keypair(), space_id=owner.to_space_id())
+    # Use the owner's admin key under its space identity so raced state messages
+    # remain valid during the victim's verified re-synchronization.
+    server.rival = make_space(
+        server, owner, space_id=owner.to_space_id(), member_id=owner.to_space_id()
+    )
     server.racers = racers
 
 
 class TestAppend:
+    def test_state_head_conflict_taxonomy_preserves_existing_catches(self):
+        assert issubclass(StateHeadConflictError, ChainConflictError)
+        assert issubclass(StateHeadConflictError, ChainError)
+
     def test_default_is_append(self):
         for cls in (Space, AsyncSpace):
             for name in ("post_message", "post_encrypted_message", "set_plaintext_state", "set_encrypted_state"):
@@ -176,7 +201,9 @@ class TestAppend:
         with pytest.raises(ChainConflictError) as exc:
             victim.post_message("chat", "text", b"mine")
 
+        assert type(exc.value) is ChainConflictError  # topic conflicts keep the base type
         assert isinstance(exc.value, ChainError)  # existing `except ChainError` still catches it
+        assert not isinstance(exc.value, StateHeadConflictError)
         assert len([1 for c, _ in server.posts if c == victim.member_id]) == MAX_APPEND_ATTEMPTS
 
     def test_state_setters_append_with_retry(self, server, owner):
@@ -203,12 +230,14 @@ class TestCompareAndSwap:
     def test_explicit_hash_succeeds_when_topic_unchanged(self, server, owner):
         space = make_space(server, owner)
         first = space.post_message("ledger", "entry", b"one")
-        gets_before = server.gets
+        posts_before = len(server.posts)
+        ledger_gets_before = server.get_topics.count("ledger")
 
         second = space.post_message("ledger", "entry", b"two", prev_hash=first.message_hash)
 
         assert server.head("ledger") == second.message_hash
-        assert server.gets == gets_before  # no head lookup
+        assert len(server.posts) == posts_before + 1  # one CAS attempt
+        assert server.get_topics.count("ledger") == ledger_gets_before  # no topic-head lookup; state is synced
 
     def test_explicit_hash_fails_once_when_topic_moved(self, server, owner):
         space = make_space(server, owner)
@@ -216,9 +245,11 @@ class TestCompareAndSwap:
         space.post_message("ledger", "entry", b"two")
         posts_before = len(server.posts)
 
-        with pytest.raises(ChainConflictError):
+        with pytest.raises(ChainConflictError) as exc:
             space.post_message("ledger", "entry", b"three", prev_hash=first.message_hash)
 
+        assert type(exc.value) is ChainConflictError
+        assert not isinstance(exc.value, StateHeadConflictError)
         assert len(server.posts) == posts_before + 1  # not retried
         assert len(server.topics["ledger"]) == 2
 
@@ -235,8 +266,9 @@ class TestCompareAndSwap:
         space.set_plaintext_state("other/y", "unrelated")
 
         # Any write to the state topic moves its head, even on another path
-        with pytest.raises(ChainConflictError):
+        with pytest.raises(StateHeadConflictError) as exc:
             space.set_plaintext_state("ledger/x", "v1", prev_hash=first.message_hash)
+        assert isinstance(exc.value, ChainConflictError)
 
 
 class TestLocalStoreHead:
@@ -307,3 +339,37 @@ class TestAsync:
 
         assert len(server.topics["chat"]) == 5
         assert len(server.topics["state"]) == 5
+
+
+@both_classes
+async def test_append_resynchronizes_and_resigns_after_state_conflict(server, owner, cls):
+    victim = make_space(server, generate_keypair(), space_id=owner.to_space_id(), cls=cls)
+    add_racer(server, owner, victim, racers=1)
+    server.race_topic = "state"
+
+    result = await call(victim.post_message("chat", "text", b"mine"))
+
+    bodies = [body for caller, body in server.post_bodies if caller == victim.member_id]
+    assert len(bodies) == 2
+    assert bodies[0]["state_head"] is None
+    assert bodies[1]["state_head"] == server.head("state")
+    assert bodies[0]["prev_hash"] == bodies[1]["prev_hash"] is None
+    assert bodies[0]["message_hash"] != bodies[1]["message_hash"]
+    assert bodies[0]["signature"] != bodies[1]["signature"]
+    assert result.message_hash == bodies[1]["message_hash"]
+
+
+@both_classes
+async def test_explicit_cas_does_not_retry_state_conflict(server, owner, cls):
+    victim = make_space(server, generate_keypair(), space_id=owner.to_space_id(), cls=cls)
+    add_racer(server, owner, victim, racers=1)
+    server.race_topic = "state"
+
+    with pytest.raises(StateHeadConflictError, match="State head conflict") as exc:
+        await call(victim.post_message("chat", "text", b"mine", prev_hash=None))
+    assert isinstance(exc.value, ChainConflictError)
+
+    bodies = [body for caller, body in server.post_bodies if caller == victim.member_id]
+    assert len(bodies) == 1
+    assert bodies[0]["state_head"] is None
+    assert server.head("chat") is None

@@ -1,10 +1,8 @@
 """
 Regression tests for the November 2026 security audit (docs-internal/AUDIT_2026_11.md).
 
-Each test asserts the *secure* behaviour and is marked xfail(strict=True)
-because the bug is still present. When a fix lands, its test starts passing,
-strict xfail turns that into a failure, and the marker should be removed so
-the test guards the fix from then on.
+Each test asserts the *secure* behaviour and guards the corresponding fix
+from regression. Fixed findings run without expected-failure markers.
 """
 
 import base64
@@ -864,6 +862,7 @@ async def test_m1_history_below_the_cache(owner, tmp_path, cls):
     sid = owner.to_space_id()
     msgs = chain(sid, "chat", owner, 6, start_ts=1000)
     server.routes["topics/chat/messages"] = msgs
+    _serve_by_hash(server, "chat", *msgs)
     await call(space.get_messages("chat", from_timestamp=1003))
     # Not linked to the oldest cached message (m2 is missing): returned, not cached
     assert _hashes(await call(space.get_messages("chat", from_timestamp=1000, to_timestamp=1001))) == _hashes(msgs[:2])
@@ -878,18 +877,27 @@ async def test_m1_history_below_the_cache(owner, tmp_path, cls):
 
 
 @both_classes
-async def test_m1_get_message_caches_only_what_extends_the_chain(owner, tmp_path, cls):
+async def test_m1_get_message_proven_reads_anchor_space_without_durable_head(owner, tmp_path, cls):
     server, _, store, space = _owner_space(owner, tmp_path, cls)
     sid = owner.to_space_id()
     m0, m1, m2 = chain(sid, "chat", owner, 3)
     _serve_by_hash(server, "chat", m0, m1, m2)
-    await call(space.get_message("chat", m1.message_hash))  # nothing cached, not genesis
-    assert store.get_message(sid, "chat", m1.message_hash) is None
-    await call(space.get_message("chat", m0.message_hash))
-    await call(space.get_message("chat", m2.message_hash))  # doesn't link to m0
+
     await call(space.get_message("chat", m1.message_hash))
-    assert store.get_head(sid, "chat").message_hash == m1.message_hash
-    assert store.get_message(sid, "chat", m2.message_hash) is None
+    assert space._stream_state.heads["chat"].message_hash == m1.message_hash
+    assert store.get_head(sid, "chat") is None
+    await call(space.get_message("chat", m0.message_hash))
+    assert space._stream_state.heads["chat"].message_hash == m1.message_hash
+    await call(space.get_message("chat", m2.message_hash))
+    assert space._stream_state.heads["chat"].message_hash == m2.message_hash
+    await call(space.get_message("chat", m1.message_hash))
+
+    # Older replays do not move back, and a Space-only anchor never invents a
+    # durable head from an arbitrary midchain segment.
+    assert space._stream_state.heads["chat"].message_hash == m2.message_hash
+    assert store.get_head(sid, "chat") is None
+    for msg in (m0, m1, m2):
+        assert store.get_message(sid, "chat", msg.message_hash) is None
 
 
 # --- streams ----------------------------------------------------------------
@@ -980,12 +988,13 @@ async def test_m1_stream_fills_gaps_and_caches_honest_messages(owner, tmp_path, 
     await space.get_messages("chat")
     _serve_by_hash(server, "chat", m1)
     state.set_json("profiles/b", 1, owner)
+    state.messages[-1].server_timestamp = 2000  # later than every live chat arrival
     _fake_stream(monkeypatch, [m2, m2, m3, state.messages[-1]])
     got, err = await _drain(space)
     assert err is None
     assert got == _hashes([m1, m2, m2, m3, state.messages[-1]])
     assert store.get_head(sid, "chat").message_hash == m3.message_hash
-    # Streamed state isn't cached by the stream (sync_state caches it)
+    # Streamed state is committed through the verified sync_state candidate/cache path.
     assert store.get_head(sid, "state").message_hash == state.messages[-1].message_hash
 
 
@@ -1132,7 +1141,7 @@ class _RecordingState:
 
         self.log: list[tuple] = []
         self.entries = {
-            path: Message(message_hash=path, topic_id="state", type=path, prev_hash=None,
+            path: Message(message_hash=path, topic_id="state", type=path, prev_hash=None, state_head=None,
                           data=base64.b64encode(json.dumps(v).encode()).decode(), sender="U", signature="",
                           server_timestamp=1)
             for path, v in entries.items()

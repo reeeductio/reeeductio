@@ -23,11 +23,11 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
-from identifiers import IdType, decode_identifier
+from identifiers import decode_canonical_message_id
 
 # Labels: "reeeductio <kind> v<N>|". Each ends in "|" and none is a prefix of another.
 AUTH_LABEL = b"reeeductio auth v1|"
-MESSAGE_LABEL = b"reeeductio message v1|"
+MESSAGE_LABEL = b"reeeductio message v2|"
 DATA_LABEL = b"reeeductio data v1|"
 SPACE_REGISTRATION_LABEL = b"reeeductio space-registration v1|"
 
@@ -57,15 +57,13 @@ def auth_signing_input(space_id: str, member_id: str, challenge: str) -> bytes:
 
 
 def message_signing_input(message_hash: Union[str, bytes]) -> bytes:
-    """``"reeeductio message v1|" + typed message ID bytes`` (33 bytes: header + SHA-256).
+    """``"reeeductio message v2|" + typed message ID bytes`` (33 bytes: header + SHA-256).
 
     Args:
         message_hash: The typed message identifier, as its 44-char string or its 33 raw bytes.
     """
     if isinstance(message_hash, str):
-        tid = decode_identifier(message_hash)
-        if tid.id_type != IdType.MESSAGE:
-            raise ValueError(f"Expected MESSAGE type, got {tid.id_type.name}")
+        tid = decode_canonical_message_id(message_hash)
         typed = tid.to_bytes()
     else:
         typed = bytes(message_hash)

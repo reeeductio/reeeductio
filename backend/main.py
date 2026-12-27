@@ -12,11 +12,10 @@ from fastapi import FastAPI, HTTPException, Depends, Header, Query, Path as Path
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.responses import Response, RedirectResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import Optional, List, Dict, Any
 import base64
 import time
-import re
 import secrets
 import jwt
 
@@ -29,9 +28,15 @@ from filesystem_blob_store import FilesystemBlobStore
 from firestore_data_store import FirestoreDataStore
 from firestore_message_store import FirestoreMessageStore
 from space_manager import SpaceManager
-from exceptions import SpaceNotFoundError
+from exceptions import SpaceNotFoundError, ChainConflictError
 from logging_config import setup_logging, get_logger
-from identifiers import extract_public_key, encode_user_id
+from identifiers import extract_public_key, encode_user_id, decode_canonical_message_id
+from message_frame import (
+    validate_topic_id as validate_message_topic_id,
+    validate_message_type,
+    validate_message_data,
+    validate_message_hash as validate_canonical_message_hash,
+)
 
 # Load configuration
 config = get_config()
@@ -157,17 +162,21 @@ elif config.admin.space_id and (config.admin.user_id or config.admin.private_key
 
 CHALLENGE_EXPIRY_SECONDS = config.server.challenge_expiry_seconds
 
-# Topic ID validation (slug format)
-TOPIC_ID_PATTERN = re.compile(r'^[a-z0-9][a-z0-9_-]{0,62}[a-z0-9]$')
-
-
+# Topic ID validation (slug format), shared with direct Space calls and hashing.
 def validate_topic_id(topic_id: str) -> None:
-    """Validate topic_id matches slug format"""
-    if not TOPIC_ID_PATTERN.match(topic_id):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid topic_id format. Must be 2-64 characters, lowercase alphanumeric with hyphens/underscores, starting and ending with alphanumeric."
-        )
+    """Validate topic_id or translate the shared error to HTTP 400."""
+    try:
+        validate_message_topic_id(topic_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def validate_message_hash_param(message_hash: str) -> None:
+    """Validate a path message ID or translate the shared error to HTTP 400."""
+    try:
+        validate_canonical_message_hash(message_hash)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 # ============================================================================
@@ -208,23 +217,106 @@ class KVData(BaseModel):
     )
 
 
+def _validate_message_anchor(field_name: str, value: object) -> Optional[str]:
+    """Required-nullable wire anchor: explicit null or canonical message ID."""
+    if value is None:
+        return None
+    try:
+        decode_canonical_message_id(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{field_name} must be a canonical typed MESSAGE identifier or explicit null"
+        ) from exc
+    return value
+
+
 class MessagePost(BaseModel):
     type: str = Field(default="chat.text", description="Message type (e.g., 'chat.text', 'chat.image')")
-    prev_hash: Optional[str] = Field(None, description="SHA256 of previous message")
+    prev_hash: Optional[str] = Field(
+        ...,
+        description="Required-nullable canonical typed MESSAGE identifier of the previous message"
+    )
     data: str = Field(..., description="Base64-encoded message content", max_length=102_400)
-    message_hash: str = Field(..., description="SHA256 hash of this message")
-    signature: str = Field(..., description="Base64-encoded Ed25519 signature over 'reeeductio message v1|' + the 33 typed message_hash bytes")
+    message_hash: str = Field(..., description="Typed MESSAGE identifier: header 0x30 plus the v2 SHA-256 hash")
+    signature: str = Field(..., description="Base64-encoded Ed25519 signature over 'reeeductio message v2|' + the 33 typed message_hash bytes")
+    state_head: Optional[str] = Field(
+        ...,
+        description="Required-nullable signed state anchor: canonical typed MESSAGE identifier or null. "
+                    "Regular topics use the verified current state head; state messages require state_head == prev_hash."
+    )
+
+    @field_validator("type", mode="before")
+    @classmethod
+    def validate_type(cls, value: object) -> str:
+        return validate_message_type(value)
+
+    @field_validator("data", mode="before")
+    @classmethod
+    def validate_data(cls, value: object) -> str:
+        return validate_message_data(value)
+
+    @field_validator("message_hash", mode="before")
+    @classmethod
+    def validate_message_hash(cls, value: object) -> str:
+        return validate_canonical_message_hash(value)
+
+    @field_validator("prev_hash", mode="before")
+    @classmethod
+    def validate_prev_hash(cls, value: object) -> Optional[str]:
+        return _validate_message_anchor("prev_hash", value)
+
+    @field_validator("state_head", mode="before")
+    @classmethod
+    def validate_state_head(cls, value: object) -> Optional[str]:
+        return _validate_message_anchor("state_head", value)
 
 
 class Message(BaseModel):
     message_hash: str
     topic_id: str
     type: str
-    prev_hash: Optional[str]
+    prev_hash: Optional[str] = Field(
+        ...,
+        description="Required-nullable canonical typed MESSAGE identifier of the previous message"
+    )
     data: str
     sender: str
     signature: str
     server_timestamp: int
+    state_head: Optional[str] = Field(
+        ...,
+        description="Required-nullable signed state anchor used to recompute the v2 hash and verify the signature"
+    )
+
+    @field_validator("topic_id", mode="before")
+    @classmethod
+    def validate_topic(cls, value: object) -> str:
+        return validate_message_topic_id(value)
+
+    @field_validator("type", mode="before")
+    @classmethod
+    def validate_type(cls, value: object) -> str:
+        return validate_message_type(value)
+
+    @field_validator("data", mode="before")
+    @classmethod
+    def validate_data(cls, value: object) -> str:
+        return validate_message_data(value)
+
+    @field_validator("message_hash", mode="before")
+    @classmethod
+    def validate_message_hash(cls, value: object) -> str:
+        return validate_canonical_message_hash(value)
+
+    @field_validator("prev_hash", mode="before")
+    @classmethod
+    def validate_prev_hash(cls, value: object) -> Optional[str]:
+        return _validate_message_anchor("prev_hash", value)
+
+    @field_validator("state_head", mode="before")
+    @classmethod
+    def validate_state_head(cls, value: object) -> Optional[str]:
+        return _validate_message_anchor("state_head", value)
 
 
 class MessagesResponse(BaseModel):
@@ -593,6 +685,8 @@ async def put_data(
             credentials.credentials
         )
         return {"path": path, "signed_at": updated_at}
+    except ChainConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except ValueError as e:
         error_msg = str(e)
         if "conflict" in error_msg.lower():
@@ -617,6 +711,8 @@ async def delete_data(
     try:
         space.delete_data(path, credentials.credentials)
         return Response(status_code=204)
+    except ChainConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except ValueError as e:
         error_msg = str(e)
         if "not found" in error_msg.lower():
@@ -712,17 +808,22 @@ async def put_state(
         server_timestamp = await space.set_state(
             path=path,
             prev_hash=msg.prev_hash,
+            state_head=msg.state_head,
             data=msg.data,
             message_hash=msg.message_hash,
             signature=msg.signature,
             token=credentials.credentials
         )
         return {"message_hash": msg.message_hash, "server_timestamp": server_timestamp}
+    except ChainConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e))
     except ValueError as e:
         error_msg = str(e)
         if "permission" in error_msg.lower():
             raise HTTPException(status_code=403, detail=error_msg)
-        elif "required" in error_msg.lower() or "must be" in error_msg.lower() or "invalid" in error_msg.lower() or "signature" in error_msg.lower():
+        elif "conflict" in error_msg.lower():
+            raise HTTPException(status_code=409, detail=error_msg)
+        elif "required" in error_msg.lower() or "must be" in error_msg.lower() or "invalid" in error_msg.lower() or "signature" in error_msg.lower() or "mismatch" in error_msg.lower():
             raise HTTPException(status_code=400, detail=error_msg)
         else:
             raise HTTPException(status_code=401, detail=error_msg)
@@ -784,6 +885,7 @@ async def post_message(
             message_hash=message.message_hash,
             msg_type=message.type,
             prev_hash=message.prev_hash,
+            state_head=message.state_head,
             data=message.data,
             signature=message.signature,
             token=credentials.credentials
@@ -794,6 +896,10 @@ async def post_message(
             "message_hash": message.message_hash,
             "server_timestamp": server_timestamp
         }
+    except ChainConflictError as e:
+        error_msg = str(e)
+        logger.warning(f"Message post conflict: space={space_id}, topic={topic_id}, error={error_msg}")
+        raise HTTPException(status_code=409, detail=error_msg)
     except ValueError as e:
         error_msg = str(e)
         logger.warning(f"Message post failed: space={space_id}, topic={topic_id}, error={error_msg}")
@@ -801,7 +907,7 @@ async def post_message(
             raise HTTPException(status_code=403, detail=error_msg)
         elif "conflict" in error_msg.lower():
             raise HTTPException(status_code=409, detail=error_msg)
-        elif "mismatch" in error_msg.lower() or "signature" in error_msg.lower() or "must have" in error_msg.lower():
+        elif any(text in error_msg.lower() for text in ("mismatch", "signature", "must have", "required", "must be", "invalid")):
             raise HTTPException(status_code=400, detail=error_msg)
         else:
             raise HTTPException(status_code=401, detail=error_msg)
@@ -815,6 +921,8 @@ async def get_message_by_hash(
     credentials: HTTPAuthorizationCredentials = Depends(security)
 ):
     """Get a specific message by its hash from a topic"""
+    validate_topic_id(topic_id)
+    validate_message_hash_param(message_hash)
     space = space_manager.get_space(space_id)
 
     try:

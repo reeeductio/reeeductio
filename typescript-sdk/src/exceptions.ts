@@ -107,6 +107,22 @@ export class ChainConflictError extends ChainError {
 }
 
 /**
+ * The server rejected a write because its signed state_head is not the
+ * current verified state head (HTTP 409).
+ *
+ * This is deliberately a ChainConflictError subclass: existing append and
+ * data-write retry loops catch the base class, so state-anchor conflicts keep
+ * their retry behavior while callers can distinguish them from topic-CAS
+ * conflicts. Topic conflicts remain ChainConflictError instances.
+ */
+export class StateHeadConflictError extends ChainConflictError {
+  constructor(message: string) {
+    super(message);
+    this.name = 'StateHeadConflictError';
+  }
+}
+
+/**
  * Error during blob operations.
  */
 export class BlobError extends ReeeductioError {
@@ -174,11 +190,40 @@ export class OpaqueRateLimitError extends OpaqueError {
   }
 }
 
+const STATE_HEAD_CONFLICT_CODE = 'state_head_conflict';
+const STATE_HEAD_CONFLICT_DETAIL = 'state head conflict';
+
+function isStateHeadConflictCode(value: unknown): boolean {
+  return typeof value === 'string' &&
+    value.trim().toLowerCase().replace(/-/g, '_') === STATE_HEAD_CONFLICT_CODE;
+}
+
+/** Match Python's exact normalized detail rule, never arbitrary substrings. */
+function isStateHeadConflictDetail(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized === STATE_HEAD_CONFLICT_DETAIL ||
+    normalized.startsWith(`${STATE_HEAD_CONFLICT_DETAIL}:`);
+}
+
 /**
  * Convert an API response error to the appropriate exception type.
+ *
+ * State-topic message writes can supply topic context because prev_hash and
+ * state_head are the same anchor there. Other write endpoints, including data
+ * PUTs, rely on direct structured codes or exact normalized details. A direct
+ * string details.detail is supported; nested arbitrary objects are not read.
+ * Generic and KV path/replay/operation conflicts remain ChainConflictError.
  */
-export function createApiError(statusCode: number, apiError?: ApiError): ReeeductioError {
+export function createApiError(
+  statusCode: number,
+  apiError?: ApiError,
+  context: { topicId?: string } = {}
+): ReeeductioError {
   const message = apiError?.error || `HTTP ${statusCode}`;
+  const stateHeadConflict = context.topicId === 'state' ||
+    [apiError?.code, apiError?.details?.code].some(isStateHeadConflictCode) ||
+    [apiError?.error, apiError?.details?.detail].some(isStateHeadConflictDetail);
 
   switch (statusCode) {
     case 400:
@@ -190,7 +235,7 @@ export function createApiError(statusCode: number, apiError?: ApiError): Reeeduc
     case 404:
       return new NotFoundError(message);
     case 409:
-      return new ChainConflictError(message);
+      return stateHeadConflict ? new StateHeadConflictError(message) : new ChainConflictError(message);
     case 413:
       return new BlobError(message);
     case 429: {

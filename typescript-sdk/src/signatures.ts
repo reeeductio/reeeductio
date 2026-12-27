@@ -20,12 +20,13 @@ import {
   decodeBase64,
   decodeUrlSafeBase64,
   encodeBase64,
+  encodeUrlSafeBase64,
   stringToBytes,
 } from './crypto.js';
 
 /** Labels: "reeeductio <kind> v<N>|". Each ends in "|" and none is a prefix of another. */
 export const AUTH_LABEL = 'reeeductio auth v1|';
-export const MESSAGE_LABEL = 'reeeductio message v1|';
+export const MESSAGE_LABEL = 'reeeductio message v2|';
 export const DATA_LABEL = 'reeeductio data v1|';
 export const SPACE_REGISTRATION_LABEL = 'reeeductio space-registration v1|';
 
@@ -66,16 +67,43 @@ export function authSigningInput(spaceId: string, memberId: string, challenge: s
   return stringToBytes(`${AUTH_LABEL}${spaceId}|${memberId}|${challenge}`);
 }
 
+/** Whether a value is a canonical, unpadded URL-safe base64 typed MESSAGE ID. */
+export function isCanonicalMessageId(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{44}$/.test(value)) return false;
+  try {
+    const decoded = decodeUrlSafeBase64(value);
+    return (
+      decoded.length === 33 &&
+      decoded[0] === MESSAGE_ID_HEADER &&
+      encodeUrlSafeBase64(decoded) === value
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a value is an explicit null or a canonical typed MESSAGE ID. */
+export function isCanonicalNullableMessageId(value: unknown): value is string | null {
+  return value === null || isCanonicalMessageId(value);
+}
+
 /**
- * `"reeeductio message v1|" + typed message ID bytes` (33 bytes: 0x30 header + SHA-256).
+ * `"reeeductio message v2|" + typed message ID bytes` (33 bytes: 0x30 header + SHA-256).
  *
  * @param messageHash - The typed message identifier, as its 44-char URL-safe
  *   base64 string or its 33 raw bytes.
  */
 export function messageSigningInput(messageHash: string | Uint8Array): Uint8Array {
-  const typed = typeof messageHash === 'string' ? decodeUrlSafeBase64(messageHash) : messageHash;
+  let typed: Uint8Array;
+  if (typeof messageHash === 'string') {
+    if (!isCanonicalMessageId(messageHash)) throw new Error('Not a canonical typed message identifier');
+    typed = decodeUrlSafeBase64(messageHash);
+  } else {
+    if (!(messageHash instanceof Uint8Array)) throw new Error('Not a canonical typed message identifier');
+    typed = messageHash;
+  }
   if (typed.length !== 33 || typed[0] !== MESSAGE_ID_HEADER) {
-    throw new Error('Not a typed message identifier');
+    throw new Error('Not a canonical typed message identifier');
   }
   return concatBytes(stringToBytes(MESSAGE_LABEL), typed);
 }

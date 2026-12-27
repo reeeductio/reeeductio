@@ -41,7 +41,7 @@ def test_message_type_field(message_store, admin_keypair):
         data="encrypted_content",
         sender=admin_id,
         signature="sig123",
-        server_timestamp=1234567890
+        server_timestamp=1234567890, state_head=None
     )
 
     # Retrieve the message
@@ -55,7 +55,7 @@ def test_state_event_with_path_as_type(message_store, unique_admin_keypair):
     """Test that state events use the path as the message type"""
     space_id = unique_admin_keypair['space_id']
     admin_id = unique_admin_keypair['id']
-    path = "/auth/users/U_alice/rights/cap_123"
+    path = "auth/users/U_alice/rights/cap_123"
 
     # Add a state event
     message_store.add_message(
@@ -67,7 +67,7 @@ def test_state_event_with_path_as_type(message_store, unique_admin_keypair):
         data="capability_data_base64",
         sender=admin_id,
         signature="sig_state",
-        server_timestamp=1234567890
+        server_timestamp=1234567890, state_head=None
     )
 
     # Retrieve state events
@@ -88,12 +88,12 @@ def test_chain_conflict_detection(message_store, admin_keypair):
         space_id=space_id,
         topic_id="state",
         message_hash="hash_1",
-        msg_type="/auth/users/U_alice",
+        msg_type="auth/users/U_alice",
         prev_hash=None,  # First message
         data="data_1",
         sender="U_admin",
         signature="sig_1",
-        server_timestamp=1000
+        server_timestamp=1000, state_head=None
     )
 
     # Try to add another message claiming to be first (wrong prev_hash)
@@ -102,12 +102,12 @@ def test_chain_conflict_detection(message_store, admin_keypair):
             space_id=space_id,
             topic_id="state",
             message_hash="hash_2",
-            msg_type="/auth/users/U_bob",
+            msg_type="auth/users/U_bob",
             prev_hash=None,  # Wrong! Should be hash_1
             data="data_2",
             sender="U_admin",
             signature="sig_2",
-            server_timestamp=2000
+            server_timestamp=2000, state_head=None
         )
 
     assert "Chain conflict" in str(exc_info.value)
@@ -123,12 +123,12 @@ def test_chain_conflict_detection(message_store, admin_keypair):
         space_id=space_id,
         topic_id="state",
         message_hash="hash_2",
-        msg_type="/auth/users/U_bob",
+        msg_type="auth/users/U_bob",
         prev_hash="hash_1",  # Correct!
         data="data_2",
         sender="U_admin",
         signature="sig_2",
-        server_timestamp=2000
+        server_timestamp=2000, state_head="hash_1"
     )
 
     # Verify both messages are now present
@@ -206,7 +206,7 @@ def test_post_message_unauthorized_state_modification(unique_space, message_stor
         msg_type=path,
         prev_hash=None,
         data=data_b64,
-        sender=user_id
+        sender=user_id, state_head=None
     )
 
     # Sign the message

@@ -16,7 +16,10 @@ Run tests:
     pytest backend/tests/test_firestore_stores.py --firestore-emulator=testcontainers
 """
 import sys
+import threading
+import time
 import pytest
+from google.api_core.exceptions import Aborted
 from google.cloud import firestore
 from pathlib import Path
 
@@ -46,11 +49,61 @@ from .test_message_storage import (
     generic_multiple_topics,
     generic_multiple_spaces,
 )
+from .test_m2_state_head import (
+    _signed_message,
+    generic_state_head_round_trip_and_current_reads,
+    generic_stale_anchor_with_correct_destination_prev,
+    generic_state_head_must_equal_prev,
+    generic_concurrent_appends_preserve_dual_head_invariant,
+    generic_revocation_interleaving_releases_tool_use,
+)
+from .test_conditional_data_writes import (
+    _firestore_pair,
+    _finish_thread,
+    _json_data,
+    _paused_method,
+    _set_with_entry,
+    _signed_entry,
+    _start_thread,
+    _tokens,
+    generic_conditional_revalidation,
+    generic_genesis_race,
+    generic_revocation_wins_delete,
+    generic_revocation_wins_set,
+)
+from exceptions import ChainConflictError, StateHeadConflictError
 
 
 # ============================================================================
 # State Storage Tests
 # ============================================================================
+
+def test_firestore_cleanup_is_emulator_wide_and_recursive(
+    firestore_emulator, unique_space_id
+):
+    """Root documents, nested children, and orphaned parents are all removed."""
+    db = firestore.Client(project="test-project")
+    root = db.collection("cleanup_root").document(unique_space_id)
+    references = [
+        root,
+        root.collection("nested").document("child"),
+        db.collection("spaces").document(unique_space_id)
+          .collection("topics").document("state")
+          .collection("messages").document("message"),
+        db.collection("spaces").document(unique_space_id)
+          .collection("orphaned").document("child"),
+    ]
+    for reference in references:
+        reference.set({"value": unique_space_id})
+    assert all(reference.get().exists for reference in references)
+
+    conftest._clear_firestore_data("test-project")
+    assert all(not reference.get().exists for reference in references)
+    assert list(db.collection("cleanup_root").stream()) == []
+
+    # Cleanup is idempotent, which also makes consecutive suite runs safe.
+    conftest._clear_firestore_data("test-project")
+
 
 def test_data_set_and_get(firestore_data_store, unique_space_id, admin_keypair):
     """Test basic state set and get operations"""
@@ -126,6 +179,173 @@ def test_multiple_spaces(firestore_message_store, unique_space_id):
     generic_multiple_spaces(firestore_message_store, unique_space_id)
 
 
+def test_m2_state_head_round_trip_and_current_reads(firestore_message_store, unique_space_id):
+    generic_state_head_round_trip_and_current_reads(firestore_message_store, unique_space_id)
+
+
+def test_m2_stale_anchor_with_correct_destination_prev(firestore_message_store, unique_space_id):
+    generic_stale_anchor_with_correct_destination_prev(firestore_message_store, unique_space_id)
+
+
+def test_m2_state_head_must_equal_prev(firestore_message_store, unique_space_id):
+    generic_state_head_must_equal_prev(firestore_message_store, unique_space_id)
+
+
+def test_m2_concurrent_appends_preserve_dual_head_invariant(firestore_message_store, unique_space_id):
+    generic_concurrent_appends_preserve_dual_head_invariant(firestore_message_store, unique_space_id)
+
+
+def test_m2_two_instance_revocation_interleaving(firestore_emulator, unique_admin_keypair):
+    from firestore_message_store import FirestoreMessageStore
+    from firestore_data_store import FirestoreDataStore
+
+    space_a, space_b = two_instances(
+        unique_admin_keypair["space_id"],
+        [FirestoreMessageStore(project_id="test-project"), FirestoreMessageStore(project_id="test-project")],
+        [FirestoreDataStore(project_id="test-project"), FirestoreDataStore(project_id="test-project")],
+    )
+    generic_revocation_interleaving_releases_tool_use(space_a, space_b, unique_admin_keypair)
+
+
+def test_m2_append_retry_rereads_state_head_transactionally(
+    firestore_emulator, unique_admin_keypair, monkeypatch
+):
+    """A retried append must take a fresh transactional state-topic snapshot."""
+    space_a, space_b = _firestore_pair(unique_admin_keypair)
+    token_a, token_b = _tokens(space_a, space_b, unique_admin_keypair)
+    conftest.set_space_state(
+        space_a, "profiles/initial", {"v": 0}, token_a, unique_admin_keypair
+    )
+    anchor = conftest.current_state_head(space_a.message_store, space_a.space_id)
+    message = _signed_message(
+        space_a, unique_admin_keypair, "chat", "chat.text", None,
+        anchor, _json_data({"v": 1}),
+    )
+
+    transaction_attempts = []
+    transactional_reads = []
+    plain_reads = []
+    commit_write_counts = []
+    commit_read_heads = []
+    competing_heads = []
+    message_db = space_a.message_store.db
+    state_path = message_db.collection("spaces").document(space_a.space_id) \
+        .collection("topics").document("state").path
+    original_begin = firestore.Transaction._begin
+    original_get = firestore.DocumentReference.get
+    original_commit = firestore.Transaction._commit
+
+    def begin(transaction, *args, **kwargs):
+        result = original_begin(transaction, *args, **kwargs)
+        if transaction._client is message_db:
+            transaction_attempts.append(transaction._id)
+        return result
+
+    def get(document_ref, *args, **kwargs):
+        transaction = kwargs.get("transaction")
+        snapshot = original_get(document_ref, *args, **kwargs)
+        if document_ref.path == state_path and document_ref._client is message_db:
+            data = snapshot.to_dict() if snapshot.exists else {}
+            head = data.get("chain_head")
+            if transaction is None:
+                plain_reads.append(head)
+            else:
+                transactional_reads.append(head)
+        return snapshot
+
+    def commit(transaction):
+        if transaction._client is not message_db:
+            return original_commit(transaction)
+        commit_write_counts.append(len(transaction._write_pbs))
+        commit_read_heads.append(list(transactional_reads))
+        if len(commit_write_counts) > 1:
+            return original_commit(transaction)
+
+        # Roll back A's staged append, commit B's real H -> H1 transition,
+        # then make the real transaction driver retry A from fresh snapshots.
+        transaction._rollback()
+        conftest.set_space_state(
+            space_b, "profiles/retry", {"v": 1}, token_b, unique_admin_keypair
+        )
+        competing_heads.append(
+            conftest.current_state_head(space_b.message_store, space_b.space_id)
+        )
+        raise Aborted("deterministic competing state-head commit")
+
+    def append():
+        space_a.message_store.add_message(
+            space_id=space_a.space_id,
+            topic_id="chat",
+            message_hash=message["message_hash"],
+            msg_type=message["type"],
+            prev_hash=message["prev_hash"],
+            data=message["data"],
+            sender=unique_admin_keypair["user_id"],
+            signature=message["signature"],
+            server_timestamp=1,
+            state_head=anchor,
+        )
+
+    with monkeypatch.context() as hooks:
+        hooks.setattr(firestore.Transaction, "_begin", begin)
+        hooks.setattr(firestore.DocumentReference, "get", get)
+        hooks.setattr(firestore.Transaction, "_commit", commit)
+        thread, errors = _start_thread(append)
+        _finish_thread(thread)
+
+    assert len(competing_heads) == 1
+    new_head = competing_heads[0]
+    assert new_head != anchor
+    assert len(errors) == 1 and isinstance(errors[0], StateHeadConflictError)
+    assert "State head conflict" in str(errors[0])
+    assert len(transaction_attempts) == 2, "the append transaction was not retried"
+    assert transactional_reads == [anchor, new_head]
+    assert plain_reads == [], "the append used a non-transactional state read"
+    assert commit_write_counts == [2], "the retry wrote instead of conflicting"
+    assert commit_read_heads == [[anchor]]
+    assert space_a.message_store.get_messages(space_a.space_id, "chat") == []
+    assert conftest.current_state_head(space_a.message_store, space_a.space_id) == new_head
+
+
+def test_m2_legacy_firestore_documents_fail_fast(firestore_message_store, unique_space_id):
+    db = firestore_message_store.db
+    topic_ref = db.collection("spaces").document(unique_space_id) \
+                  .collection("topics").document("state")
+    topic_ref.set({
+        "chain_head": "M_legacy",
+        "message_schema_version": firestore_message_store.MESSAGE_SCHEMA_VERSION,
+        "state_index_version": 1,
+    })
+    topic_ref.collection("messages").document("M_legacy").set({
+        "message_hash": "M_legacy",
+        "type": "profiles/alice",
+        "prev_hash": None,
+        "data": "data",
+        "sender": "U_writer",
+        "signature": "sig",
+        "server_timestamp": 1,
+        # Deliberately no state_head: null must not be fabricated.
+    })
+
+    with pytest.raises(RuntimeError, match="recreate the space"):
+        firestore_message_store.get_message_by_hash(unique_space_id, "state", "M_legacy")
+    with pytest.raises(RuntimeError, match="recreate the space"):
+        firestore_message_store.get_messages(unique_space_id, "state")
+    with pytest.raises(RuntimeError, match="recreate the space"):
+        firestore_message_store.backfill_state_index(unique_space_id)
+    assert list(db.collection("spaces").document(unique_space_id) \
+                .collection("state_current").stream()) == []
+
+    # A well-formed v2 message does not make a missing/legacy topic marker
+    # safe: ordinary nonempty lists must still fail fast on the parent read.
+    topic_ref.collection("messages").document("M_legacy").update({"state_head": None})
+    topic_ref.update({"message_schema_version": firestore.DELETE_FIELD})
+    with pytest.raises(RuntimeError, match="recreate the space"):
+        firestore_message_store.get_messages(unique_space_id, "state")
+    with pytest.raises(RuntimeError, match="recreate the space"):
+        firestore_message_store.get_chain_head(unique_space_id, "state")
+
+
 def test_chain_conflict_detection(firestore_message_store, unique_space_id):
     """Test that concurrent writes are detected via chain conflict in Firestore"""
     from exceptions import ChainConflictError
@@ -137,12 +357,12 @@ def test_chain_conflict_detection(firestore_message_store, unique_space_id):
         space_id=space_id,
         topic_id="state-events",
         message_hash="hash_1",
-        msg_type="/auth/users/U_alice",
+        msg_type="auth/users/U_alice",
         prev_hash=None,  # First message
         data="data_1",
         sender="U_admin",
         signature="sig_1",
-        server_timestamp=1000
+        server_timestamp=1000, state_head=None
     )
 
     # Try to add another message claiming to be first (wrong prev_hash)
@@ -151,14 +371,15 @@ def test_chain_conflict_detection(firestore_message_store, unique_space_id):
             space_id=space_id,
             topic_id="state-events",
             message_hash="hash_2",
-            msg_type="/auth/users/U_bob",
+            msg_type="auth/users/U_bob",
             prev_hash=None,  # Wrong! Should be hash_1
             data="data_2",
             sender="U_admin",
             signature="sig_2",
-            server_timestamp=2000
+            server_timestamp=2000, state_head=None
         )
 
+    assert type(exc_info.value) is ChainConflictError
     assert "Chain conflict" in str(exc_info.value)
     assert "expected prev_hash=hash_1" in str(exc_info.value)
 
@@ -172,12 +393,12 @@ def test_chain_conflict_detection(firestore_message_store, unique_space_id):
         space_id=space_id,
         topic_id="state-events",
         message_hash="hash_2",
-        msg_type="/auth/users/U_bob",
+        msg_type="auth/users/U_bob",
         prev_hash="hash_1",  # Correct!
         data="data_2",
         sender="U_admin",
         signature="sig_2",
-        server_timestamp=2000
+        server_timestamp=2000, state_head=None
     )
 
     # Verify both messages are now present
@@ -227,7 +448,7 @@ def test_h5_existing_firestore_state_is_backfilled(firestore_message_store, uniq
 
     # Chain appends after the backfill keep it current
     head = firestore_message_store.get_chain_head(unique_space_id, "state")["message_hash"]
-    fresh.add_message(unique_space_id, "state", "M_after", "a", head, "", "U_writer", "sig", 10**9)
+    fresh.add_message(unique_space_id, "state", "M_after", "a", head, "", "U_writer", "sig", 10**9, state_head=head)
     assert fresh.get_current_state(unique_space_id, "a") is None
 
 
@@ -343,3 +564,145 @@ def test_m9_shared_scenarios_on_firestore(firestore_space, scenario, tmp_path):
     from .test_h6_shared_scenarios import run_scenario
     space, admin = firestore_space
     run_scenario(space, admin, scenario, FilesystemBlobStore(str(tmp_path)))
+
+
+# ============================================================================
+# Conditional data writes
+# ============================================================================
+
+
+def test_conditional_firestore_revocation_wins_set(firestore_emulator, unique_admin_keypair):
+    space_a, space_b = _firestore_pair(unique_admin_keypair)
+    generic_revocation_wins_set(space_a, space_b, unique_admin_keypair)
+
+
+def test_conditional_firestore_revocation_wins_delete(firestore_emulator, unique_admin_keypair):
+    space_a, space_b = _firestore_pair(unique_admin_keypair)
+    generic_revocation_wins_delete(space_a, space_b, unique_admin_keypair)
+
+
+def test_conditional_firestore_genesis_race(firestore_emulator, unique_admin_keypair):
+    space_a, space_b = _firestore_pair(unique_admin_keypair)
+    generic_genesis_race(space_a, space_b, unique_admin_keypair)
+
+
+def test_conditional_firestore_revalidation(firestore_space):
+    space, (admin_kp, _) = firestore_space
+    generic_conditional_revalidation(space, admin_kp)
+
+
+def test_conditional_firestore_retry_rereads_state_head(
+    firestore_emulator, unique_admin_keypair, monkeypatch
+):
+    space_a, space_b = _firestore_pair(unique_admin_keypair)
+    token_a, token_b = _tokens(space_a, space_b, unique_admin_keypair)
+    conftest.set_space_state(
+        space_a, "profiles/initial", {"v": 0}, token_a, unique_admin_keypair
+    )
+    anchor = conftest.current_state_head(space_a.message_store, space_a.space_id)
+    entry = _signed_entry(
+        space_a, unique_admin_keypair, "notes/retry", _json_data({"v": 1}),
+        int(time.time() * 1000), anchor,
+    )
+
+    initial_reads = []
+    transaction_attempts = []
+    transactional_reads = []
+    commit_write_counts = []
+    commit_read_heads = []
+    competing_heads = []
+    data_db = space_a.data_store.db
+    message_db = space_a.message_store.db
+    state_path = data_db.collection("spaces").document(space_a.space_id) \
+        .collection("topics").document("state").path
+    original_begin = firestore.Transaction._begin
+    original_get = firestore.DocumentReference.get
+    original_commit = firestore.Transaction._commit
+
+    def begin(transaction, *args, **kwargs):
+        result = original_begin(transaction, *args, **kwargs)
+        if transaction._client is data_db:
+            transaction_attempts.append(transaction._id)
+        return result
+
+    def get(document_ref, *args, **kwargs):
+        transaction = kwargs.get("transaction")
+        snapshot = original_get(document_ref, *args, **kwargs)
+        if (
+            document_ref.path == state_path
+            and document_ref._client in (message_db, data_db)
+        ):
+            data = snapshot.to_dict() if snapshot.exists else {}
+            head = data.get("chain_head")
+            if transaction is None:
+                initial_reads.append(head)
+            elif transaction._client is data_db:
+                transactional_reads.append(head)
+        return snapshot
+
+    def commit(transaction):
+        if transaction._client is not data_db:
+            return original_commit(transaction)
+        commit_write_counts.append(len(transaction._write_pbs))
+        commit_read_heads.append(list(transactional_reads))
+        if len(commit_write_counts) > 1:
+            return original_commit(transaction)
+
+        # The emulator uses transaction locks and can time out B rather than A.
+        # Discard A's staged KV write, commit B's real H -> H1 transition, then
+        # inject the conflict at this boundary so the real transactional driver
+        # performs the retry whose fresh read this test verifies.
+        transaction._rollback()
+        conftest.set_space_state(
+            space_b, "profiles/retry", {"v": 1}, token_b, unique_admin_keypair
+        )
+        competing_heads.append(
+            conftest.current_state_head(space_b.message_store, space_b.space_id)
+        )
+        raise Aborted("deterministic competing state-head commit")
+
+    with monkeypatch.context() as hooks:
+        hooks.setattr(firestore.Transaction, "_begin", begin)
+        hooks.setattr(firestore.DocumentReference, "get", get)
+        hooks.setattr(firestore.Transaction, "_commit", commit)
+        thread, errors = _start_thread(lambda: _set_with_entry(space_a, entry, token_a))
+        _finish_thread(thread)
+
+    assert len(competing_heads) == 1
+    new_head = competing_heads[0]
+    assert new_head != anchor
+    assert initial_reads and initial_reads[0] == anchor, (
+        "Space's initial non-transactional head read was not observed"
+    )
+    assert len(errors) == 1 and isinstance(errors[0], StateHeadConflictError)
+    assert "State head conflict" in str(errors[0])
+    assert len(transaction_attempts) == 2, "the contended transaction was not retried once"
+    assert transactional_reads == [anchor, new_head], (
+        "the retry did not re-read the competing state head"
+    )
+    assert commit_write_counts == [1], "the retry wrote or committed instead of conflicting"
+    assert commit_read_heads == [[anchor]], "attempt one did not commit from the old anchor"
+    assert space_a.data_store.get_data(space_a.space_id, "notes/retry") is None
+    assert conftest.current_state_head(space_a.message_store, space_a.space_id) == new_head
+    assert space_a.data_store.project_id == space_a.message_store.project_id
+    assert space_a.data_store.database_id == space_a.message_store.database_id
+
+
+def test_conditional_firestore_stored_path_revalidation(firestore_emulator, unique_admin_keypair):
+    space_a, _ = _firestore_pair(unique_admin_keypair)
+    doc_ref = space_a.data_store.db.collection("spaces").document(space_a.space_id) \
+        .collection("kv_data").document(space_a.data_store._encode_path("notes/a"))
+    doc_ref.set({
+        "path": "other/path",
+        "data": "",
+        "signature": "sig",
+        "signed_by": "U_writer",
+        "signed_at": 1,
+        "state_head": None,
+    })
+
+    with pytest.raises(ChainConflictError, match="Data path conflict"):
+        space_a.data_store.delete_data_if_state_head(
+            space_a.space_id, "notes/a", None, space_a.message_store
+        )
+    assert doc_ref.get().exists

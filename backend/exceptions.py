@@ -14,15 +14,21 @@ class SpaceNotFoundError(Exception):
 
 class ChainConflictError(Exception):
     """
-    Raised when a message's prev_hash doesn't match the current chain head.
+    Base class for optimistic chain conflicts.
 
     This indicates a concurrent write conflict - another message was added
-    to the topic between when the client got the chain head and when they
-    tried to add their message.
+    to the destination or state topic between the client's read and append.
+    State-anchor mismatches use StateHeadConflictError so callers can
+    distinguish them from destination-topic and other chain conflicts.
 
     Client should:
     1. Get the new chain head
     2. Re-validate their operation against current state
     3. Retry with the new prev_hash
     """
+    pass
+
+
+class StateHeadConflictError(ChainConflictError):
+    """Raised when a signed state_head is not the current state-chain head."""
     pass

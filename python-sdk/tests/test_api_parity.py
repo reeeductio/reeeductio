@@ -11,7 +11,7 @@ from reeeductio.client import AsyncSpace, Space
 
 # Differences that come from sync vs async I/O, not from missing features
 ONLY_SYNC = {"client"}
-ONLY_ASYNC = {"get_client", "connect", "stream", "stream_messages", "_get_websocket_url"}
+ONLY_ASYNC = {"get_client"}
 
 
 def _names(cls):

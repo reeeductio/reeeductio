@@ -46,7 +46,7 @@ def set_space_state(space, path, contents, token, keypair):
         path,
         prev_hash,
         data,
-        keypair['id']
+        keypair['id'], state_head=prev_hash
     )
 
     # Sign the message hash
@@ -56,7 +56,7 @@ def set_space_state(space, path, contents, token, keypair):
     signature = crypto.base64_encode(signature_bytes)
 
     # Call async function from sync context
-    return asyncio.run(space.set_state(path, prev_hash, data, message_hash, signature, token))
+    return asyncio.run(space.set_state(path, prev_hash, data, message_hash, signature, token, state_head=prev_hash))
 
 
 def authenticate_with_challenge(space, user_id, private_key):

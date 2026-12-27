@@ -72,6 +72,7 @@ class Runner:
             signature="",
             data=data,
             prev_hash=None,
+            state_head=None,
             server_timestamp=self.ts,
         )
 

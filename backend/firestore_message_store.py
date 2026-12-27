@@ -13,7 +13,7 @@ from google.api_core.exceptions import Conflict
 from google.cloud import firestore
 from google.cloud.firestore_v1.base_query import FieldFilter
 from message_store import MessageStore
-from exceptions import ChainConflictError
+from exceptions import ChainConflictError, StateHeadConflictError
 
 
 class FirestoreMessageStore(MessageStore):
@@ -28,6 +28,7 @@ class FirestoreMessageStore(MessageStore):
             database_id: Firestore database ID (default: "(default)")
         """
         super().__init__()
+        self.database_id = database_id
         # No cache for remote storage (multi-instance safety)
         self._cache = None
         # Spaces whose current-state index is known to be complete. The marker
@@ -40,8 +41,42 @@ class FirestoreMessageStore(MessageStore):
             self.db = firestore.Client(project=project_id, database=database_id)
         else:
             self.db = firestore.Client(database=database_id)
+        self.project_id = self.db.project
 
-    STATE_INDEX_VERSION = 1
+    MESSAGE_SCHEMA_VERSION = 2
+    STATE_INDEX_VERSION = 2
+
+    @staticmethod
+    def _legacy_schema_error() -> RuntimeError:
+        return RuntimeError(
+            "Legacy Firestore message document lacks the v2 state_head schema; "
+            "recreate the space rather than backfilling a null anchor"
+        )
+
+    @classmethod
+    def _check_topic_document(cls, doc) -> Dict[str, Any]:
+        if not doc.exists:
+            return {}
+        data = doc.to_dict()
+        if data.get('message_schema_version') != cls.MESSAGE_SCHEMA_VERSION:
+            raise cls._legacy_schema_error()
+        return data
+
+    @classmethod
+    def _message_from_data(cls, doc_data: Dict[str, Any], topic_id: str) -> Dict[str, Any]:
+        if 'state_head' not in doc_data:
+            raise cls._legacy_schema_error()
+        return {
+            'message_hash': doc_data['message_hash'],
+            'topic_id': topic_id,
+            'type': doc_data['type'],
+            'prev_hash': doc_data['prev_hash'],
+            'data': doc_data['data'],
+            'sender': doc_data['sender'],
+            'signature': doc_data['signature'],
+            'server_timestamp': doc_data['server_timestamp'],
+            'state_head': doc_data['state_head']
+        }
 
     @staticmethod
     def _state_doc_id(path: str) -> str:
@@ -62,36 +97,33 @@ class FirestoreMessageStore(MessageStore):
         data: str,
         sender: str,
         signature: str,
-        server_timestamp: int
+        server_timestamp: int,
+        state_head: Optional[str]
     ) -> None:
-        """
-        Add a new message to a topic with atomic chain validation.
+        """Append with an atomic destination-head and state-head CAS.
 
-        This implements compare-and-swap (CAS) on the chain head to prevent
-        race conditions. The transaction ensures atomicity between checking
-        the current head and inserting the new message.
-
-        Raises:
-            ChainConflictError: If prev_hash doesn't match current chain head
+        Both topic documents are read before any transaction write. Firestore
+        retries re-run these reads, so a retried stale anchor is rejected.
         """
         @firestore.transactional
         def add_message_transaction(transaction):
-            # Get references
-            topic_ref = self.db.collection('spaces').document(space_id) \
-                              .collection('topics').document(topic_id)
+            space_ref = self.db.collection('spaces').document(space_id)
+            topic_ref = space_ref.collection('topics').document(topic_id)
+            state_topic_ref = space_ref.collection('topics').document('state')
+            msg_ref = topic_ref.collection('messages').document(message_hash)
 
-            msg_ref = self.db.collection('spaces').document(space_id) \
-                            .collection('topics').document(topic_id) \
-                            .collection('messages').document(message_hash)
-
-            # Get current chain head (within transaction for atomicity)
+            # Firestore requires every read before the first write. Reading
+            # both documents here makes the dual-head CAS optimistic: a
+            # concurrent commit conflicts and retries this whole function.
             topic_doc = topic_ref.get(transaction=transaction)
-
-            if topic_doc.exists:
-                topic_data = topic_doc.to_dict()
-                current_head = topic_data.get('chain_head')
-            else:
-                current_head = None
+            state_topic_doc = (
+                topic_doc if topic_id == 'state'
+                else state_topic_ref.get(transaction=transaction)
+            )
+            topic_data = self._check_topic_document(topic_doc)
+            state_topic_data = self._check_topic_document(state_topic_doc)
+            current_head = topic_data.get('chain_head')
+            current_state_head = state_topic_data.get('chain_head')
 
             # Validate chain continuity (CAS condition)
             if current_head != prev_hash:
@@ -111,7 +143,13 @@ class FirestoreMessageStore(MessageStore):
                     f"Another message was added concurrently."
                 )
 
-            # Insert message (chain validated - we own the new head)
+            if current_state_head != state_head:
+                raise StateHeadConflictError(
+                    f"State head conflict: expected state_head={current_state_head}, "
+                    f"got {state_head}. Another state message was added concurrently."
+                )
+
+            # Insert message (both heads validated in this transaction)
             transaction.set(msg_ref, {
                 'message_hash': message_hash,
                 'type': msg_type,
@@ -119,13 +157,15 @@ class FirestoreMessageStore(MessageStore):
                 'data': data,
                 'sender': sender,
                 'signature': signature,
-                'server_timestamp': server_timestamp
+                'server_timestamp': server_timestamp,
+                'state_head': state_head
             })
 
             # Update chain head
             topic_update = {
                 'chain_head': message_hash,
-                'last_updated': server_timestamp
+                'last_updated': server_timestamp,
+                'message_schema_version': self.MESSAGE_SCHEMA_VERSION
             }
 
             if topic_id == "state":
@@ -139,7 +179,8 @@ class FirestoreMessageStore(MessageStore):
                     'data': data,
                     'sender': sender,
                     'signature': signature,
-                    'server_timestamp': server_timestamp
+                    'server_timestamp': server_timestamp,
+                    'state_head': state_head
                 })
                 if not topic_doc.exists:
                     # A state chain started by this code is indexed from its
@@ -149,7 +190,7 @@ class FirestoreMessageStore(MessageStore):
             transaction.set(topic_ref, topic_update, merge=True)
 
         # Execute transaction
-        transaction = self.db.transaction()
+        transaction = self.db.transaction(max_attempts=50)
         add_message_transaction(transaction)
 
     def get_messages(
@@ -175,10 +216,13 @@ class FirestoreMessageStore(MessageStore):
         range_start = to_ts if reverse_order else from_ts
         range_end = from_ts if reverse_order else to_ts
 
-        query = self.db.collection('spaces').document(space_id) \
-                      .collection('topics').document(topic_id) \
-                      .collection('messages') \
-                      .order_by('server_timestamp')
+        topic_ref = self.db.collection('spaces').document(space_id) \
+                          .collection('topics').document(topic_id)
+        # Intentional parent read, including for nonempty result sets: message
+        # documents cannot prove the topic's schema marker is current. The
+        # per-message conversion below independently rejects missing state_head.
+        self._check_topic_document(topic_ref.get())
+        query = topic_ref.collection('messages').order_by('server_timestamp')
 
         # Apply time range filters
         if range_start is not None:
@@ -196,17 +240,7 @@ class FirestoreMessageStore(MessageStore):
         results = []
         docs = query.get() if reverse_order else query.stream()
         for doc in docs:
-            doc_data = doc.to_dict()
-            results.append({
-                'message_hash': doc_data['message_hash'],
-                'topic_id': topic_id,  # Add topic_id for consistency
-                'type': doc_data['type'],
-                'prev_hash': doc_data['prev_hash'],
-                'data': doc_data['data'],
-                'sender': doc_data['sender'],
-                'signature': doc_data['signature'],
-                'server_timestamp': doc_data['server_timestamp']
-            })
+            results.append(self._message_from_data(doc.to_dict(), topic_id))
 
         if reverse_order:
             results.reverse()
@@ -248,25 +282,16 @@ class FirestoreMessageStore(MessageStore):
         With topic_id provided, this is a direct document lookup - very fast!
         No index needed, no collection group query required.
         """
-        doc_ref = self.db.collection('spaces').document(space_id) \
-                        .collection('topics').document(topic_id) \
-                        .collection('messages').document(message_hash)
+        topic_ref = self.db.collection('spaces').document(space_id) \
+                          .collection('topics').document(topic_id)
+        self._check_topic_document(topic_ref.get())
+        doc_ref = topic_ref.collection('messages').document(message_hash)
 
         doc = doc_ref.get()
         if not doc.exists:
             return None
 
-        doc_data = doc.to_dict()
-        return {
-            'message_hash': doc_data['message_hash'],
-            'topic_id': topic_id,  # Add topic_id for consistency
-            'type': doc_data['type'],
-            'prev_hash': doc_data['prev_hash'],
-            'data': doc_data['data'],
-            'sender': doc_data['sender'],
-            'signature': doc_data['signature'],
-            'server_timestamp': doc_data['server_timestamp']
-        }
+        return self._message_from_data(doc.to_dict(), topic_id)
 
     def get_chain_head(
         self,
@@ -286,7 +311,7 @@ class FirestoreMessageStore(MessageStore):
         if not doc.exists:
             return None
 
-        data = doc.to_dict()
+        data = self._check_topic_document(doc)
         if 'chain_head' not in data:
             return None
 
@@ -307,9 +332,10 @@ class FirestoreMessageStore(MessageStore):
         Uses indexed query on server_timestamp filtered by type for efficient retrieval.
         The range filter is on the ordered field, so the existing index covers it.
         """
-        query = self.db.collection('spaces').document(space_id) \
-                      .collection('topics').document(topic_id) \
-                      .collection('messages') \
+        topic_ref = self.db.collection('spaces').document(space_id) \
+                          .collection('topics').document(topic_id)
+        self._check_topic_document(topic_ref.get())
+        query = topic_ref.collection('messages') \
                       .where(filter=FieldFilter('type', '==', type))
         if at_or_before is not None:
             query = query.where(filter=FieldFilter('server_timestamp', '<=', at_or_before))
@@ -321,24 +347,16 @@ class FirestoreMessageStore(MessageStore):
         if not docs:
             return None
 
-        doc_data = docs[0].to_dict()
-        return {
-            'message_hash': doc_data['message_hash'],
-            'topic_id': topic_id,
-            'type': doc_data['type'],
-            'prev_hash': doc_data['prev_hash'],
-            'data': doc_data['data'],
-            'sender': doc_data['sender'],
-            'signature': doc_data['signature'],
-            'server_timestamp': doc_data['server_timestamp']
-        }
+        return self._message_from_data(docs[0].to_dict(), topic_id)
 
     # ------------------------------------------------------------------
     # Current state index
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _state_doc_to_message(doc_data: Dict[str, Any]) -> Dict[str, Any]:
+    @classmethod
+    def _state_doc_to_message(cls, doc_data: Dict[str, Any]) -> Dict[str, Any]:
+        if 'state_head' not in doc_data:
+            raise cls._legacy_schema_error()
         return {
             'message_hash': doc_data['message_hash'],
             'topic_id': 'state',
@@ -347,7 +365,8 @@ class FirestoreMessageStore(MessageStore):
             'data': doc_data['data'],
             'sender': doc_data['sender'],
             'signature': doc_data['signature'],
-            'server_timestamp': doc_data['server_timestamp']
+            'server_timestamp': doc_data['server_timestamp'],
+            'state_head': doc_data['state_head']
         }
 
     def _ensure_state_index(self, space_id: str) -> None:
@@ -364,7 +383,8 @@ class FirestoreMessageStore(MessageStore):
         topic_doc = topic_ref.get()
         if not topic_doc.exists:
             return  # No state yet; the first write will mark the index
-        if topic_doc.to_dict().get('state_index_version') == self.STATE_INDEX_VERSION:
+        topic_data = self._check_topic_document(topic_doc)
+        if topic_data.get('state_index_version') == self.STATE_INDEX_VERSION:
             with self._state_index_lock:
                 self._state_index_ready.add(space_id)
             return
@@ -385,10 +405,15 @@ class FirestoreMessageStore(MessageStore):
         """
         topic_ref = self.db.collection('spaces').document(space_id) \
                           .collection('topics').document('state')
+        topic_doc = topic_ref.get()
+        self._check_topic_document(topic_doc)
         latest: Dict[str, Dict[str, Any]] = {}
         query = topic_ref.collection('messages').order_by('server_timestamp')
         for doc in query.stream():
             msg = doc.to_dict()
+            # Validate the whole chain before creating any index document.
+            if 'state_head' not in msg:
+                raise self._legacy_schema_error()
             path = msg['type']
             current = latest.get(path)
             if current is None or msg['server_timestamp'] > current['server_timestamp']:
@@ -403,12 +428,16 @@ class FirestoreMessageStore(MessageStore):
                     'data': msg['data'],
                     'sender': msg['sender'],
                     'signature': msg['signature'],
-                    'server_timestamp': msg['server_timestamp']
+                    'server_timestamp': msg['server_timestamp'],
+                    'state_head': msg['state_head']
                 })
             except Conflict:
                 pass  # Written by a chain append, which is newer
 
-        topic_ref.set({'state_index_version': self.STATE_INDEX_VERSION}, merge=True)
+        topic_ref.set({
+            'state_index_version': self.STATE_INDEX_VERSION,
+            'message_schema_version': self.MESSAGE_SCHEMA_VERSION
+        }, merge=True)
         with self._state_index_lock:
             self._state_index_ready.add(space_id)
 

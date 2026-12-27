@@ -29,6 +29,7 @@ from typing import Optional, List, Dict, Any
 from state_store import StateStore
 from crypto import CryptoUtils
 from identifiers import extract_public_key, decode_identifier, IdType
+from message_frame import validate_message_hash
 from path_validation import (
     PathValidationError,
     parse_resource_path,
@@ -177,7 +178,8 @@ class AuthorizationEngine:
         - message_hash: The typed identifier for this message
         - type: The state path (e.g., "auth/users/U_xxx/rights/cap1")
         - sender: The user or tool who sent the message
-        - signature: The signature over the message_hash
+        - signature: The v2 signature over the message_hash
+        - state_head: Signed anchor, equal to prev_hash for state messages
         - data: Base64-encoded JSON data
         - server_timestamp: When the message was received
 
@@ -187,19 +189,27 @@ class AuthorizationEngine:
         Returns:
             True if signature is valid
         """
-        required_fields = ["message_hash", "prev_hash", "type", "sender", "signature", "data", "server_timestamp"]
+        required_fields = ["message_hash", "prev_hash", "state_head", "type", "sender", "signature", "data", "server_timestamp"]
         if not all(field in state_entry for field in required_fields):
             return False
-        
-        # Verify the message hash
-        expected_hash = self.crypto.compute_message_hash(
-            space_id,
-            "state",
-            state_entry["type"],
-            state_entry["prev_hash"],
-            state_entry["data"],
-            state_entry["sender"]
-        )
+
+        # A state message authorizes against the state immediately before it.
+        # This is a historical chain rule, not a current-head freshness check:
+        # old, correctly anchored entries remain verifiable after state advances.
+        # Verify the v2 message hash, including the signed state anchor.
+        try:
+            validate_message_hash(state_entry["message_hash"])
+            expected_hash = self.crypto.compute_message_hash(
+                space_id,
+                "state",
+                state_entry["type"],
+                state_entry["prev_hash"],
+                state_entry["data"],
+                state_entry["sender"],
+                state_entry["state_head"]
+            )
+        except (TypeError, ValueError):
+            return False
         if expected_hash != state_entry["message_hash"]:
             print("Message hash does not match")
             return False

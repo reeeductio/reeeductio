@@ -56,8 +56,8 @@ def test_message_hashing(crypto):
         "general-chat",
         "chat.text",
         None,
-        "data",
-        sender_id
+        "ZGF0YQ==",
+        sender_id, state_head=None
     )
 
     # Typed message ID is 44 chars base64
@@ -77,8 +77,8 @@ def test_message_signature_verification(crypto):
         "general-chat",
         "chat.text",
         None,
-        "data",
-        sender_id
+        "ZGF0YQ==",
+        sender_id, state_head=None
     )
 
     # Sign the labelled typed identifier bytes

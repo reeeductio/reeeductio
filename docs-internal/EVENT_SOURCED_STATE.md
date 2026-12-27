@@ -374,7 +374,7 @@ When a client encounters a conflict:
 2. Re-validate the operation against current state
 3. Retry with updated `prev_hash`
 
-This ensures serializability of state modifications.
+This ensures serializability of state modifications. State-anchor mismatches use `StateHeadConflictError`, a `ChainConflictError` subclass; destination-topic and KV-row conflicts remain the base class. Existing retry handlers can catch the base class, while callers that need the distinction catch the subclass. Both SDKs require an exact state-head code/detail rather than an arbitrary substring.
 
 ## Testing
 

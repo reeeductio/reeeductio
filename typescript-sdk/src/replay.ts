@@ -21,7 +21,7 @@
 import { stateWriteRejection, messageAllowed, dataWriteAllowed } from './authz.js';
 import type { StateView } from './authz.js';
 import { ChainError, UnauthorizedWriteError } from './exceptions.js';
-import { verifyMessage } from './messages.js';
+import { verifyMessage, validateMessageFields, validateStateMessageAnchor } from './messages.js';
 import type { Message } from './types.js';
 
 /** Index of the last element <= value in a sorted array, or -1. */
@@ -64,9 +64,22 @@ export class StateReplay {
   /** @internal path -> positions of those values */
   readonly historyPositions = new Map<string, number[]>();
   private index = new Map<string, number>();
-  private timestamps: number[] = [];
 
   constructor(readonly spaceId: string) {}
+
+  /**
+   * An independent replay cursor sharing only frozen, already-verified message
+   * entries. Arrays and maps are copied so applying to either cursor cannot
+   * mutate the other cursor's chain, history, index, or positions.
+   */
+  clone(): StateReplay {
+    const cloned = new StateReplay(this.spaceId);
+    cloned.messages.push(...this.messages);
+    for (const [path, values] of this.history) cloned.history.set(path, [...values]);
+    for (const [path, positions] of this.historyPositions) cloned.historyPositions.set(path, [...positions]);
+    for (const [hash, position] of this.index) cloned.index.set(hash, position);
+    return cloned;
+  }
 
   /** Hash of the newest verified state message, or null if the chain is empty. */
   get head(): string | null {
@@ -86,33 +99,37 @@ export class StateReplay {
    * @throws UnauthorizedWriteError if the state before it didn't allow it
    */
   async apply(msg: Message): Promise<void> {
-    await verifyMessage(this.spaceId, msg, { topicId: 'state' });
-    if (msg.prev_hash !== this.head) {
+    // Freeze a private shallow copy before the first await. Message fields are
+    // primitives, so this makes the verified entry immutable while allowing
+    // clone() to share only that immutable entry, never mutable caller data.
+    const candidate = Object.freeze({ ...msg });
+    await verifyMessage(this.spaceId, candidate, { topicId: 'state' });
+    validateStateMessageAnchor(candidate);
+    if (candidate.prev_hash !== this.head) {
       throw new ChainError(
-        `State message ${msg.message_hash} links to ${msg.prev_hash}, but the verified head is ${this.head}: ` +
+        `State message ${candidate.message_hash} links to ${candidate.prev_hash}, but the verified head is ${this.head}: ` +
           "the server's state chain has forked or been rolled back"
       );
     }
     const headTs = this.headTimestamp;
-    if (headTs !== null && msg.server_timestamp <= headTs) {
-      throw new ChainError(`State message ${msg.message_hash} has a timestamp that doesn't increase`);
+    if (headTs !== null && candidate.server_timestamp <= headTs) {
+      throw new ChainError(`State message ${candidate.message_hash} has a timestamp that doesn't increase`);
     }
-    const reason = stateWriteRejection(this.view(), this.spaceId, msg);
+    const reason = stateWriteRejection(this.view(), this.spaceId, candidate);
     if (reason !== null) {
-      throw new UnauthorizedWriteError(`State message ${msg.message_hash} wasn't allowed: ${reason}`);
+      throw new UnauthorizedWriteError(`State message ${candidate.message_hash} wasn't allowed: ${reason}`);
     }
 
     const position = this.messages.length;
-    this.messages.push(msg);
-    this.index.set(msg.message_hash, position);
-    this.timestamps.push(msg.server_timestamp);
-    if (!this.history.has(msg.type)) {
-      this.history.set(msg.type, []);
-      this.historyPositions.set(msg.type, []);
+    this.messages.push(candidate);
+    this.index.set(candidate.message_hash, position);
+    if (!this.history.has(candidate.type)) {
+      this.history.set(candidate.type, []);
+      this.historyPositions.set(candidate.type, []);
     }
     // verifyMessage has checked that data is a string; empty data is a delete
-    this.history.get(msg.type)!.push(msg.data === '' ? null : msg);
-    this.historyPositions.get(msg.type)!.push(position);
+    this.history.get(candidate.type)!.push(candidate.data === '' ? null : candidate);
+    this.historyPositions.get(candidate.type)!.push(position);
   }
 
   contains(messageHash: string): boolean {
@@ -159,50 +176,67 @@ export class StateReplay {
     return position === undefined ? null : new View(this, position);
   }
 
-  /** State including every message with server_timestamp <= timestamp. */
-  viewAtTime(timestamp: number): StateView {
-    return new View(this, lastAtOrBefore(this.timestamps, timestamp));
-  }
-
   /** Current verified value at path, or null if there is none (never set, or deleted). */
   get(path: string): Message | null {
     return this.view().get(path);
   }
 }
 
-/**
- * How far after a message's timestamp a state change may still count for it.
- * The server gives a message its timestamp before checking permission, so a
- * grant committed while the post is in flight can have a later timestamp yet
- * still have been in force for the check. Revocations aren't affected: a
- * message after a removal isn't allowed by the state at or after it either.
- */
-export const MESSAGE_STATE_SLACK_MS = 5_000;
+function sameMessage(a: Message, b: Message): boolean {
+  return (
+    a.message_hash === b.message_hash &&
+    a.topic_id === b.topic_id &&
+    a.type === b.type &&
+    a.prev_hash === b.prev_hash &&
+    a.state_head === b.state_head &&
+    a.data === b.data &&
+    a.sender === b.sender &&
+    a.signature === b.signature &&
+    a.server_timestamp === b.server_timestamp
+  );
+}
 
 /**
- * Check a verified message against verified state. A state message must be
- * part of the verified chain. Any other message's sender must have been
- * allowed to post to its topic as of its timestamp.
+ * Check a verified message against the exact verified state it signed.
+ * State messages must be the same chain entries this replay verified. Regular
+ * messages require a known anchor and are authorized at that historical head;
+ * server_timestamp remains relevant only to the existing clock-based expiry
+ * checks inside messageAllowed.
  *
- * @throws ChainError if a state message isn't in the verified chain
- * @throws UnauthorizedWriteError if the sender wasn't allowed to post
+ * @throws ChainError if the state anchor or state chain entry is unknown
+ * @throws UnauthorizedWriteError if the sender wasn't allowed at that head
  */
 export function authorizeMessage(replay: StateReplay, msg: Message): void {
-  if (msg.topic_id === 'state') {
-    if (!replay.contains(msg.message_hash)) {
-      throw new ChainError(`State message ${msg.message_hash} isn't in the verified state chain`);
+  // Server reads are verified before this point; cached reads still fail closed
+  // on legacy rows or local tampering instead of treating a missing anchor as null.
+  validateMessageFields(msg);
+  const verified = replay.getMessage(msg.message_hash);
+  if (verified !== null) {
+    // Look up the verified entry before trusting the incoming topic. Every
+    // field, including the unsigned transport timestamp, must match exactly.
+    if (verified.server_timestamp !== msg.server_timestamp) {
+      throw new ChainError(`The server changed the timestamp of state message ${msg.message_hash}`);
     }
+    if (!sameMessage(verified, msg)) {
+      throw new ChainError(`State message ${msg.message_hash} does not match the complete verified state chain entry`);
+    }
+    validateStateMessageAnchor(verified);
     return;
   }
-  const ts = msg.server_timestamp;
-  if (
-    messageAllowed(replay.viewAtTime(ts), replay.spaceId, msg) ||
-    messageAllowed(replay.viewAtTime(ts + MESSAGE_STATE_SLACK_MS), replay.spaceId, msg)
-  ) {
-    return;
+
+  validateStateMessageAnchor(msg);
+  if (msg.topic_id === 'state') {
+    throw new ChainError(`State message ${msg.message_hash} isn't in the verified state chain`);
   }
+  const view = replay.viewAtHead(msg.state_head);
+  if (view === null) {
+    throw new ChainError(
+      `Message ${msg.message_hash} is anchored to state ${msg.state_head}, which isn't in the verified state chain`
+    );
+  }
+  if (messageAllowed(view, replay.spaceId, msg)) return;
   throw new UnauthorizedWriteError(
-    `Message ${msg.message_hash} from ${msg.sender} wasn't allowed in topic '${msg.topic_id}'`
+    `Message ${msg.message_hash} from ${msg.sender} wasn't allowed in topic '${msg.topic_id}' at its signed state head`
   );
 }
 

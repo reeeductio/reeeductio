@@ -59,10 +59,12 @@ def test_end_to_end_workflow(unique_space, unique_admin_keypair, user_keypair):
     # User posts message
     assert unique_space.authz.check_permission(space_id, user_id, "create", "topics/general-chat/messages/")
 
-    # Compute message hash with sender
+    # Compute message hash with sender and the verified current state anchor
     crypto = CryptoUtils()
+    state_head = conftest.current_state_head(unique_space.message_store, space_id)
+    data = base64.b64encode(b"encrypted_content").decode()
     msg_hash = crypto.compute_message_hash(
-        space_id, "general-chat", "chat.text", None, "encrypted_content", user_id
+        space_id, "general-chat", "chat.text", None, data, user_id, state_head=state_head
     )
 
     # Sign the message hash (sign the full typed identifier bytes)
@@ -75,10 +77,10 @@ def test_end_to_end_workflow(unique_space, unique_admin_keypair, user_keypair):
         message_hash=msg_hash,
         msg_type="chat.text",
         prev_hash=None,
-        data="encrypted_content",
+        data=data,
         sender=user_id,
         signature=crypto.base64_encode(msg_signature),
-        server_timestamp=12347000
+        server_timestamp=12347000, state_head=state_head
     )
 
     # Verify user can't write to admin areas

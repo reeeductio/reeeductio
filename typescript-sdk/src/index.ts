@@ -88,6 +88,7 @@ export {
   NotFoundError,
   ChainError,
   ChainConflictError,
+  StateHeadConflictError,
   BlobError,
   StreamError,
   ApiRequestError,
@@ -105,6 +106,8 @@ export {
   SPACE_REGISTRATION_LABEL,
   CHALLENGE_BYTES,
   isCanonicalChallenge,
+  isCanonicalMessageId,
+  isCanonicalNullableMessageId,
   authSigningInput,
   messageSigningInput,
   dataSigningInput,
@@ -146,6 +149,11 @@ export { AuthSession, AdminAuthSession } from './auth.js';
 // Message operations
 export {
   computeMessageHash,
+  encodeMessageFrame,
+  validateTopicId,
+  validateMessageType,
+  validateMessageData,
+  validateMessageHash,
   postMessage,
   getMessages,
   getMessage,
@@ -154,13 +162,15 @@ export {
   verifyMessageHash,
   verifyMessage,
   validateMessageFields,
+  validateStateMessageAnchor,
 } from './messages.js';
 
 // State operations
 export { getState, setState, getStateHistory } from './state.js';
 
 // Data operations
-export { computeDataSignature, verifyDataEntry, validateDataEntryFields, fetchStateHead, getData, setData } from './kvdata.js';
+export { computeDataSignature, verifyDataEntry, validateDataEntryFields, validateHeadSpecification, getData, setData } from './kvdata.js';
+export type { HeadProvider } from './kvdata.js';
 
 // Blob operations
 export { computeBlobId, uploadBlob, downloadBlob, deleteBlob, checkPresignedUrl, verifyBlobContent } from './blobs.js';
@@ -206,5 +216,6 @@ export {
 
 // High-level clients
 export { Space, AdminClient } from './client.js';
+export type { MessageStream } from './client.js';
 export { StateReplay, authorizeMessage, authorizeDataEntry } from './replay.js';
 export type { StateView } from './authz.js';

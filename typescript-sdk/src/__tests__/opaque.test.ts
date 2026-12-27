@@ -23,11 +23,14 @@ import {
 import { computeDataSignature } from '../kvdata.js';
 import {
   performOpaqueLogin,
+  performOpaqueRegistration,
   wrapCredentials,
   unwrapCredentials,
   OPAQUE_USER_ROLE_ID, OPAQUE_USER_CAP_ID, OPAQUE_USER_MODIFY_CAP_ID } from '../opaque.js';
-import { OpaqueError } from '../exceptions.js';
+import { OpaqueError, ValidationError } from '../exceptions.js';
+import { StateReplay } from '../replay.js';
 import type { KeyPair } from '../types.js';
+import { StateChain } from './messageFixtures.js';
 
 const BASE_URL = 'https://api.example.com';
 
@@ -46,17 +49,19 @@ interface StoredRecord {
   signature: string;
   signed_by: string;
   signed_at: number;
+  state_head: string | null;
 }
 
 /**
  * Fake backend for the OPAQUE endpoints and the /data PUT for opaque records.
  * The bearer token is the caller's user ID.
  */
-function createFakeServer(spaceId: string) {
+function createFakeServer(spaceId: string, options: { dataPutConflicts?: number } = {}) {
   const serverSetup = opaque.server.createSetup();
   const records = new Map<string, StoredRecord>();
   const loginStates = new Map<string, string>();
   const putBodies: Array<{ path: string; body: StoredRecord }> = [];
+  const putAttempts: Array<{ path: string; body: StoredRecord }> = [];
 
   const json = (status: number, body: unknown) =>
     new Response(JSON.stringify(body), {
@@ -102,7 +107,12 @@ function createFakeServer(spaceId: string) {
       if (body.signed_by !== caller || ownerConflict(username, caller)) {
         return json(403, { error: 'Forbidden' });
       }
-      putBodies.push({ path: path.slice('data/'.length), body });
+      const attempt = { path: path.slice('data/'.length), body: body as StoredRecord };
+      putAttempts.push(attempt);
+      if (putAttempts.length <= (options.dataPutConflicts ?? 0)) {
+        return json(409, { error: 'State head conflict' });
+      }
+      putBodies.push(attempt);
       records.set(username, body);
       return json(200, { path, signed_at: body.signed_at });
     }
@@ -138,7 +148,7 @@ function createFakeServer(spaceId: string) {
     return json(404, { error: `Unhandled path ${path}` });
   });
 
-  return { fetchFn, records, putBodies, serverSetup };
+  return { fetchFn, records, putBodies, putAttempts, serverSetup };
 }
 
 function makeSpace(
@@ -154,6 +164,27 @@ function makeSpace(
   // Bearer token = caller's user ID, so the fake server can identify the caller
   vi.spyOn(space.auth, 'getToken').mockResolvedValue(space.getUserId());
   return space;
+}
+
+function registrationOptions(
+  server: ReturnType<typeof createFakeServer>,
+  keyPair: KeyPair,
+  spaceId: string
+) {
+  const signerId = toUserId(keyPair.publicKey);
+  return {
+    fetchFn: server.fetchFn,
+    baseUrl: BASE_URL,
+    token: signerId,
+    spaceId,
+    username: 'alice',
+    password: 'pw',
+    keyPair,
+    symmetricRoot: new Uint8Array(32).fill(4),
+    userSymmetricKey: new Uint8Array(32).fill(5),
+    signingPrivateKey: keyPair.privateKey,
+    signerId,
+  };
 }
 
 // ============================================================
@@ -246,6 +277,8 @@ describe('OPAQUE registration and login', () => {
 
     await space.opaqueRegister('alice', 'pw');
 
+    // This fake serves 404 for the state topic, which is a verified empty chain.
+    expect(server.records.get('alice')?.state_head).toBeNull();
     const recovered = await performOpaqueLogin({
       fetchFn: server.fetchFn, baseUrl: BASE_URL, spaceId, username: 'alice', password: 'pw',
     });
@@ -335,6 +368,131 @@ describe('OPAQUE registration and login', () => {
   });
 });
 
+describe('OPAQUE verified data heads', () => {
+  it('rejects standalone registration with no head specification before any fetch', async () => {
+    const keyPair = await generateKeyPair();
+    const spaceId = toSpaceId(keyPair.publicKey);
+    const server = createFakeServer(spaceId);
+
+    await expect(
+      performOpaqueRegistration(registrationOptions(server, keyPair, spaceId))
+    ).rejects.toBeInstanceOf(ValidationError);
+
+    expect(server.fetchFn).not.toHaveBeenCalled();
+    expect(server.putAttempts).toHaveLength(0);
+  });
+
+  it('rejects both an explicit anchor and a provider before fetch or provider invocation', async () => {
+    const keyPair = await generateKeyPair();
+    const spaceId = toSpaceId(keyPair.publicKey);
+    const server = createFakeServer(spaceId);
+    const headProvider = vi.fn(async () => null);
+
+    await expect(performOpaqueRegistration({
+      ...registrationOptions(server, keyPair, spaceId),
+      stateHead: null,
+      headProvider,
+    })).rejects.toBeInstanceOf(ValidationError);
+
+    expect(server.fetchFn).not.toHaveBeenCalled();
+    expect(headProvider).not.toHaveBeenCalled();
+    expect(server.putAttempts).toHaveLength(0);
+  });
+
+  it('stores the non-null head of a real verified StateChain/StateReplay provider', async () => {
+    const keyPair = await generateKeyPair();
+    const spaceId = toSpaceId(keyPair.publicKey);
+    const server = createFakeServer(spaceId);
+    const state = new StateChain(spaceId);
+    await state.setJson('profiles/alice', { name: 'Alice' }, keyPair);
+    const replay = new StateReplay(spaceId);
+    const headProvider = vi.fn(async () => {
+      for (const message of state.messages.slice(replay.messages.length)) {
+        await replay.apply(message);
+      }
+      return replay.head;
+    });
+
+    await performOpaqueRegistration({
+      ...registrationOptions(server, keyPair, spaceId),
+      headProvider,
+    });
+
+    const expectedHead = state.messages[0].message_hash;
+    expect(replay.head).toBe(expectedHead);
+    expect(headProvider).toHaveBeenCalledTimes(1);
+    const stored = server.records.get('alice')!;
+    expect(stored.state_head).not.toBeNull();
+    expect(stored.state_head).toBe(expectedHead);
+    const expectedSig = await computeDataSignature(
+      spaceId,
+      'opaque/users/alice',
+      decodeBase64(stored.data),
+      stored.signed_at,
+      keyPair.privateKey,
+      expectedHead
+    );
+    expect(stored.signature).toBe(encodeBase64(expectedSig));
+  });
+
+  it('recomputes the timestamp, signature, and verified head after a data PUT conflict', async () => {
+    const keyPair = await generateKeyPair();
+    const spaceId = toSpaceId(keyPair.publicKey);
+    const server = createFakeServer(spaceId, { dataPutConflicts: 1 });
+    const state = new StateChain(spaceId);
+    await state.setJson('profiles/alice', { name: 'Alice' }, keyPair);
+    await state.setJson('profiles/bob', { name: 'Bob' }, keyPair);
+    const replay = new StateReplay(spaceId);
+
+    let now = 0;
+    const dateNow = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    let providerCalls = 0;
+    const headProvider = vi.fn(async () => {
+      providerCalls += 1;
+      now = providerCalls * 1000;
+      // Each attempt verifies the next message, modeling a state sync that
+      // observes the chain move on after the first PUT conflicts.
+      while (replay.messages.length < providerCalls) {
+        await replay.apply(state.messages[replay.messages.length]);
+      }
+      return replay.head;
+    });
+
+    try {
+      await performOpaqueRegistration({
+        ...registrationOptions(server, keyPair, spaceId),
+        headProvider,
+      });
+
+      expect(headProvider).toHaveBeenCalledTimes(2);
+      expect(server.putAttempts).toHaveLength(2);
+      expect(server.putBodies).toHaveLength(1);
+      expect(replay.head).toBe(state.messages[1].message_hash);
+
+      for (const [index, attempt] of server.putAttempts.entries()) {
+        const expectedHead = state.messages[index].message_hash;
+        expect(attempt.path).toBe('opaque/users/alice');
+        expect(attempt.body.state_head).toBe(expectedHead);
+        expect(attempt.body.signed_at).toBe((index + 1) * 1000);
+        const expectedSig = await computeDataSignature(
+          spaceId,
+          attempt.path,
+          decodeBase64(attempt.body.data),
+          attempt.body.signed_at,
+          keyPair.privateKey,
+          expectedHead
+        );
+        expect(attempt.body.signature).toBe(encodeBase64(expectedSig));
+      }
+      expect(server.putAttempts[0].body.signature).not.toBe(server.putAttempts[1].body.signature);
+      expect(server.records.get('alice')).toEqual(server.putAttempts[1].body);
+      expect(server.records.get('alice')?.state_head).toBe(state.messages[1].message_hash);
+    } finally {
+      dateNow.mockRestore();
+    }
+  });
+});
+
 describe('OPAQUE password change', () => {
   it('signs the OPAQUE record with the registering user own key', async () => {
     const keyPair = await generateKeyPair();
@@ -349,12 +507,14 @@ describe('OPAQUE password change', () => {
     const { path, body } = server.putBodies[0];
     expect(path).toBe(`opaque/users/${username}`);
     expect(body.signed_by).toBe(toUserId(keyPair.publicKey));
+    expect(body.state_head).toBeNull();
 
     // Ed25519 signatures are deterministic, so the signature must equal one
-    // computed with the user's own private key over the same inputs.
+    // computed with the user's own private key over the same inputs, including
+    // the verified (here empty) state-head anchor.
     const data = decodeBase64(body.data);
     const expectedSig = await computeDataSignature(
-      spaceId, path, data, body.signed_at, keyPair.privateKey
+      spaceId, path, data, body.signed_at, keyPair.privateKey, body.state_head
     );
     expect(body.signature).toBe(encodeBase64(expectedSig));
 
@@ -379,6 +539,7 @@ describe('OPAQUE password change', () => {
     expect(result.publicKey).toBe(toUserId(keyPair.publicKey));
     expect(server.putBodies).toHaveLength(2);
     expect(server.putBodies[1].body.signed_by).toBe(toUserId(keyPair.publicKey));
+    expect(server.putBodies.map(({ body }) => body.state_head)).toEqual([null, null]);
 
     const recovered = await performOpaqueLogin({
       fetchFn: server.fetchFn, baseUrl: BASE_URL, spaceId, username, password: 'new-password',

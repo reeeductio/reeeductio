@@ -14,10 +14,11 @@ const DB_NAME = 'reeeductio-messages';
 /**
  * Database version - increment when schema changes.
  * Version 2 added the heads store and stopped overwriting messages (audit
- * 2026-11 H4); messages cached by version 1 are discarded on upgrade, since a
- * server could have rewritten them.
+ * 2026-11 H4). Version 3 added the required signed state_head anchor; all
+ * older rows and heads are discarded rather than treating a missing anchor as
+ * explicit null.
  */
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 /** Object store name for messages */
 const STORE_NAME = 'messages';
 /** Object store name for each topic's head (the fork anchor) */
@@ -119,12 +120,15 @@ export class IndexedDBMessageStore implements MessageStore {
       request.onupgradeneeded = (event) => {
         const db = (event.target as IDBOpenDBRequest).result;
 
-        // Messages from version 1 may have been overwritten by the server
-        if (event.oldVersion < 2 && db.objectStoreNames.contains(STORE_NAME)) {
+        // Version 1 messages may have been overwritten; version 2 messages
+        // have no signed state anchor. Neither is safe to reinterpret as message-v2.
+        if (event.oldVersion < 3 && db.objectStoreNames.contains(STORE_NAME)) {
           request.transaction?.objectStore(STORE_NAME).clear();
         }
         if (!db.objectStoreNames.contains(HEADS_STORE)) {
           db.createObjectStore(HEADS_STORE, { keyPath: '_key' });
+        } else if (event.oldVersion < 3) {
+          request.transaction?.objectStore(HEADS_STORE).clear();
         }
 
         // Create messages object store

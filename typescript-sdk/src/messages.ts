@@ -11,8 +11,16 @@ import {
   encodeBase64,
   extractPublicKey,
   stringToBytes,
+  concatBytes,
 } from './crypto.js';
-import { messageSigningInput, sign, verify } from './signatures.js';
+import {
+  MESSAGE_LABEL,
+  isCanonicalMessageId,
+  isCanonicalNullableMessageId,
+  messageSigningInput,
+  sign,
+  verify,
+} from './signatures.js';
 import { debugLog, warnLog, errorLog } from './debug.js';
 import type {
   Message,
@@ -23,34 +31,159 @@ import type {
 } from './types.js';
 import { createApiError, ChainError, SignatureError, ValidationError } from './exceptions.js';
 
+function matchesEntireValue(pattern: RegExp, value: string): boolean {
+  const match = pattern.exec(value);
+  // JavaScript '$' may match before a final line terminator. Comparing the
+  // matched text with the complete input gives Python fullmatch semantics.
+  return match !== null && match[0] === value;
+}
+
+/** Validate the backend's canonical topic ID rule (2–64 characters). */
+export function validateTopicId(topicId: unknown): asserts topicId is string {
+  if (typeof topicId !== 'string' || !matchesEntireValue(/^[a-z0-9][a-z0-9_-]{0,62}[a-z0-9]$/, topicId)) {
+    throw new ValidationError(`Invalid topic_id '${String(topicId)}': expected 2–64 lowercase alphanumeric, hyphen, or underscore characters`);
+  }
+}
+
+/** Validate a nonempty ASCII type made of single-slash-separated canonical segments. */
+export function validateMessageType(msgType: unknown): asserts msgType is string {
+  if (typeof msgType !== 'string' || !matchesEntireValue(/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/, msgType)) {
+    throw new ValidationError(`Invalid message type '${String(msgType)}': expected nonempty ASCII segments separated by single slashes`);
+  }
+}
+
+/** Validate empty data or canonical, correctly padded standard base64. */
+export function validateMessageData(data: unknown): asserts data is string {
+  if (typeof data !== 'string') throw new ValidationError('Message data must be a base64 string or the empty string');
+  if (data === '') return;
+  if (data.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) {
+    throw new ValidationError('Message data is not canonical standard base64');
+  }
+  let decoded: Uint8Array;
+  try {
+    decoded = decodeBase64(data);
+  } catch {
+    throw new ValidationError('Message data is not canonical standard base64');
+  }
+  if (encodeBase64(decoded) !== data) {
+    throw new ValidationError('Message data has non-canonical base64 padding or trailing bits');
+  }
+}
+
+/** Validate a required, non-null canonical typed MESSAGE ID. */
+export function validateMessageHash(messageHash: unknown): asserts messageHash is string {
+  if (!isCanonicalMessageId(messageHash)) {
+    throw new ValidationError('message_hash must be a canonical typed message identifier');
+  }
+}
+
+function validateNullableAnchor(value: unknown, field: 'prev_hash' | 'state_head'): void {
+  if (!isCanonicalNullableMessageId(value)) {
+    throw new ValidationError(`${field} must be null or a canonical typed message identifier`);
+  }
+}
+
+const MAX_FRAME_FIELD_LENGTH = 0xfffffffe;
+
+/** Reject lengths that could collide with the nullable-field sentinel. */
+export function validateFrameLength(length: unknown): asserts length is number {
+  if (typeof length !== 'number' || !Number.isInteger(length) || length < 0 || length > MAX_FRAME_FIELD_LENGTH) {
+    throw new ValidationError('Encoded field length must be an integer between 0 and 0xfffffffe');
+  }
+}
+
+function u32be(value: number): Uint8Array {
+  if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+    throw new ValidationError('Binary frame length does not fit in u32be');
+  }
+  return Uint8Array.of(
+    (value >>> 24) & 0xff,
+    (value >>> 16) & 0xff,
+    (value >>> 8) & 0xff,
+    value & 0xff
+  );
+}
+
+function frameField(value: string): Uint8Array {
+  // TypeScript's annotation is not a runtime check: TextEncoder would otherwise
+  // stringify null, numbers, objects, and other invalid wire values.
+  if (typeof value !== 'string') {
+    throw new ValidationError('Binary frame fields must be strings, not coerced values');
+  }
+  const encoded = stringToBytes(value);
+  // Lengths >= 0xffffffff are rejected before they can alias the null sentinel.
+  validateFrameLength(encoded.length);
+  return concatBytes(u32be(encoded.length), encoded);
+}
+
+function nullableFrameField(value: string | null): Uint8Array {
+  return value === null ? u32be(0xffffffff) : frameField(value);
+}
+
 /**
- * Compute message hash for chain validation.
+ * Encode the exact binary message frame and validate every framed field.
  *
- * Hash is computed over: space_id|topic_id|prev_hash|data|sender
- * where data is the base64-encoded message content.
- *
- * @param spaceId - Typed space identifier
- * @param topicId - Topic identifier
- * @param prevHash - Typed hash of previous message (null for first message)
- * @param dataBase64 - Base64-encoded message content
- * @param sender - Typed sender identifier
- * @returns Typed message hash (44-char base64 starting with 'M')
+ * ASCII(MESSAGE_LABEL) || u32be(7) || seven length-prefixed fields. Null
+ * anchors use u32be(0xffffffff); empty data remains a zero-length field.
  */
+export function encodeMessageFrame(
+  spaceId: string,
+  topicId: string,
+  msgType: string,
+  prevHash: string | null,
+  dataBase64: string,
+  sender: string,
+  stateHead: string | null
+): Uint8Array {
+  validateTopicId(topicId);
+  validateMessageType(msgType);
+  validateMessageData(dataBase64);
+  validateNullableAnchor(prevHash, 'prev_hash');
+  validateNullableAnchor(stateHead, 'state_head');
+  return concatBytes(
+    stringToBytes(MESSAGE_LABEL),
+    u32be(7),
+    frameField(spaceId),
+    frameField(topicId),
+    frameField(msgType),
+    nullableFrameField(prevHash),
+    frameField(dataBase64),
+    frameField(sender),
+    nullableFrameField(stateHead)
+  );
+}
+
+/** Compute the typed message ID as header 0x30 plus SHA-256 of the binary frame. */
 export function computeMessageHash(
   spaceId: string,
   topicId: string,
   msgType: string,
   prevHash: string | null,
   dataBase64: string,
-  sender: string
+  sender: string,
+  stateHead: string | null
 ): string {
-  // Hash is over: space_id|topic_id|prev_hash|data|sender
-  // prev_hash is "null" when null, otherwise the actual hash
-  const prevHashStr = prevHash ?? 'null';
-  const hashInput = stringToBytes(`${spaceId}|${topicId}|${msgType}|${prevHashStr}|${dataBase64}|${sender}`);
+  return toMessageId(computeHash(encodeMessageFrame(
+    spaceId,
+    topicId,
+    msgType,
+    prevHash,
+    dataBase64,
+    sender,
+    stateHead
+  )));
+}
 
-  const hashBytes = computeHash(hashInput);
-  return toMessageId(hashBytes);
+/** Throw unless a state message anchors the state immediately before itself. */
+export function validateStateMessageAnchor(
+  msg: Pick<Message, 'topic_id' | 'prev_hash' | 'state_head'> & { message_hash?: string }
+): void {
+  if (msg.topic_id === 'state' && msg.state_head !== msg.prev_hash) {
+    throw new ChainError(
+      `State message ${msg.message_hash ?? '(new message)'} requires state_head == prev_hash ` +
+        `(null for genesis): state_head ${msg.state_head}, prev_hash ${msg.prev_hash}`
+    );
+  }
 }
 
 /**
@@ -66,6 +199,7 @@ export function computeMessageHash(
  * @param prevHash - Hash of previous message (null for first)
  * @param senderPublicKeyTyped - Typed sender public key
  * @param senderPrivateKey - Sender's private key for signing
+ * @param stateHead - Verified state anchor (null for empty state)
  * @returns Message creation result
  */
 export async function postMessage(
@@ -78,22 +212,26 @@ export async function postMessage(
   data: Uint8Array,
   prevHash: string | null,
   senderPublicKeyTyped: string,
-  senderPrivateKey: Uint8Array
+  senderPrivateKey: Uint8Array,
+  stateHead: string | null
 ): Promise<Message> {
   // Base64 encode the data first (needed for hash and request body)
   const dataBase64 = encodeBase64(data);
 
-  // Compute message hash over: space_id|topic_id|prev_hash|data|sender
+  // Compute the v2 message hash, including the signed state anchor. This
+  // validates both canonical nullable IDs before the state invariant is checked.
   const messageHash = computeMessageHash(
     spaceId,
     topicId,
     msgType,
     prevHash,
     dataBase64,
-    senderPublicKeyTyped
+    senderPublicKeyTyped,
+    stateHead
   );
+  validateStateMessageAnchor({ topic_id: topicId, prev_hash: prevHash, state_head: stateHead });
 
-  // Sign "reeeductio message v1|" + the typed message hash bytes
+  // Sign "reeeductio message v2|" + the typed message hash bytes
   const signature = await sign(messageSigningInput(messageHash), senderPrivateKey);
   const signatureBase64 = encodeBase64(signature);
 
@@ -101,6 +239,7 @@ export async function postMessage(
   const body = {
     type: msgType,
     prev_hash: prevHash,
+    state_head: stateHead,
     data: dataBase64,
     message_hash: messageHash,
     signature: signatureBase64,
@@ -129,7 +268,7 @@ export async function postMessage(
   if (!response.ok) {
     const error = await parseError(response);
   errorLog('messages', 'POST message failed', { status: response.status, error, messageHash });
-    throw createApiError(response.status, error);
+    throw createApiError(response.status, error, { topicId });
   }
 
   const created = (await response.json()) as MessageCreated;
@@ -145,6 +284,7 @@ export async function postMessage(
     topic_id: topicId,
     type: msgType,
     prev_hash: prevHash,
+    state_head: stateHead,
     data: dataBase64,
     sender: senderPublicKeyTyped,
     signature: signatureBase64,
@@ -180,6 +320,7 @@ export async function getMessages(
   topicId: string,
   query?: MessageQuery
 ): Promise<MessagesResponse> {
+  validateTopicId(topicId);
   const params = new URLSearchParams();
   if (query?.from !== undefined) {
     params.set('from', query.from.toString());
@@ -248,6 +389,8 @@ export async function getMessage(
   topicId: string,
   messageHash: string
 ): Promise<Message> {
+  validateTopicId(topicId);
+  validateMessageHash(messageHash);
   const url = `${baseUrl}/spaces/${spaceId}/topics/${topicId}/messages/${messageHash}`;
 
   debugLog('messages', 'GET message', { url, spaceId, topicId, messageHash });
@@ -278,7 +421,33 @@ function messageFieldProblem(msg: unknown): string | null {
   for (const field of MESSAGE_STRING_FIELDS) {
     if (typeof m[field] !== 'string') return `has a non-string ${field}`;
   }
-  if (m.prev_hash !== null && typeof m.prev_hash !== 'string') return 'has a prev_hash that is neither a string nor null';
+  // Use the same canonical validators as the binary encoder, before hashing.
+  try {
+    validateTopicId(m.topic_id);
+  } catch (e) {
+    return `has an invalid topic_id: ${e instanceof Error ? e.message : String(e)}`;
+  }
+  try {
+    validateMessageType(m.type);
+  } catch (e) {
+    return `has an invalid type: ${e instanceof Error ? e.message : String(e)}`;
+  }
+  try {
+    validateMessageData(m.data);
+  } catch (e) {
+    return `has an invalid data: ${e instanceof Error ? e.message : String(e)}`;
+  }
+  try {
+    validateMessageHash(m.message_hash);
+  } catch (e) {
+    return `has an invalid message_hash: ${e instanceof Error ? e.message : String(e)}`;
+  }
+  for (const field of ['prev_hash', 'state_head'] as const) {
+    if (!Object.prototype.hasOwnProperty.call(m, field)) return `has a missing ${field}`;
+    if (!isCanonicalNullableMessageId(m[field])) {
+      return `has a ${field} that is not null or a canonical typed message identifier`;
+    }
+  }
   if (!Number.isSafeInteger(m.server_timestamp)) return 'has a server_timestamp that is not a safe integer';
   return null;
 }
@@ -286,10 +455,10 @@ function messageFieldProblem(msg: unknown): string | null {
 /**
  * Check that a message from the server has the field types the protocol uses.
  *
- * The hash input is built with string interpolation, so a value of the wrong
- * type can keep a valid hash while meaning something else: `data: []`
- * hashes like `""` (a delete) but is truthy. Timestamps must be safe integers
- * so ordering and expiry comparisons mean what they say.
+ * Wire values must have their canonical protocol types before the binary
+ * frame is built: in particular, non-string data cannot be coerced into an
+ * empty delete. Timestamps must be safe integers so ordering and expiry
+ * comparisons mean what they say.
  *
  * @throws ValidationError if any field has the wrong type
  */
@@ -328,7 +497,8 @@ export function verifyMessageHash(spaceId: string, msg: Message): boolean {
     msg.type,
     msg.prev_hash,
     msg.data,
-    msg.sender
+    msg.sender,
+    msg.state_head
   );
 
   return msg.message_hash === expectedHash;
@@ -359,6 +529,7 @@ export async function verifyMessage(
   expected: { topicId?: string; type?: string; messageHash?: string } = {}
 ): Promise<void> {
   validateMessageFields(msg);
+  validateStateMessageAnchor(msg);
   if (expected.topicId !== undefined && msg.topic_id !== expected.topicId) {
     throw new ChainError(`Message ${msg.message_hash} is in topic '${msg.topic_id}', expected '${expected.topicId}'`);
   }
@@ -386,6 +557,16 @@ export async function verifyMessage(
   }
 }
 
+function validChainMessage(spaceId: string, msg: Message): boolean {
+  try {
+    validateMessageFields(msg);
+    validateStateMessageAnchor(msg);
+    return verifyMessageHash(spaceId, msg);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Validate that a list of messages forms a valid chain.
  *
@@ -397,6 +578,12 @@ export function validateMessageChain(spaceId: string, messages: Message[]): bool
   let prevHash: string | null = null;
 
   for (const msg of messages) {
+    // Validate before reading links so malformed runtime input returns false.
+    if (!validChainMessage(spaceId, msg)) {
+      warnLog('messages', 'Message hash mismatch', { messageHash: msg?.message_hash });
+      return false;
+    }
+
     // Check that prev_hash matches
     if (msg.prev_hash !== prevHash) {
       warnLog('messages', 'Message chain mismatch', {
@@ -404,11 +591,6 @@ export function validateMessageChain(spaceId: string, messages: Message[]): bool
         actualPrevHash: msg.prev_hash,
         messageHash: msg.message_hash,
       });
-      return false;
-    }
-
-    if (!verifyMessageHash(spaceId, msg)) {
-      warnLog('messages', 'Message hash mismatch', { messageHash: msg.message_hash });
       return false;
     }
 
@@ -431,8 +613,15 @@ export function validateMessageChainWithAnchor(
   messages: Message[],
   anchorHash: string | null
 ): boolean {
+  if (!isCanonicalNullableMessageId(anchorHash)) return false;
   if (messages.length === 0) {
     return true;
+  }
+
+  // Validate each message before reading its links so malformed runtime input
+  // returns false rather than causing a property-access exception.
+  for (const msg of messages) {
+    if (!validChainMessage(spaceId, msg)) return false;
   }
 
   // First message must link to anchor
@@ -444,15 +633,7 @@ export function validateMessageChainWithAnchor(
   let prevHash: string | null = anchorHash;
 
   for (const msg of messages) {
-    // Check that prev_hash matches
-    if (msg.prev_hash !== prevHash) {
-      return false;
-    }
-
-    if (!verifyMessageHash(spaceId, msg)) {
-      return false;
-    }
-
+    if (msg.prev_hash !== prevHash) return false;
     prevHash = msg.message_hash;
   }
 

@@ -16,10 +16,12 @@ from __future__ import annotations
 
 import base64
 import json
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 import httpx
 
 from .crypto import Ed25519KeyPair, decode_base64, derive_key, encrypt_aes_gcm, decrypt_aes_gcm, encode_base64
+from .kvdata import CURRENT_HEAD, validate_head_spec
 from opaque_snake import (
     OpaqueClient,
     RegistrationRequest,
@@ -360,6 +362,8 @@ def opaque_register(
     private_key: bytes,
     symmetric_root: bytes,
     user_symmetric_key: bytes,
+    state_head: object = CURRENT_HEAD,
+    head_provider: Callable[[], str | None] | None = None,
 ) -> str:
     """
     Register OPAQUE credentials for password-based login.
@@ -400,6 +404,8 @@ def opaque_register(
         record is overwritten. This is how password changes work; see
         opaque_change_password().
     """
+
+    validate_head_spec(state_head, head_provider)
 
     # Verify user_id matches private_key
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -510,6 +516,8 @@ def opaque_register(
         data=json.dumps(opaque_record).encode("utf-8"),
         signed_by=user_id,
         private_key=private_key,
+        state_head=state_head,
+        head_provider=head_provider,
     )
 
     return username
@@ -524,12 +532,16 @@ async def opaque_register_async(
     private_key: bytes,
     symmetric_root: bytes,
     user_symmetric_key: bytes,
+    state_head: object = CURRENT_HEAD,
+    head_provider: Callable[[], Awaitable[str | None]] | None = None,
 ) -> str:
     """
     Async version of opaque_register.
 
     See opaque_register for full documentation.
     """
+
+    validate_head_spec(state_head, head_provider)
 
     # Verify user_id matches private_key
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -640,6 +652,8 @@ async def opaque_register_async(
         data=json.dumps(opaque_record).encode("utf-8"),
         signed_by=user_id,
         private_key=private_key,
+        state_head=state_head,
+        head_provider=head_provider,
     )
 
     return username
@@ -654,6 +668,8 @@ def opaque_change_password(
     private_key: bytes,
     symmetric_root: bytes,
     user_symmetric_key: bytes,
+    state_head: object = CURRENT_HEAD,
+    head_provider: Callable[[], str | None] | None = None,
 ) -> str:
     """
     Change the password for an existing OPAQUE username.
@@ -684,6 +700,7 @@ def opaque_change_password(
             user_id doesn't match private_key, or storing the new record is
             rejected (e.g. the caller lacks the modify capability)
     """
+    validate_head_spec(state_head, head_provider)
     return opaque_register(
         client=client,
         space_id=space_id,
@@ -693,6 +710,8 @@ def opaque_change_password(
         private_key=private_key,
         symmetric_root=symmetric_root,
         user_symmetric_key=user_symmetric_key,
+        state_head=state_head,
+        head_provider=head_provider,
     )
 
 
@@ -705,12 +724,15 @@ async def opaque_change_password_async(
     private_key: bytes,
     symmetric_root: bytes,
     user_symmetric_key: bytes,
+    state_head: object = CURRENT_HEAD,
+    head_provider: Callable[[], Awaitable[str | None]] | None = None,
 ) -> str:
     """
     Async version of opaque_change_password.
 
     See opaque_change_password for full documentation.
     """
+    validate_head_spec(state_head, head_provider)
     return await opaque_register_async(
         client=client,
         space_id=space_id,
@@ -720,6 +742,8 @@ async def opaque_change_password_async(
         private_key=private_key,
         symmetric_root=symmetric_root,
         user_symmetric_key=user_symmetric_key,
+        state_head=state_head,
+        head_provider=head_provider,
     )
 
 

@@ -6,7 +6,15 @@ concurrent write conflicts using chain validation.
 """
 
 import pytest
-from exceptions import ChainConflictError
+from exceptions import ChainConflictError, StateHeadConflictError
+
+
+def test_state_head_conflict_preserves_chain_conflict_catch_behavior():
+    error = StateHeadConflictError("State head conflict: stale anchor")
+    assert isinstance(error, ChainConflictError)
+    with pytest.raises(ChainConflictError) as caught:
+        raise error
+    assert caught.value is error
 
 
 def test_sqlite_chain_conflict_detection(message_store):
@@ -24,7 +32,7 @@ def test_sqlite_chain_conflict_detection(message_store):
         data="data_1",
         sender="U_alice",
         signature="sig_1",
-        server_timestamp=1000
+        server_timestamp=1000, state_head=None
     )
 
     # Try to add another message claiming to be first (wrong prev_hash)
@@ -38,9 +46,10 @@ def test_sqlite_chain_conflict_detection(message_store):
             data="data_2",
             sender="U_bob",
             signature="sig_2",
-            server_timestamp=2000
+            server_timestamp=2000, state_head=None
         )
 
+    assert type(exc_info.value) is ChainConflictError
     assert "Chain conflict" in str(exc_info.value)
     assert "expected prev_hash=hash_1" in str(exc_info.value)
 
@@ -59,7 +68,7 @@ def test_sqlite_chain_conflict_detection(message_store):
         data="data_2",
         sender="U_bob",
         signature="sig_2",
-        server_timestamp=2000
+        server_timestamp=2000, state_head=None
     )
 
     # Verify both messages are now present
@@ -84,7 +93,7 @@ def test_chain_conflict_with_multiple_messages(message_store):
         data="data_1",
         sender="U_alice",
         signature="sig_1",
-        server_timestamp=1000
+        server_timestamp=1000, state_head=None
     )
 
     message_store.add_message(
@@ -96,7 +105,7 @@ def test_chain_conflict_with_multiple_messages(message_store):
         data="data_2",
         sender="U_bob",
         signature="sig_2",
-        server_timestamp=2000
+        server_timestamp=2000, state_head=None
     )
 
     message_store.add_message(
@@ -108,7 +117,7 @@ def test_chain_conflict_with_multiple_messages(message_store):
         data="data_3",
         sender="U_alice",
         signature="sig_3",
-        server_timestamp=3000
+        server_timestamp=3000, state_head=None
     )
 
     # Try to add a message with wrong prev_hash (pointing to hash_1 instead of hash_3)
@@ -122,7 +131,7 @@ def test_chain_conflict_with_multiple_messages(message_store):
             data="data_4",
             sender="U_bob",
             signature="sig_4",
-            server_timestamp=4000
+            server_timestamp=4000, state_head=None
         )
 
     assert "Chain conflict" in str(exc_info.value)
@@ -148,7 +157,7 @@ def test_chain_head_after_conflict(message_store):
         data="data_1",
         sender="U_alice",
         signature="sig_1",
-        server_timestamp=1000
+        server_timestamp=1000, state_head=None
     )
 
     # Verify chain head
@@ -166,7 +175,7 @@ def test_chain_head_after_conflict(message_store):
             data="data_2",
             sender="U_bob",
             signature="sig_2",
-            server_timestamp=2000
+            server_timestamp=2000, state_head=None
         )
 
     # Chain head should still be hash_1
@@ -183,7 +192,7 @@ def test_chain_head_after_conflict(message_store):
         data="data_2",
         sender="U_bob",
         signature="sig_2",
-        server_timestamp=2000
+        server_timestamp=2000, state_head=None
     )
 
     # Chain head should now be hash_2_good

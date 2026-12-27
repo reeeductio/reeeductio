@@ -1,10 +1,8 @@
 """
 Regression tests for the November 2026 security audit (docs-internal/AUDIT_2026_11.md).
 
-Each test asserts the *secure* behaviour and is marked xfail(strict=True)
-because the bug is still present. When a fix lands, its test starts passing,
-strict xfail turns that into a failure, and the marker should be removed so
-the test guards the fix from then on.
+Each test asserts the *secure* behaviour and guards the corresponding fix
+from regression. Fixed findings run without expected-failure markers.
 """
 import base64
 import sys
@@ -203,9 +201,9 @@ def test_revocation_works_after_10000_state_messages(unique_space, admin):
         space_id, "state", f"auth/users/{user['id']}/rights/chat")["server_timestamp"]
     for i in range(10000):
         data = base64.b64encode(b"x%d" % i).decode()
-        msg_hash = crypto.compute_message_hash(space_id, "state", f"profiles/{user['id']}", head, data, user["id"])
+        msg_hash = crypto.compute_message_hash(space_id, "state", f"profiles/{user['id']}", head, data, user["id"], state_head=head)
         store.add_message(space_id, "state", msg_hash, f"profiles/{user['id']}", head, data,
-                          user["id"], "sig", last_ts + 1 + i)
+                          user["id"], "sig", last_ts + 1 + i, state_head=head)
         head = msg_hash
 
     assert unique_space.check_permission(user["id"], "create", "topics/chat/messages/")
@@ -252,10 +250,11 @@ def post_topic_message(space, topic_id, text, token, keypair):
     crypto = CryptoUtils()
     head = space.message_store.get_chain_head(space.space_id, topic_id)
     prev_hash = head["message_hash"] if head else None
+    state_head = conftest.current_state_head(space.message_store, space.space_id)
     data = base64.b64encode(text.encode()).decode()
-    message_hash = crypto.compute_message_hash(space.space_id, topic_id, "chat.text", prev_hash, data, keypair["id"])
+    message_hash = crypto.compute_message_hash(space.space_id, topic_id, "chat.text", prev_hash, data, keypair["id"], state_head=state_head)
     signature = crypto.base64_encode(keypair["private"].sign(signatures.message_signing_input(message_hash)))
-    return asyncio.run(space.post_message(topic_id, message_hash, "chat.text", prev_hash, data, signature, token))
+    return asyncio.run(space.post_message(topic_id, message_hash, "chat.text", prev_hash, data, signature, token, state_head=state_head))
 
 
 def write_data(space, path, contents, token, keypair):
@@ -278,9 +277,9 @@ def fill_state(space, user, count):
     last_ts = store.get_message_by_hash(space_id, "state", head)["server_timestamp"]
     for i in range(count):
         data = base64.b64encode(b"x%d" % i).decode()
-        msg_hash = crypto.compute_message_hash(space_id, "state", f"profiles/{user['id']}", head, data, user["id"])
+        msg_hash = crypto.compute_message_hash(space_id, "state", f"profiles/{user['id']}", head, data, user["id"], state_head=head)
         store.add_message(space_id, "state", msg_hash, f"profiles/{user['id']}", head, data,
-                          user["id"], "sig", last_ts + 1 + i)
+                          user["id"], "sig", last_ts + 1 + i, state_head=head)
         head = msg_hash
 
 
@@ -359,7 +358,7 @@ def generic_state_index_matches_replay(message_store, space_id, steps=300, seed=
         path = rng.choice(paths)
         data = "" if rng.random() < 0.35 else base64.b64encode(b"v%d" % i).decode()
         msg_hash = f"M{seed}_{i}"
-        message_store.add_message(space_id, "state", msg_hash, path, head, data, "U_writer", "sig", 1000 + i)
+        message_store.add_message(space_id, "state", msg_hash, path, head, data, "U_writer", "sig", 1000 + i, state_head=head)
         head = msg_hash
 
         if i % 25 == 0 or i == steps - 1:
@@ -387,7 +386,7 @@ def test_h5_existing_sqlite_database_is_backfilled(temp_db_path, unique_space_id
     # Make it look like a pre-index database
     conn = sqlite3.connect(temp_db_path)
     conn.execute("DROP TABLE state_current")
-    conn.execute("DROP TABLE store_meta")
+    conn.execute("DELETE FROM store_meta WHERE key = 'state_index_version'")
     conn.commit()
     conn.close()
 
@@ -458,10 +457,10 @@ def insert_signed_state(space, path, value, keypair, data=None):
     head = store.get_chain_head(space_id, "state")
     prev_hash = head["message_hash"]
     last_ts = store.get_message_by_hash(space_id, "state", prev_hash)["server_timestamp"]
-    message_hash = crypto.compute_message_hash(space_id, "state", path, prev_hash, data, keypair["id"])
+    message_hash = crypto.compute_message_hash(space_id, "state", path, prev_hash, data, keypair["id"], state_head=prev_hash)
     signature = crypto.base64_encode(keypair["private"].sign(signatures.message_signing_input(message_hash)))
     store.add_message(space_id, "state", message_hash, path, prev_hash, data, keypair["id"], signature,
-                      max(int(time.time() * 1000), last_ts + 1))
+                      max(int(time.time() * 1000), last_ts + 1), state_head=prev_hash)
 
 
 def test_h6_tool_registrations_need_a_user_sender(unique_space, admin):
@@ -1089,7 +1088,7 @@ def test_h9_failed_write_gives_the_use_back(unique_space, admin, monkeypatch):
 
     def broken(*args, **kwargs):
         raise RuntimeError("storage down")
-    monkeypatch.setattr(unique_space.data_store, "set_data", broken)
+    monkeypatch.setattr(unique_space.data_store, "set_data_if_state_head", broken)
     with pytest.raises(RuntimeError):
         write_data(unique_space, "notes/a", {"a": 1}, tool_token, tool)
     monkeypatch.undo()

@@ -157,7 +157,14 @@ class ChainConflictError(Exception):
     3. Retry with the new prev_hash
     """
     pass
+
+
+class StateHeadConflictError(ChainConflictError):
+    """Raised when a signed state_head is not the current state-chain head."""
+    pass
 ```
+
+`StateHeadConflictError` is used for state-anchor mismatches; destination-topic and KV path/replay/operation conflicts remain `ChainConflictError`. Both map to HTTP 409, and existing client retry handlers can continue catching the base class. Both SDKs distinguish the subclass only from a structured `state_head_conflict` code or exact normalized `State head conflict` / `State head conflict: …` detail; generic, misleading, and KV details remain base conflicts.
 
 ### Error Message Format
 

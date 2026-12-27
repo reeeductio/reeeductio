@@ -174,7 +174,8 @@ def test_unauthorized_user_insertion_rejected(unique_space, unique_admin_keypair
         path,
         prev_hash,
         data,
-        attacker_id  # Attacker signs their own message
+        attacker_id,  # Attacker signs their own message
+        state_head=prev_hash
     )
 
     # Sign with attacker's key
@@ -193,7 +194,7 @@ def test_unauthorized_user_insertion_rejected(unique_space, unique_admin_keypair
         data=data,
         sender=attacker_id,
         signature=signature,
-        server_timestamp=12345000
+        server_timestamp=12345000, state_head=prev_hash
     )
 
     # Attacker's chain is invalid: attacker -> attacker (circular, not admin)
@@ -228,7 +229,7 @@ def test_capabilities_rejected_for_untrusted_user(unique_space, unique_admin_key
     def insert_attacker_message(path, contents):
         nonlocal prev_hash
         data = crypto.base64_encode_object(contents)
-        message_hash = crypto.compute_message_hash(space_id, "state", path, prev_hash, data, attacker_id)
+        message_hash = crypto.compute_message_hash(space_id, "state", path, prev_hash, data, attacker_id, state_head=prev_hash)
         message_tid = decode_identifier(message_hash)
         signature_bytes = attacker_private.sign(signatures.message_signing_input(message_tid.to_bytes()))
         signature = base64.b64encode(signature_bytes).decode('utf-8')
@@ -242,7 +243,7 @@ def test_capabilities_rejected_for_untrusted_user(unique_space, unique_admin_key
             data=data,
             sender=attacker_id,
             signature=signature,
-            server_timestamp=12345000
+            server_timestamp=12345000, state_head=prev_hash
         )
         prev_hash = message_hash
 
@@ -286,7 +287,7 @@ def test_tool_capabilities_rejected_for_untrusted_tool(unique_space, unique_admi
     def insert_attacker_message(path, contents):
         nonlocal prev_hash
         data = crypto.base64_encode_object(contents)
-        message_hash = crypto.compute_message_hash(space_id, "state", path, prev_hash, data, attacker_tool_id)
+        message_hash = crypto.compute_message_hash(space_id, "state", path, prev_hash, data, attacker_tool_id, state_head=prev_hash)
         message_tid = decode_identifier(message_hash)
         signature_bytes = attacker_tool_private.sign(signatures.message_signing_input(message_tid.to_bytes()))
         signature = base64.b64encode(signature_bytes).decode('utf-8')
@@ -300,7 +301,7 @@ def test_tool_capabilities_rejected_for_untrusted_tool(unique_space, unique_admi
             data=data,
             sender=attacker_tool_id,
             signature=signature,
-            server_timestamp=12345000
+            server_timestamp=12345000, state_head=prev_hash
         )
         prev_hash = message_hash
 

@@ -8,6 +8,7 @@ Regenerate with:  cd backend && .venv/bin/python tests/test_signatures.py
 """
 
 import base64
+import dataclasses
 import json
 
 import httpx
@@ -18,7 +19,7 @@ from reeeductio import signatures
 from reeeductio.auth import AsyncAuthSession, AuthSession, sign_challenge
 from reeeductio.client import AdminClient, AsyncAdminClient
 from reeeductio.crypto import Ed25519KeyPair, decode_urlsafe_base64, sign_data
-from reeeductio.exceptions import AuthenticationError, SignatureError
+from reeeductio.exceptions import AuthenticationError, ChainError, SignatureError
 from reeeductio.kvdata import compute_data_signature, verify_data_entry
 from reeeductio.messages import compute_message_hash, verify_message
 from reeeductio.models import DataEntry, Message
@@ -32,15 +33,21 @@ VECTOR_PUBLIC_KEY_HEX = "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc866
 VECTOR_SPACE_ID = "SAOhB7_zzhC-HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4"
 VECTOR_USER_ID = "UAOhB7_zzhC-HXDdGOdLwJln5NYwm6UNXx3chmQSVTG4"
 VECTOR_CHALLENGE = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8="  # base64(bytes 32..63)
-# compute_message_hash(space, "state", "auth/users/" + user, None, VECTOR_MESSAGE_DATA, user)
 VECTOR_MESSAGE_DATA = "eyJyb2xlIjoiYWRtaW4ifQ=="
-VECTOR_MESSAGE_HASH = "MNe4FJD5dTrx-mqKQlF9QxleqxlmdNI3KyZNAbtXg1WN"
+VECTOR_LEGACY_MESSAGE_HASH = "MNe4FJD5dTrx-mqKQlF9QxleqxlmdNI3KyZNAbtXg1WN"
+VECTOR_MESSAGE_HASH = "MNr1AUDEsZQXLg2-zL1rLUTmASkxo9jSLQfPhUte8zUY"
+VECTOR_MESSAGE_NON_NULL_HASH = "MEjp92pzwPSZ_sS4dhG109sUTMnt6OfjHotO94M_3ZL3"
 VECTOR_DATA_PATH = "profiles/alice"
 VECTOR_DATA_B64 = "aGVsbG8="
 VECTOR_TIMESTAMP = 1700000000000
 
 VECTOR_AUTH_SIGNATURE = "bSvgpGR2ogH1GacOd4Htz7amUNGdEm2ZBPHnpl3+ScGCA1J3GFChqs1N1tjHun49LaYP+KGsgrGRy3IFWDmoAg=="
-VECTOR_MESSAGE_SIGNATURE = "CFrSVDLPtvK4a88u/BhitMaesfxgvC9SAczM5VlkPlzOSjJLrwhfPb9YWwzOsRzxbqbgfCdMMECVtePgL3MMBQ=="
+VECTOR_MESSAGE_SIGNATURE = "PnCEmIIYmXyigvkoRni+9rhHHiTWlDZM22mt2OaY9SaEwuNo1zCAEHwoBsoCjkXoLTDt867GBkrZbuz2n3mpBw=="
+VECTOR_MESSAGE_NON_NULL_SIGNATURE = "ixS9LhNGK5oUCPoYV0vgz4B4vkGQEzos0Ifjg0g5vWqskvsoF2z3yJQbWN6cHJzRVajUIC95BSYsfNPmXTLmAA=="
+SUPERSEDED_PIPE_V2_HASH = "MIKOyHgVLCG4tpYK9KDr1gKvRkGHM2yCu_HA4WAYGyRQ"
+SUPERSEDED_PIPE_V2_NON_NULL_HASH = "MN4Yr87ln5cqFIA4pE4cJ5q9RNzBXGkEQdK54S-R9Ai4"
+SUPERSEDED_PIPE_V2_SIGNATURE = "8RtKxIs09eHT82rD6LV1GzYROxzgaX3VI08LZ+Sd3icYEBbxItCTgFg0SkaMbD96IpFzK+EdNqjrwD8dkP2rBw=="
+SUPERSEDED_PIPE_V2_NON_NULL_SIGNATURE = "Lk0Ew3ERO9K79k82aw4DUJn59cMKqFxbsSbTFEE5JrS0m3yiwcN5u9PkD7B8jhRn7dGILIpPfqCO/DFtATpDAw=="
 VECTOR_DATA_SIGNATURE = "GvtbSbF0nQbZ4tz73zShmTyaJvrNo8P9/Grt1reEluVi8GWMsQAqXKuqDBLhtgnsFqvuVNRM+5aZDj3LdRnXBQ=="
 VECTOR_DATA_NULL_HEAD_SIGNATURE = "SseK+jioSwQGI/zVx2yRrNwWMwDumVnPRsAyWfO3/Pl69kVsRX2/JOWOo8E2zsNOGMjVXb0X5ekmXvQYcFN9DQ=="
 VECTOR_SPACE_REGISTRATION_SIGNATURE = "0b0ujlYJp+hqI2mpAq6w+Dqo/8VebmFzsHiQmhhRaZZ5lsU3mF+xNBunsaWsrkbtdu7zNeDCDIcgaBewgqTiDQ=="
@@ -51,6 +58,7 @@ KEYPAIR = Ed25519KeyPair(private_key=VECTOR_SEED, public_key=PUB)
 EXPECTED = {
     "auth": VECTOR_AUTH_SIGNATURE,
     "message": VECTOR_MESSAGE_SIGNATURE,
+    "message_non_null": VECTOR_MESSAGE_NON_NULL_SIGNATURE,
     "data": VECTOR_DATA_SIGNATURE,
     "data_null_head": VECTOR_DATA_NULL_HEAD_SIGNATURE,
     "space_registration": VECTOR_SPACE_REGISTRATION_SIGNATURE,
@@ -61,8 +69,9 @@ def vector_inputs():
     return {
         "auth": signatures.auth_signing_input(VECTOR_SPACE_ID, VECTOR_USER_ID, VECTOR_CHALLENGE),
         "message": signatures.message_signing_input(VECTOR_MESSAGE_HASH),
+        "message_non_null": signatures.message_signing_input(VECTOR_MESSAGE_NON_NULL_HASH),
         "data": signatures.data_signing_input(
-            VECTOR_SPACE_ID, VECTOR_DATA_PATH, VECTOR_DATA_B64, VECTOR_TIMESTAMP, VECTOR_MESSAGE_HASH
+            VECTOR_SPACE_ID, VECTOR_DATA_PATH, VECTOR_DATA_B64, VECTOR_TIMESTAMP, VECTOR_LEGACY_MESSAGE_HASH
         ),
         "data_null_head": signatures.data_signing_input(
             VECTOR_SPACE_ID, VECTOR_DATA_PATH, VECTOR_DATA_B64, VECTOR_TIMESTAMP, None
@@ -79,8 +88,13 @@ def test_vector_identities():
     assert KEYPAIR.to_user_id() == VECTOR_USER_ID
     assert base64.b64decode(VECTOR_CHALLENGE) == bytes(range(32, 64))
     assert compute_message_hash(
-        VECTOR_SPACE_ID, "state", f"auth/users/{VECTOR_USER_ID}", None, VECTOR_MESSAGE_DATA, VECTOR_USER_ID
+        VECTOR_SPACE_ID, "state", f"auth/users/{VECTOR_USER_ID}", None,
+        VECTOR_MESSAGE_DATA, VECTOR_USER_ID, None,
     ) == VECTOR_MESSAGE_HASH
+    assert compute_message_hash(
+        VECTOR_SPACE_ID, "chat", "chat.text", None,
+        VECTOR_MESSAGE_DATA, VECTOR_USER_ID, VECTOR_MESSAGE_HASH,
+    ) == VECTOR_MESSAGE_NON_NULL_HASH
 
 
 def test_vector_signing_inputs_are_exact():
@@ -89,11 +103,15 @@ def test_vector_signing_inputs_are_exact():
         f"reeeductio auth v1|{VECTOR_SPACE_ID}|{VECTOR_USER_ID}|{VECTOR_CHALLENGE}".encode()
     )
     assert inputs["message"].hex() == (
-        "7265656564756374696f206d6573736167652076317c"
-        "30d7b81490f9753af1fa6a8a42517d43195eab196674d2372b264d01bb5783558d"
+        "7265656564756374696f206d6573736167652076327c"
+        "30daf50140c4b194172e0dbeccbd6b2d44e6012931a3d8d22d07cf854b5ef33518"
+    )
+    assert inputs["message_non_null"].hex() == (
+        "7265656564756374696f206d6573736167652076327c"
+        "3048e9f76a73c0f499fec4b87611b5d3db144cc9ede8e7e31e8b4ef7833fdd92f7"
     )
     assert inputs["data"] == (
-        f"reeeductio data v1|{VECTOR_SPACE_ID}|profiles/alice|aGVsbG8=|1700000000000|{VECTOR_MESSAGE_HASH}"
+        f"reeeductio data v1|{VECTOR_SPACE_ID}|profiles/alice|aGVsbG8=|1700000000000|{VECTOR_LEGACY_MESSAGE_HASH}"
     ).encode()
     assert inputs["data_null_head"] == (
         f"reeeductio data v1|{VECTOR_SPACE_ID}|profiles/alice|aGVsbG8=|1700000000000|null"
@@ -116,7 +134,7 @@ def test_vector_via_sdk_entry_points():
         sign_challenge(VECTOR_SPACE_ID, VECTOR_USER_ID, VECTOR_CHALLENGE, VECTOR_SEED)
     ).decode() == VECTOR_AUTH_SIGNATURE
     data_sig = compute_data_signature(
-        VECTOR_SPACE_ID, VECTOR_DATA_PATH, b"hello", VECTOR_TIMESTAMP, VECTOR_SEED, VECTOR_MESSAGE_HASH
+        VECTOR_SPACE_ID, VECTOR_DATA_PATH, b"hello", VECTOR_TIMESTAMP, VECTOR_SEED, VECTOR_LEGACY_MESSAGE_HASH
     )
     assert base64.b64encode(data_sig).decode() == VECTOR_DATA_SIGNATURE
 
@@ -128,7 +146,9 @@ def test_labels_are_well_formed_and_prefix_free():
     labels = signatures.ALL_LABELS
     assert len(set(labels)) == len(labels)
     for label in labels:
-        assert label.startswith(b"reeeductio ") and label.endswith(b" v1|")
+        assert label.startswith(b"reeeductio ") and label.endswith(b"|") and b" v" in label
+    assert signatures.MESSAGE_LABEL == b"reeeductio message v2|"
+    assert all(label.endswith(b" v1|") for label in labels if label != signatures.MESSAGE_LABEL)
     for a in labels:
         for b in labels:
             if a != b:
@@ -145,17 +165,23 @@ def test_unlabelled_input_cannot_be_signed_or_verified():
 # --- Verification rejects old formats and other kinds -----------------------
 
 
-def _message(signature: str) -> Message:
+def _message(signature: str, *, non_null: bool = False) -> Message:
     return Message(
-        message_hash=VECTOR_MESSAGE_HASH, topic_id="state", type=f"auth/users/{VECTOR_USER_ID}",
-        sender=VECTOR_USER_ID, signature=signature, data=VECTOR_MESSAGE_DATA, prev_hash=None,
+        message_hash=VECTOR_MESSAGE_NON_NULL_HASH if non_null else VECTOR_MESSAGE_HASH,
+        topic_id="chat" if non_null else "state",
+        type="chat.text" if non_null else f"auth/users/{VECTOR_USER_ID}",
+        sender=VECTOR_USER_ID,
+        signature=signature,
+        data=VECTOR_MESSAGE_DATA,
+        prev_hash=None,
+        state_head=VECTOR_MESSAGE_HASH if non_null else None,
         server_timestamp=1,
     )
 
 
 def _entry(signature: str) -> DataEntry:
     return DataEntry(data=VECTOR_DATA_B64, signature=signature, signed_by=VECTOR_USER_ID,
-                     signed_at=VECTOR_TIMESTAMP, state_head=VECTOR_MESSAGE_HASH)
+                     signed_at=VECTOR_TIMESTAMP, state_head=VECTOR_LEGACY_MESSAGE_HASH)
 
 
 def _b64(b: bytes) -> str:
@@ -164,17 +190,47 @@ def _b64(b: bytes) -> str:
 
 def test_message_verification():
     verify_message(VECTOR_SPACE_ID, _message(VECTOR_MESSAGE_SIGNATURE))
-    old = _b64(sign_data(decode_urlsafe_base64(VECTOR_MESSAGE_HASH), VECTOR_SEED))
-    for sig in [old, VECTOR_AUTH_SIGNATURE, VECTOR_DATA_SIGNATURE, VECTOR_SPACE_REGISTRATION_SIGNATURE]:
+    verify_message(VECTOR_SPACE_ID, _message(VECTOR_MESSAGE_NON_NULL_SIGNATURE, non_null=True))
+    raw_hash = decode_urlsafe_base64(VECTOR_MESSAGE_HASH)
+    unlabelled = _b64(sign_data(raw_hash, VECTOR_SEED))
+    v1 = _b64(sign_data(b"reeeductio message v1|" + raw_hash, VECTOR_SEED))
+    with pytest.raises(ValueError):
+        signatures.sign(b"reeeductio message v1|" + raw_hash, VECTOR_SEED)
+    for sig in [unlabelled, v1, VECTOR_AUTH_SIGNATURE, VECTOR_DATA_SIGNATURE, VECTOR_SPACE_REGISTRATION_SIGNATURE]:
         with pytest.raises(SignatureError):
             verify_message(VECTOR_SPACE_ID, _message(sig))
 
 
+def test_superseded_pipe_v2_vectors_are_rejected():
+    old_null = dataclasses.replace(
+        _message(SUPERSEDED_PIPE_V2_SIGNATURE), message_hash=SUPERSEDED_PIPE_V2_HASH
+    )
+    old_non_null = dataclasses.replace(
+        _message(SUPERSEDED_PIPE_V2_NON_NULL_SIGNATURE, non_null=True),
+        message_hash=SUPERSEDED_PIPE_V2_NON_NULL_HASH,
+        state_head=SUPERSEDED_PIPE_V2_HASH,
+    )
+    for msg in (old_null, old_non_null):
+        with pytest.raises(ChainError):
+            verify_message(VECTOR_SPACE_ID, msg)
+
+    # Nor is there a fallback that accepts the old signatures over new hashes.
+    for msg in (
+        _message(SUPERSEDED_PIPE_V2_SIGNATURE),
+        _message(SUPERSEDED_PIPE_V2_NON_NULL_SIGNATURE, non_null=True),
+    ):
+        with pytest.raises(SignatureError):
+            verify_message(VECTOR_SPACE_ID, msg)
+
+
 def test_data_entry_verification():
     verify_data_entry(VECTOR_SPACE_ID, VECTOR_DATA_PATH, _entry(VECTOR_DATA_SIGNATURE))
-    old_input = f"{VECTOR_SPACE_ID}|{VECTOR_DATA_PATH}|{VECTOR_DATA_B64}|{VECTOR_TIMESTAMP}|{VECTOR_MESSAGE_HASH}"
+    old_input = f"{VECTOR_SPACE_ID}|{VECTOR_DATA_PATH}|{VECTOR_DATA_B64}|{VECTOR_TIMESTAMP}|{VECTOR_LEGACY_MESSAGE_HASH}"
     old = _b64(sign_data(old_input.encode(), VECTOR_SEED))
-    for sig in [old, VECTOR_AUTH_SIGNATURE, VECTOR_MESSAGE_SIGNATURE, VECTOR_SPACE_REGISTRATION_SIGNATURE]:
+    for sig in [
+        old, VECTOR_AUTH_SIGNATURE, VECTOR_MESSAGE_SIGNATURE,
+        VECTOR_MESSAGE_NON_NULL_SIGNATURE, VECTOR_SPACE_REGISTRATION_SIGNATURE,
+    ]:
         with pytest.raises(SignatureError):
             verify_data_entry(VECTOR_SPACE_ID, VECTOR_DATA_PATH, _entry(sig))
 
@@ -182,7 +238,7 @@ def test_data_entry_verification():
 def test_auth_signature_does_not_verify_as_other_kinds():
     auth_sig = base64.b64decode(VECTOR_AUTH_SIGNATURE)
     inputs = vector_inputs()
-    for kind in ("message", "data", "data_null_head", "space_registration"):
+    for kind in ("message", "message_non_null", "data", "data_null_head", "space_registration"):
         assert not signatures.verify(inputs[kind], auth_sig, PUB)
         assert not signatures.verify(inputs["auth"], base64.b64decode(EXPECTED[kind]), PUB)
 

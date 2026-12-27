@@ -7,8 +7,11 @@ Provides utilities for reading and writing signed data entries.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import random
 import time
+import warnings
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import Final
 
@@ -16,18 +19,49 @@ import httpx
 
 from . import signatures
 from .crypto import Ed25519KeyPair, decode_base64, encode_base64
-from .exceptions import ChainConflictError, NotFoundError, SignatureError, ValidationError
-from .messages import is_safe_integer, verify_message
+from .exceptions import ChainConflictError, NotFoundError, SignatureError, StateHeadConflictError, ValidationError
+from .messages import is_safe_integer, is_state_head_conflict_response, message_from_dict, verify_message
 from .models import DataEntry, Message
 
-# Pass as state_head to fetch the current state head (and retry if it moves)
+# Sentinel for automatic mode. A verified head_provider is required with it;
+# omission never falls back to an unverified server response.
 CURRENT_HEAD: Final = object()
 
 # Attempts at a data write whose state head moves on before it lands
 MAX_STATE_HEAD_ATTEMPTS: Final = 4
 
-# Newest-first query for the state chain head
+# Newest-first query used only by the deprecated compatibility helpers below.
 _HEAD_PARAMS: Final = {"from": 9999999999999, "to": 0, "limit": 1}
+
+
+def _validated_state_head(value: object) -> str | None:
+    try:
+        return signatures.validate_nullable_message_id(value, field="state_head")
+    except (ValueError, TypeError) as e:
+        raise ValidationError("state_head must be null or a canonical typed message identifier") from e
+
+
+def validate_head_spec(state_head: object, head_provider: object) -> bool:
+    """Validate one provider or explicit anchor; provider heads must come from
+    a freshly synchronized, fully verified StateReplay, not a server response.
+    """
+    automatic = state_head is CURRENT_HEAD
+    if automatic and head_provider is None:
+        raise ValidationError(
+            "head_provider is required for automatic data writes; "
+            "pass an explicit state_head (including None) or a verified head provider"
+        )
+    if not automatic and head_provider is not None:
+        raise ValidationError("explicit state_head and head_provider are mutually exclusive")
+    if head_provider is not None and not callable(head_provider):
+        raise ValidationError("head_provider must be callable")
+    if not automatic:
+        _validated_state_head(state_head)
+    return automatic
+
+
+def _validated_provider_head(value: object) -> str | None:
+    return _validated_state_head(value)
 
 
 def _head_backoff_seconds(attempt: int) -> float:
@@ -39,7 +73,7 @@ def _head_from_response(space_id: str, response: httpx.Response) -> str | None:
         return None  # Empty topic
     if response.is_error:
         raise ValidationError(f"Failed to get state head: {response.text}")
-    msgs = [Message(**m) for m in response.json().get("messages", [])]
+    msgs = [message_from_dict(m) for m in response.json().get("messages", [])]
     if not msgs:
         return None
     verify_message(space_id, msgs[0], topic_id="state")
@@ -47,12 +81,26 @@ def _head_from_response(space_id: str, response: httpx.Response) -> str | None:
 
 
 def fetch_state_head(client: httpx.Client, space_id: str) -> str | None:
-    """Fetch and verify the current head of the state chain (None if empty)."""
+    """Deprecated compatibility helper; unsafe as a write-head provider.
+
+    This proves only field validity/hash/signature, not chain membership,
+    currency, or continuity. Use a freshly synchronized verified StateReplay.
+    """
+    warnings.warn(
+        "fetch_state_head is deprecated and unsafe as a data-write head provider",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     return _head_from_response(space_id, client.get(f"/spaces/{space_id}/topics/state/messages", params=_HEAD_PARAMS))
 
 
 async def fetch_state_head_async(client: httpx.AsyncClient, space_id: str) -> str | None:
-    """Async version of fetch_state_head."""
+    """Deprecated async compatibility helper; unsafe as a write-head provider."""
+    warnings.warn(
+        "fetch_state_head_async is deprecated and unsafe as a data-write head provider",
+        DeprecationWarning,
+        stacklevel=2,
+    )
     response = await client.get(f"/spaces/{space_id}/topics/state/messages", params=_HEAD_PARAMS)
     return _head_from_response(space_id, response)
 
@@ -66,7 +114,8 @@ def compute_data_signature(
     state_head: str | None = None,
 ) -> bytes:
     """
-    Compute signature for data entry.
+    Compute a signature for the caller-selected anchor. This does not prove
+    anchor currency, chain membership, or write authorization.
 
     Signature is over: "reeeductio data v1|" + space_id|path|base64(data)|signed_at|state_head,
     with state_head "null" if the state chain was empty (see signatures.data_signing_input).
@@ -120,6 +169,9 @@ def verify_data_entry(
     """
     Verify that a data entry was signed for this space and path.
 
+    This is not state-chain authorization. High-level callers must synchronize
+    a verified replay and call authorize_data_entry at the entry's anchor.
+
     The signature is checked against the space and path the caller asked for,
     not anything the server reports, so the server cannot serve one path's
     value in place of another's.
@@ -157,7 +209,8 @@ def get_data(
     expected_signer: str | None = None,
 ) -> DataEntry:
     """
-    Get data value at path.
+    Get data value at path and verify its signature/expected signer only.
+    State-chain authorization requires a high-level verified-replay check.
 
     Args:
         client: Authenticated httpx client
@@ -194,7 +247,7 @@ async def get_data_async(
     expected_signer: str | None = None,
 ) -> DataEntry:
     """
-    Async version of get_data.
+    Async signature/expected-signer read; not state-chain authorization.
 
     Args:
         client: Authenticated async httpx client
@@ -232,35 +285,23 @@ def set_data(
     signed_by: str,
     private_key: bytes,
     state_head: object = CURRENT_HEAD,
+    head_provider: Callable[[], str | None] | None = None,
 ) -> int:
+    """Sign and PUT one explicit anchor, or retry with a fresh verified provider head.
+
+    Automatic mode requires ``head_provider`` and calls it afresh on every
+    attempt. An explicit string or None anchor without a provider is one-attempt
+    CAS. Omission and providing both forms fail before data-write I/O.
     """
-    Set data value at path with cryptographic signature, anchored to a state head.
-
-    By default the current state head is fetched and signed, and the write is
-    retried with a fresh head if state moves on first. Pass state_head (a
-    hash, or None for an empty chain) to make exactly one attempt with it.
-
-    Args:
-        client: Authenticated httpx client
-        space_id: Typed space identifier
-        path: Data path
-        data: Data to store
-        signed_by: Typed user/tool identifier of signer
-        private_key: Signer's Ed25519 private key
-        state_head: CURRENT_HEAD (default), or an explicit state head
-
-    Returns:
-        Timestamp when the data was signed (milliseconds)
-
-    Raises:
-        ChainConflictError: If the state head moved (on every attempt)
-        ValidationError: If request fails or signature is invalid
-    """
-    if state_head is not CURRENT_HEAD:
+    automatic = validate_head_spec(state_head, head_provider)
+    if not automatic:
+        # Explicit anchors are caller-selected and prove no currency/membership.
         return _put_data(client, space_id, path, data, signed_by, private_key, state_head)  # type: ignore[arg-type]
+
+    assert head_provider is not None
     for attempt in range(1, MAX_STATE_HEAD_ATTEMPTS + 1):
         try:
-            head = fetch_state_head(client, space_id)
+            head = _validated_provider_head(head_provider())
             return _put_data(client, space_id, path, data, signed_by, private_key, head)
         except ChainConflictError:
             if attempt == MAX_STATE_HEAD_ATTEMPTS:
@@ -296,9 +337,12 @@ def _put_data(
         Timestamp when the data was signed (milliseconds)
 
     Raises:
-        ChainConflictError: If state_head is no longer the state chain head (HTTP 409)
+        ChainConflictError: If another conditional data-write conflict occurs (HTTP 409)
+        StateHeadConflictError: If the response detail identifies a stale state_head;
+            this remains catchable as ChainConflictError for automatic retries
         ValidationError: If request fails or signature is invalid
     """
+    state_head = _validated_state_head(state_head)
     # Current timestamp in milliseconds
     signed_at = int(datetime.now(timezone.utc).timestamp() * 1000)
 
@@ -328,7 +372,12 @@ def _put_data(
         return result["signed_at"]
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 409:
-            raise ChainConflictError(f"State head moved while setting data: {e.response.text}") from e
+            conflict = (
+                StateHeadConflictError
+                if is_state_head_conflict_response(e.response)
+                else ChainConflictError
+            )
+            raise conflict(f"Conflict setting data: {e.response.text}") from e
         raise ValidationError(f"Failed to set data: {e.response.text}") from e
     except Exception as e:
         raise ValidationError(f"Failed to set data: {e}") from e
@@ -342,13 +391,20 @@ async def set_data_async(
     signed_by: str,
     private_key: bytes,
     state_head: object = CURRENT_HEAD,
+    head_provider: Callable[[], Awaitable[str | None]] | None = None,
 ) -> int:
-    """Async version of set_data (fetches the current state head by default)."""
-    if state_head is not CURRENT_HEAD:
+    """Async provider-retry or explicit one-attempt CAS; omission fails before I/O."""
+    automatic = validate_head_spec(state_head, head_provider)
+    if not automatic:
         return await _put_data_async(client, space_id, path, data, signed_by, private_key, state_head)  # type: ignore[arg-type]
+
+    assert head_provider is not None
     for attempt in range(1, MAX_STATE_HEAD_ATTEMPTS + 1):
         try:
-            head = await fetch_state_head_async(client, space_id)
+            pending = head_provider()
+            if not inspect.isawaitable(pending):
+                raise ValidationError("async head_provider must return an awaitable")
+            head = _validated_provider_head(await pending)
             return await _put_data_async(client, space_id, path, data, signed_by, private_key, head)
         except ChainConflictError:
             if attempt == MAX_STATE_HEAD_ATTEMPTS:
@@ -384,9 +440,12 @@ async def _put_data_async(
         Timestamp when the data was signed (milliseconds)
 
     Raises:
-        ChainConflictError: If state_head is no longer the state chain head (HTTP 409)
+        ChainConflictError: If another conditional data-write conflict occurs (HTTP 409)
+        StateHeadConflictError: If the response detail identifies a stale state_head;
+            this remains catchable as ChainConflictError for automatic retries
         ValidationError: If request fails or signature is invalid
     """
+    state_head = _validated_state_head(state_head)
     # Current timestamp in milliseconds
     signed_at = int(datetime.now(timezone.utc).timestamp() * 1000)
 
@@ -416,7 +475,12 @@ async def _put_data_async(
         return result["signed_at"]
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 409:
-            raise ChainConflictError(f"State head moved while setting data: {e.response.text}") from e
+            conflict = (
+                StateHeadConflictError
+                if is_state_head_conflict_response(e.response)
+                else ChainConflictError
+            )
+            raise conflict(f"Conflict setting data: {e.response.text}") from e
         raise ValidationError(f"Failed to set data: {e.response.text}") from e
     except Exception as e:
         raise ValidationError(f"Failed to set data: {e}") from e

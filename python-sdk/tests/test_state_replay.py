@@ -6,6 +6,7 @@ containing a change the state before it didn't allow must be rejected, as must
 forks, rollbacks and messages or data from writers who weren't allowed.
 """
 
+import dataclasses
 import json
 
 import pytest
@@ -13,6 +14,7 @@ import pytest
 from reeeductio import ChainError, NotFoundError, UnauthorizedWriteError, authz
 from reeeductio.crypto import generate_keypair
 from reeeductio.local_store import LocalMessageStore
+from reeeductio.replay import StateReplay, authorize_message
 
 from .parity import both_classes, call
 from .test_data_verification import (
@@ -56,8 +58,8 @@ def tid(kp):
     return kp.to_tool_id()
 
 
-def chat_msg(space_id, sender, ts, prev=None, text=b"hi"):
-    return make_msg(space_id, "chat", "chat.text", prev, text, sender, ts=ts)
+def chat_msg(space_id, sender, ts, prev=None, text=b"hi", state_head=None):
+    return make_msg(space_id, "chat", "chat.text", prev, text, sender, ts=ts, state_head=state_head)
 
 
 # ------------------------------------------------------------------
@@ -87,6 +89,59 @@ async def test_sync_is_incremental(space, state, owner, cls):
     await call(space.sync_state())
     state.set_json("profiles/b", 2, owner)
     assert await call(space.get_plaintext_state("profiles/b")) == "2"
+
+
+def test_copy_is_structurally_isolated_and_shares_only_verified_messages(owner):
+    sid = owner.to_space_id()
+    first = make_msg(sid, "state", "profiles/a", None, b"1", owner, ts=100)
+    deleted = make_msg(
+        sid, "state", "profiles/a", first.message_hash, b"", owner, ts=101,
+        state_head=first.message_hash,
+    )
+    replay = StateReplay(sid)
+    replay.apply(first)
+    replay.apply(deleted)
+
+    candidate = replay.copy()
+
+    assert candidate == replay
+    assert candidate is not replay
+    assert candidate.messages is not replay.messages
+    assert candidate._index is not replay._index
+    assert candidate._history is not replay._history
+    assert candidate._history_positions is not replay._history_positions
+    assert candidate._history["profiles/a"] is not replay._history["profiles/a"]
+    assert candidate._history_positions["profiles/a"] is not replay._history_positions["profiles/a"]
+    assert all(new is old for new, old in zip(candidate.messages, replay.messages, strict=True))
+    assert candidate._history["profiles/a"][0] is first
+    assert candidate._history["profiles/a"][1] is None
+
+    # Sharing a verified entry must not bypass complete-entry comparison.
+    tampered = dataclasses.replace(first, data="eA==")
+    with pytest.raises(ChainError, match="complete verified state chain entry"):
+        authorize_message(candidate, tampered)
+
+    candidate_extension = make_msg(
+        sid, "state", "profiles/candidate", deleted.message_hash, b"c", owner, ts=102,
+        state_head=deleted.message_hash,
+    )
+    original_extension = make_msg(
+        sid, "state", "profiles/original", deleted.message_hash, b"o", owner, ts=103,
+        state_head=deleted.message_hash,
+    )
+    candidate.apply(candidate_extension)
+    assert replay.head == deleted.message_hash
+    assert len(replay.messages) == 2
+    assert "profiles/candidate" not in replay._history
+    assert candidate.head == candidate_extension.message_hash
+
+    replay.apply(original_extension)
+    assert candidate.head == candidate_extension.message_hash
+    assert len(candidate.messages) == 3
+    assert "profiles/original" not in candidate._history
+    assert replay.head == original_extension.message_hash
+    assert candidate.get("profiles/a") is None
+    assert replay.get("profiles/a") is None
 
 
 # ------------------------------------------------------------------
@@ -434,20 +489,23 @@ async def test_timestamps_must_increase(space, server, owner, cls):
 
 
 @both_classes
-async def test_message_senders_checked_against_state_at_their_time(space, server, state, owner, cls):
+async def test_message_senders_checked_at_signed_state_head(space, server, state, owner, cls):
     sid = owner.to_space_id()
     alice = generate_keypair()
-    state.register(owner, alice, {"chat": CHAT_WRITE})  # ts 100, 101
-    state.add(f"auth/users/{uid(alice)}", b"", owner)  # ts 102: removed
+    state.register(owner, alice, {"chat": CHAT_WRITE})
+    authorized_head = state.messages[-1].message_hash
+    state.add(f"auth/users/{uid(alice)}", b"", owner)
+    removed_head = state.messages[-1].message_hash
 
-    before = chat_msg(sid, alice, ts=101)
+    # Deliberately misleading timestamps cannot select a different state view.
+    before = chat_msg(sid, alice, ts=999_999, state_head=authorized_head)
     server.routes["topics/chat/messages"] = [before]
     assert len(await call(space.get_messages("chat", use_cache=False))) == 1
 
-    after = chat_msg(sid, alice, ts=102 + 10_000, prev=before.message_hash)
+    after = chat_msg(sid, alice, ts=1, prev=before.message_hash, state_head=removed_head)
     server.routes["topics/chat/messages"] = [before, after]
     with pytest.raises(UnauthorizedWriteError):
-        await call(space.get_messages("chat", use_cache=False))
+        await call(space.get_messages("chat", use_cache=False, validate_chain=False))
 
 
 @both_classes
