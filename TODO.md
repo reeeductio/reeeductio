@@ -44,7 +44,7 @@
     - `createInvitation` (TypeScript) and `create_invitation` (Python) always grant the invitation tool `create` on `state/auth/users/{any}/roles/user` and nothing else, so an app that wants invitees in its own role (e.g. `partner`, `viewer`) has to rebuild the invitation from `createTool` and `grantCapabilityToTool` by hand
     - Take a list of role IDs (default `['user']`, so existing callers don't change) and grant one `create` capability per role on `state/auth/users/{any}/roles/{role}`
     - Optionally take an expiry for the role grants, since `RoleGrant` already has `expires_at` and the server checks it (useful for time-boxed access like an accountant at tax time)
-    - Take a `useLimit` and default it to the number of writes the invitee needs (create the user, plus one per role), so an invitation is single-use by default. The server already enforces `use_limit` on tools, but `createInvitation` never sets it
+    - Size the use limit to the number of writes the invitee needs (create the user, plus one per role). Since audit M4, `createInvitation` / `create_invitation` set `use_limit = 2 * maxUsers` (one user entry plus the single `user` role grant) and a 24-hour default expiry; with a list of roles this becomes `maxUsers * (1 + roles.length)`
     - Add the matching "accept invitation" helper on the invitee's side: authenticate as the tool, create `auth/users/{U}` for a fresh keypair, and assign each role the invitation allows
     - Motivated by Absurd Money issue 0031
 26. Make OPAQUE login work across SDKs
@@ -57,4 +57,36 @@
 27. ~~Client SDKs must verify what the server returns (URGENT). See [docs-internal/CLIENT_VERIFICATION_PLAN.md](docs-internal/CLIENT_VERIFICATION_PLAN.md)~~ ✓
     - Done: hashes, signatures and topic/path checks on every read; AAD on every ciphertext; signed `state_head` on data; client-side replay and authorization of state, messages and data; member removal and grant revocation on the backend
     - Still to do: wipe and re-import the Absurd Music space (old ciphertexts and data signatures no longer verify)
-    - Open: TypeScript SDK can't act as a tool; tool use limits aren't checked on the client; key rotation on member removal
+    - Open: TypeScript SDK can't act as a tool; key rotation on member removal
+    - Partly done (audit M4): clients check tool `use_limit` and `expires_at` on state writes during replay. Topic, data and blob writes aren't visible to replay, so the client's count is a lower bound on the server's, not full enforcement
+28. Decide how much the backend should trust its own database
+    - Prompted by audit finding M6 (see [docs-internal/AUDIT_2026_11.md](docs-internal/AUDIT_2026_11.md)): rights and role entries only need a valid signature from *some* key, so anyone who can write to the DB can insert `auth/users/{me}/rights/x` signed with a fresh key and the backend accepts it. The chain-of-trust guard checks only registrations, so it protects one kind of entry and not the others
+    - First decide whether "an attacker who can write to the DB but doesn't run the backend" is in the threat model at all (a leaked Firestore credential, a shared SQLite file, a compromised backup restore). Write the answer into [docs-internal/SECURITY.md](docs-internal/SECURITY.md) and [docs/security/threat-model.md](docs/security/threat-model.md)
+    - If it's in scope, list every DB-backed input to authorization and decide for each whether the backend re-verifies it: state messages and the current-state index (H5), rights and role entries (M6), role grants, tool definitions and tool usage counters (H9), data entries, blob metadata and references (M8), OPAQUE records (M3), login challenges (L4) and space registrations in the admin space (M10)
+    - If it's out of scope, say so plainly and decide what the chain-of-trust guard is for: keep it as defense in depth with its limits documented, or remove it so it doesn't suggest a guarantee it doesn't give
+    - Either way, spell out what clients catch on their own. SDK state replay already rejects rights entries from untrusted signers, so a DB-only attacker can fool the backend but not a verifying client. Decide whether "the backend is fooled, but clients notice" is acceptable
+    - Evaluate running a full Matrix-style state resolution when the backend first loads a space. That means replaying the whole state chain from genesis and authorizing each message against the state before it, as SDK replay does, instead of trusting stored rights, roles and the current-state index. This would turn many per-entry checks into one, and it would catch a forged row that never went through the chain. Open questions:
+        - the cost of a cold load on long chains, given Cloud Run cold starts and several instances
+        - whether to cache the result keyed by head hash
+        - what to do when replay fails: refuse to serve the space, or quarantine the bad entries and alert
+        - how to keep the backend's replay rules matched to the SDKs', for example with the shared scenario fixtures
+        - whether it still helps when an attacker writes after the space has loaded
+    - If it's in scope, the main answer is probably a separate DB integrity layer (item 29) rather than per-rule checks in `authorization.py`. Every write already goes through authorization before it's stored, so M6 is really a storage-integrity problem
+    - M6 has landed as an interim, best-effort guard (`_state_entry_trusted` in `backend/authorization.py`): rights and role-grant entries need a signer who was active when they were written. Revisit it once this item is decided. If item 29 is the route, it becomes defense in depth, and the `test_m6_*` tests become store-level tampering tests
+    - Add to the list of DB-backed inputs: the admin-space registry (audit M11, which accepts a registration row without checking its signature), plus `tool_creator` and the `must_be_owner` state-ownership check, which read an entry's `sender` without verifying the entry
+29. Add a DB integrity layer to the backend
+    - Goal: detect rows that weren't written by the backend, whoever wrote them (a leaked Firestore credential, a shared SQLite file, a tampered backup), without making `authorization.py` defend against its own store. Depends on item 28 putting that attacker in scope
+    - Shape: a wrapper around the store interfaces (`sql_message_store`, the Firestore stores, the data, blob-metadata and tool-usage stores). It protects each row on write, checks it on every read, and fails closed on a mismatch. Authorization and `Space` stay unchanged
+    - Investigate what's available off the shelf before building anything:
+        - tamper-evident or ledger databases and features, such as immudb, ledger tables in Azure SQL / SQL Server, and Amazon QLDB (reportedly discontinued, so check before relying on it)
+        - transparency-log libraries such as Trillian or Tessera, for an append-only, verifiable log of state changes
+        - managed MAC keys and rotation: Google Cloud KMS MAC keys, Secret Manager, and Tink's MAC primitive and keysets
+        - whether Firestore or SQLite offer anything built in, such as encryption at rest with integrity, or audit logs, and what that does and doesn't cover
+        - for each: does it work with both Firestore and SQLite, does it fit Cloud Run, what does it cost per read and write, and does it detect deleted or rolled-back rows, or only edited ones
+    - If we build it ourselves, the simplest version is an HMAC on every row with a backend-only key, kept in the config file or a secret manager rather than the DB. Questions:
+        - what it buys: an attacker with DB access but not the key can no longer forge or edit a row. That includes rows nobody signs, such as tool usage counters, login challenges, blob metadata and references, the current-state index and space registrations
+        - what it doesn't buy: no help if the backend itself or its config is compromised, and that is already out of scope as the server-only threat
+        - binding: a valid row can be copied or rolled back. The MAC has to cover the space, collection and key or path, and some version or head reference. Even then, deleting rows or putting back an old set of them goes undetected without something covering the whole set, such as a MAC over the chain head or a per-space counter. That part touches the stores' transaction design
+        - operations: rotating the key and dual-key verification, sharing it across instances, the Firestore and SQLite migration, and what happens when the key is lost
+    - Compare it against the other options in item 28: signatures the backend re-verifies on every entry (they don't cover unsigned rows), and full state resolution at load time (it doesn't catch writes made after the space has loaded)
+    - Test at the store level: tamper with any row in any collection (edit, copy to another key, roll back, delete), and the next read must fail
