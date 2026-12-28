@@ -140,10 +140,13 @@ class AuthorizationEngine:
         self.crypto = crypto
         self.blob_store = blob_store
         self.data_store = data_store
-        # (space_id, registration message_hash) -> was its signer trusted when
-        # it was written. Depends only on history, so entries never go stale,
-        # on this instance or any other.
-        self._registration_cache = LRUCache(max_size=100_000)
+        # (space_id, auth-entry message_hash) -> was its signer active when
+        # it was written. Used for registrations, capabilities and role grants
+        # (M6). On an append-only honest store this depends only on prior
+        # history, so entries never go stale on this instance or any other.
+        # It is a best-effort guard, not protection against rewriting history:
+        # server_timestamp is unsigned (see _state_entry_trusted).
+        self._entry_trust_cache = LRUCache(max_size=100_000)
         # (space_id, message_hash, signature) of state messages whose hash and
         # signature have been checked. Only successes are kept. The hash is
         # still recomputed from the fields on every use (cheap), so a cached
@@ -558,15 +561,15 @@ class AuthorizationEngine:
         Load the capabilities stored directly under prefix (which ends in "/rights/").
 
         Only entries at exactly prefix + one segment count. Each must have a
-        valid signature and decode to a well-formed capability; others are
-        skipped.
+        valid signature, a signer who was active when it was written (M6), and
+        decode to a well-formed capability; others are skipped.
         """
         capabilities = []
         for state in self.state_store.list_state(space_id, prefix):
             if not is_direct_child(prefix, state.get("type")):
                 continue
-            if not self._verify_state_entry_signature(space_id, state):
-                print(f"Invalid state entry signature for {state.get('type', 'unknown')}")
+            if not self._state_entry_trusted(space_id, state):
+                print(f"Untrusted state entry for {state.get('type', 'unknown')}")
                 continue
             try:
                 cap = json.loads(base64.b64decode(state["data"]))
@@ -649,9 +652,10 @@ class AuthorizationEngine:
                 continue
             role_id = grant_path[len(role_prefix):]
 
-            # Verify role grant state entry signature first
-            if not self._verify_state_entry_signature(space_id, role_grant_state):
-                print(f"Invalid state entry signature for role grant {grant_path}")
+            # A role grant needs both a valid signature and a signer who was
+            # active when it was written (M6), just like a capability.
+            if not self._state_entry_trusted(space_id, role_grant_state):
+                print(f"Untrusted role grant {grant_path}")
                 continue
 
             try:
@@ -691,6 +695,10 @@ class AuthorizationEngine:
         for state in self.state_store.list_state(space_id, prefix):
             path = state.get("type")
             if not is_direct_child(prefix, path):
+                continue
+            # Expiry metadata from an untrusted role grant must not influence
+            # stream-decision caching either (M6).
+            if not self._state_entry_trusted(space_id, state):
                 continue
             try:
                 grant = json.loads(base64.b64decode(state["data"]))
@@ -1340,35 +1348,59 @@ class AuthorizationEngine:
         if not registration_enabled(entry):
             return False
 
-        return self._registration_trusted(space_id, member_id, entry)
+        return self._state_entry_trusted(space_id, entry)
 
-    def _registration_trusted(self, space_id: str, member_id: str, entry: Dict[str, Any]) -> bool:
+    def _state_entry_trusted(self, space_id: str, entry: Dict[str, Any]) -> bool:
         """
-        Check that a registration message was written by a signer active at the time.
+        Whether an auth entry has a valid signature from a previously active signer.
 
-        The answer depends only on history before the message, which never
-        changes, so it's cached by message hash and never invalidated.
+        This guards registrations, user/tool/role capabilities and role grants
+        against simple direct-database insertion (M6). The signer must have
+        been active at server_timestamp - 1; strictly increasing timestamps on
+        an honest chain make that the state immediately before the entry.
+
+        This is deliberately a best-effort tampering guard, not historical
+        re-authorization. It does not check that the signer held permission to
+        make this particular grant. server_timestamp is unsigned, so an
+        attacker who can rewrite existing database history can also manipulate
+        this check; old signed entries remain replayable. Current entries are
+        read fresh. Their hash and signature are verified before the historical
+        answer is read from or written to the message-hash cache, so a forged
+        row cannot inherit or poison another row's cached trust decision.
         """
-        cache_key = (space_id, entry["message_hash"])
-        cached = self._registration_cache.get(cache_key)
+        message_hash = entry.get("message_hash")
+        if not isinstance(message_hash, str):
+            return False
+        # Always recompute the hash and verify the signature before using the
+        # historical cache. Otherwise a forged row could reuse a trusted
+        # message_hash with different contents and inherit its cached answer.
+        # Invalid entries return without poisoning the cache for the real row.
+        if not self._verify_state_entry_signature(space_id, entry):
+            print(f"Chain validation failed: Invalid signature on auth entry {entry.get('type')}")
+            return False
+
+        cache_key = (space_id, message_hash)
+        cached = self._entry_trust_cache.get(cache_key)
         if cached is not None:
             return cached
 
         result = False
-        if not self._verify_state_entry_signature(space_id, entry):
-            print(f"Chain validation failed: Invalid signature on registration for {member_id}")
-        else:
-            signer = entry.get("sender")
-            # Was the signer active just before this message? Timestamps
-            # strictly increase along the state chain, so "before" is exact.
-            # A member who rewrites their own registration (if allowed to)
-            # must have been active just before. A self-signed first
-            # registration has nothing before it, so it's never trusted.
-            result = bool(signer) and self.is_active_member(
-                space_id, signer, at_time=entry["server_timestamp"] - 1
+        signer = entry.get("sender")
+        timestamp = entry.get("server_timestamp")
+        # Was the signer active just before this message? A self-signed first
+        # registration has nothing before it, so it's never trusted. Malformed
+        # timestamps fail closed rather than reaching a store query or being
+        # coerced into a different historical position.
+        if (
+            signer
+            and isinstance(timestamp, int)
+            and not isinstance(timestamp, bool)
+        ):
+            result = self.is_active_member(
+                space_id, signer, at_time=timestamp - 1
             )
-            if not result:
-                print(f"Chain validation failed: {signer} wasn't active when it signed {member_id}'s registration")
+        if not result:
+            print(f"Chain validation failed: {signer} wasn't active when it signed {entry.get('type')}")
 
-        self._registration_cache.set(cache_key, result)
+        self._entry_trust_cache.set(cache_key, result)
         return result

@@ -528,6 +528,12 @@ def firestore_space(firestore_emulator, unique_admin_keypair):
     "test_m9_disabled_tool_cannot_write_and_keeps_its_count",
     "test_m9_disabled_creator_makes_tool_powerless",
     "test_m9_registration_signed_by_a_disabled_member_is_not_trusted",
+    "test_m6_forged_user_right_is_ignored",
+    "test_m6_forged_tool_right_is_ignored",
+    "test_m6_forged_role_right_is_ignored",
+    "test_m6_forged_role_grant_is_ignored",
+    "test_m6_forged_role_grant_does_not_set_stream_expiry",
+    "test_m6_signer_must_be_active_at_write_time_without_cascade",
 ])
 def test_audit_space_tests_on_firestore(firestore_space, name, monkeypatch):
     from . import test_audit_2026_11 as audit

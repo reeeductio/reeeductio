@@ -50,7 +50,7 @@ The index can be rebuilt at any time by replaying the state topic.
 (AUDIT_2026_11 H8.) The backend can run as several instances against one Firestore database (Cloud Run allows up to 3; see `backend/CLOUD_RUN.md`). A write is handled by one instance, and the others never hear about it. So:
 
 1. **No in-process cache may hold current state, or anything derived from it**, unless it is re-validated against the database on every use. Membership, rights, roles, tool definitions and chain heads are read from the store each time.
-2. **Immutable facts may be cached anywhere**: a message by its hash, the result of verifying a message's signature, and anything that depends only on history before a given message (timestamps strictly increase along a chain, and chains are append-only, so that history never changes).
+2. **Immutable facts may be cached anywhere**: a message by its hash, the result of verifying a message's signature, and anything that depends only on history before a given message (timestamps strictly increase along a chain, and chains are append-only, so that history never changes). This is an honest-store assumption, not a guarantee against an attacker who rewrites existing database rows. In particular, M6's auth-entry trust check selects history with the unsigned `server_timestamp`; its cache is safe across instances on an append-only honest store, but is only a best-effort guard against database tampering.
 3. **Mutable entries may be cached only by a store that declares `single_process = True`**: one whose database is used by one server process. Today that is only the per-space SQLite stores (`SqliteMessageStore`, `SqliteDataStore`). `FirestoreMessageStore` and `FirestoreDataStore` leave it False. Don't point several processes at one SQLite file: the data-store cache would go stale (the message store would stay correct).
 
 Every in-process cache in the backend, and why it's safe:
@@ -63,7 +63,7 @@ Every in-process cache in the backend, and why it's safe:
 | Data entries | `SqlDataStore._cache` (SQLite only) | Only single-process (rule 3). Writes through the store invalidate it. |
 | Data entries | `FirestoreDataStore` | Removed (it was never read). |
 | "Index complete" markers | `FirestoreMessageStore._state_index_ready` | Yes: the marker is only ever set, never cleared. |
-| Registration trusted when written | `AuthorizationEngine._registration_cache`, keyed by registration message hash | Yes: depends only on history before that message. Whether the registration is still in force is read fresh each time. |
+| Registration/capability/role-grant signer active when written (M6) | `AuthorizationEngine._entry_trust_cache`, keyed by `(space_id, message_hash)` | Yes on an append-only honest store: depends on history before that message, while the entry currently in force is read fresh. Hash/signature verification precedes every cache lookup. Best-effort only against database rewriting because `server_timestamp` is unsigned. |
 | Signature verified | `AuthorizationEngine._verified_signatures`, keyed by `(space, hash, signature)` | Yes: immutable; the hash is recomputed on each use. |
 | Tool definitions (`use_limit`, `expires_at`, creator) | `Space`, `AuthorizationEngine` | Not cached: read from the index on each write and current authentication/read/stream access check. |
 | Use counts | message store | Not cached: atomic in the database. |

@@ -1415,3 +1415,198 @@ def generic_disable_seen_by_other_instance(space_a, space_b, admin_kp):
     assert not space_a.check_permission(user["id"], "create", "topics/chat/messages/")
     with pytest.raises(ValueError, match="Not a member"):
         authenticate_with_challenge(space_a, user["id"], user["private"])
+
+
+# ============================================================================
+# M6: rights and role entries need a signer who was active when they were written
+# ============================================================================
+
+def test_m6_forged_user_right_is_ignored(unique_space, admin):
+    """A valid signature from a fresh, unregistered key confers no user right."""
+    admin_kp, admin_token = admin
+    user = make_keypair()
+    add_user(unique_space, admin_kp, admin_token, user, {})
+    attacker = make_keypair()
+
+    insert_signed_state(
+        unique_space, f"auth/users/{user['id']}/rights/god", GOD, attacker
+    )
+
+    assert not unique_space.check_permission(
+        user["id"], "write", "state/auth/roles/admin"
+    )
+
+
+def test_m6_forged_tool_right_is_ignored(unique_space, admin):
+    """The shared capability loader also rejects a fresh-key tool right."""
+    admin_kp, admin_token = admin
+    tool = make_keypair(tool=True)
+    set_space_state(
+        unique_space, f"auth/tools/{tool['id']}",
+        {"enabled": True, "tool_id": tool["id"]}, admin_token, admin_kp,
+    )
+    attacker = make_keypair()
+
+    insert_signed_state(
+        unique_space, f"auth/tools/{tool['id']}/rights/god", GOD, attacker
+    )
+
+    # The admin creator would satisfy the other half of E(T), so this isolates
+    # rejection of the forged tool capability itself.
+    assert not unique_space.check_permission(
+        tool["id"], "write", "state/auth/roles/admin"
+    )
+
+
+def test_m6_forged_role_right_is_ignored(unique_space, admin):
+    """A fresh-key write cannot add capabilities to an otherwise valid role."""
+    admin_kp, admin_token = admin
+    user = make_keypair()
+    add_user(unique_space, admin_kp, admin_token, user, {})
+    set_space_state(
+        unique_space, f"auth/users/{user['id']}/roles/chatter",
+        {"user_id": user["id"], "role_id": "chatter"}, admin_token, admin_kp,
+    )
+    attacker = make_keypair()
+
+    insert_signed_state(
+        unique_space, "auth/roles/chatter/rights/god", GOD, attacker
+    )
+
+    assert not unique_space.check_permission(
+        user["id"], "write", "state/auth/roles/admin"
+    )
+
+
+def test_m6_forged_role_grant_is_ignored(unique_space, admin):
+    """A role grant signed by an unregistered key does not confer the role."""
+    admin_kp, admin_token = admin
+    user = make_keypair()
+    add_user(unique_space, admin_kp, admin_token, user, {})
+    set_space_state(
+        unique_space, "auth/roles/chatter/rights/chat", CHAT_WRITE,
+        admin_token, admin_kp,
+    )
+    attacker = make_keypair()
+
+    insert_signed_state(
+        unique_space, f"auth/users/{user['id']}/roles/chatter",
+        {"user_id": user["id"], "role_id": "chatter"}, attacker,
+    )
+
+    assert not unique_space.check_permission(
+        user["id"], "create", "topics/chat/messages/"
+    )
+
+
+def test_m6_forged_role_grant_does_not_set_stream_expiry(unique_space, admin):
+    """Untrusted role-grant metadata cannot extend a stream decision's lifetime."""
+    admin_kp, admin_token = admin
+    user = make_keypair()
+    add_user(unique_space, admin_kp, admin_token, user, {})
+    attacker = make_keypair()
+    now = int(time.time() * 1000)
+
+    insert_signed_state(
+        unique_space, f"auth/users/{user['id']}/roles/chatter",
+        {
+            "user_id": user["id"],
+            "role_id": "chatter",
+            "expires_at": now + 60_000,
+        },
+        attacker,
+    )
+
+    assert unique_space.authz.next_role_expiry(
+        unique_space.space_id, user["id"], now
+    ) is None
+
+
+def test_m6_signer_must_be_active_at_write_time_without_cascade(unique_space, admin):
+    """Historical activity is required; later removal does not revoke old grants."""
+    admin_kp, admin_token = admin
+    alice, bob = make_keypair(), make_keypair()
+    add_user(
+        unique_space, admin_kp, admin_token, alice,
+        {"grant": GRANT_RIGHTS, "chat": CHAT_WRITE},
+    )
+    add_user(unique_space, admin_kp, admin_token, bob, {})
+    alice_token = authenticate_with_challenge(
+        unique_space, alice["id"], alice["private"]
+    )
+
+    # Alice is active for this legitimate grant. Deliberately make the first
+    # permission check only after her removal, so a current-membership check
+    # cannot pass this case and the trust cache cannot mask it.
+    set_space_state(
+        unique_space, f"auth/users/{bob['id']}/rights/chat", CHAT_WRITE,
+        alice_token, alice,
+    )
+    disable(
+        unique_space, f"auth/users/{alice['id']}", "user_id", alice["id"],
+        admin_token, admin_kp,
+    )
+    assert unique_space.check_permission(
+        bob["id"], "create", "topics/chat/messages/"
+    )
+
+    # A new entry signed after Alice was disabled is different: it must not
+    # become effective merely because her key was trusted earlier in history.
+    insert_signed_state(
+        unique_space, f"auth/users/{bob['id']}/rights/god", GOD, alice
+    )
+    assert not unique_space.check_permission(
+        bob["id"], "write", "state/auth/roles/admin"
+    )
+
+
+def test_m6_auth_entry_trust_is_cached_by_message(unique_space, admin, monkeypatch):
+    """Repeated reads reuse the historical answer, not current mutable state."""
+    admin_kp, admin_token = admin
+    user = make_keypair()
+    add_user(unique_space, admin_kp, admin_token, user, {"chat": CHAT_WRITE})
+    authz = unique_space.authz
+    entry = unique_space.state_store.get_state(
+        unique_space.space_id, f"auth/users/{user['id']}/rights/chat"
+    )
+
+    assert unique_space.check_permission(
+        user["id"], "create", "topics/chat/messages/"
+    )
+    assert authz._entry_trust_cache.get(
+        (unique_space.space_id, entry["message_hash"])
+    ) is True
+
+    real_is_active_member = authz.is_active_member
+
+    def no_new_historical_walk(space_id, member_id, at_time=None):
+        if at_time is not None:
+            raise AssertionError("cached auth entry triggered another history walk")
+        return real_is_active_member(space_id, member_id, at_time)
+
+    monkeypatch.setattr(authz, "is_active_member", no_new_historical_walk)
+    assert unique_space.check_permission(
+        user["id"], "create", "topics/chat/messages/"
+    )
+
+
+def test_m6_trust_cache_never_bypasses_hash_verification(unique_space, admin):
+    """Reusing a trusted hash with different contents must not inherit trust."""
+    admin_kp, admin_token = admin
+    user = make_keypair()
+    add_user(unique_space, admin_kp, admin_token, user, {"chat": CHAT_WRITE})
+    authz = unique_space.authz
+    entry = unique_space.state_store.get_state(
+        unique_space.space_id, f"auth/users/{user['id']}/rights/chat"
+    )
+    assert authz._state_entry_trusted(unique_space.space_id, entry)
+
+    forged = dict(entry)
+    forged["type"] = f"auth/users/{user['id']}/rights/god"
+    forged["data"] = CryptoUtils.base64_encode_object(GOD)
+    # Keep the trusted message_hash and signature while changing the signed
+    # contents. A cache lookup before hash verification would accept this.
+    assert not authz._state_entry_trusted(unique_space.space_id, forged)
+
+    # The rejected lookalike must not poison the legitimate row's cache entry.
+    assert authz._state_entry_trusted(unique_space.space_id, entry)
