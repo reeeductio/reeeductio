@@ -15,10 +15,18 @@
  * A server that drops or rewrites the end of the chain is caught by any client
  * that saw the old end. A brand-new client can't tell.
  *
+ * Tool use limits are checked against accepted STATE writes made while a limit
+ * is in force, matching the backend's limit-transition semantics. That count is
+ * a lower bound on the server's all-write count (which also includes limited
+ * topic, data and blob writes), not full client enforcement.
+ * Tool expiry is checked only for STATE writes against server_timestamp and is
+ * an honest-server defense, not a compromised-server guarantee. Off-state
+ * message/data authorization does not consume or reconstruct tool usage.
+ *
  * Mirrors python-sdk/reeeductio/replay.py.
  */
 
-import { stateWriteRejection, messageAllowed, dataWriteAllowed } from './authz.js';
+import { stateWriteRejection, toolStateWritePolicy, messageAllowed, dataWriteAllowed } from './authz.js';
 import type { StateView } from './authz.js';
 import { ChainError, UnauthorizedWriteError } from './exceptions.js';
 import { verifyMessage, validateMessageFields, validateStateMessageAnchor } from './messages.js';
@@ -63,6 +71,11 @@ export class StateReplay {
   readonly history = new Map<string, (Message | null)[]>();
   /** @internal path -> positions of those values */
   readonly historyPositions = new Map<string, number[]>();
+  /**
+   * @internal accepted STATE positions per tool sender while a use_limit was
+   * in force. Off-state writes are not visible here.
+   */
+  readonly toolStateWritePositions = new Map<string, number[]>();
   private index = new Map<string, number>();
 
   constructor(readonly spaceId: string) {}
@@ -77,6 +90,7 @@ export class StateReplay {
     cloned.messages.push(...this.messages);
     for (const [path, values] of this.history) cloned.history.set(path, [...values]);
     for (const [path, positions] of this.historyPositions) cloned.historyPositions.set(path, [...positions]);
+    for (const [tool, positions] of this.toolStateWritePositions) cloned.toolStateWritePositions.set(tool, [...positions]);
     for (const [hash, position] of this.index) cloned.index.set(hash, position);
     return cloned;
   }
@@ -115,7 +129,15 @@ export class StateReplay {
     if (headTs !== null && candidate.server_timestamp <= headTs) {
       throw new ChainError(`State message ${candidate.message_hash} has a timestamp that doesn't increase`);
     }
-    const reason = stateWriteRejection(this.view(), this.spaceId, candidate);
+    const view = this.view();
+    let reason = stateWriteRejection(view, this.spaceId, candidate);
+    let useLimit: number | null = null;
+    if (reason === null) {
+      const priorWrites = this.toolStateWritePositions.get(candidate.sender)?.length ?? 0;
+      const policy = toolStateWritePolicy(view, candidate, priorWrites);
+      reason = policy.reason;
+      useLimit = policy.useLimit;
+    }
     if (reason !== null) {
       throw new UnauthorizedWriteError(`State message ${candidate.message_hash} wasn't allowed: ${reason}`);
     }
@@ -130,6 +152,11 @@ export class StateReplay {
     // verifyMessage has checked that data is a string; empty data is a delete
     this.history.get(candidate.type)!.push(candidate.data === '' ? null : candidate);
     this.historyPositions.get(candidate.type)!.push(position);
+    if (useLimit !== null) {
+      const positions = this.toolStateWritePositions.get(candidate.sender) ?? [];
+      positions.push(position);
+      this.toolStateWritePositions.set(candidate.sender, positions);
+    }
   }
 
   contains(messageHash: string): boolean {
@@ -201,7 +228,8 @@ function sameMessage(a: Message, b: Message): boolean {
  * State messages must be the same chain entries this replay verified. Regular
  * messages require a known anchor and are authorized at that historical head;
  * server_timestamp remains relevant only to the existing clock-based expiry
- * checks inside messageAllowed.
+ * checks inside messageAllowed. This read-side check is side-effect free: it
+ * neither consumes nor reconstructs the STATE-visible tool usage count.
  *
  * @throws ChainError if the state anchor or state chain entry is unknown
  * @throws UnauthorizedWriteError if the sender wasn't allowed at that head
@@ -242,6 +270,8 @@ export function authorizeMessage(replay: StateReplay, msg: Message): void {
 
 /**
  * Check a signature-verified data entry against verified state as of its state_head.
+ * This is side-effect free and does not consume or reconstruct tool usage;
+ * data writes are outside the STATE-visible lower-bound use-limit check.
  *
  * @throws UnauthorizedWriteError if state_head isn't in the verified chain, or
  *   the writer couldn't write path as of it

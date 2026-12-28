@@ -365,8 +365,8 @@ export interface WebSocketOptions {
  * Tool definition stored at auth/tools/{tool_id}.
  *
  * Tools are limited-use keypairs with no ambient authority, apart from
- * reading state (as every active member may). They can only perform other
- * actions explicitly granted via capabilities.
+ * reading state while active and unexpired (as every current member may).
+ * They can only perform other actions explicitly granted via capabilities.
  */
 export interface Tool {
   /** Typed tool identifier (44-char URL-safe base64, starts with 'T') */
@@ -378,8 +378,27 @@ export interface Tool {
    * reads as disabled (see removeTool and AUDIT_2026_11 M9).
    */
   enabled: boolean;
-  /** Optional maximum number of write operations the tool can perform */
-  use_limit?: number;
+  /**
+   * Optional server-wide budget for successful writes. Missing/null is
+   * unrestricted and uncounted. Client replay counts only STATE writes made
+   * while a limit is in force, a lower bound on server-wide usage.
+   */
+  use_limit?: number | null;
+  /**
+   * Optional absolute expiry in milliseconds; missing/null is unrestricted.
+   * The backend refuses current authentication, reads, writes, and streams
+   * after expiry; client replay checks STATE writes at their event timestamp.
+   * This remains an honest-server defense, not compromised-server protection.
+   */
+  expires_at?: number | null;
+}
+
+/** Options for a generic, expiring invitation tool. */
+export interface InvitationOptions {
+  /** Budget sizing: useLimit = 2 * maxUsers. Default: 1; not an exact user count. */
+  maxUsers?: number;
+  /** Absolute expiry in milliseconds. Default: 24 hours from creation. */
+  expiresAt?: number;
 }
 
 /**

@@ -13,8 +13,13 @@
  * actually enforce, these follow what it enforces.
  *
  * Known gaps compared to the server:
- * - Tool use limits (counted by the server across every kind of write) and
- *   tool expires_at are enforced by the server only; not checked (M4).
+ * - The server counts limited tool writes across state, topic, data and blob
+ *   writes. Replay checks only prior accepted STATE writes made while a limit
+ *   is in force, so this is a STATE-visible lower-bound check, not full
+ *   all-write client enforcement.
+ * - Tool expires_at is checked for STATE writes against the event's
+ *   server_timestamp. This remains an honest-server defense, not protection
+ *   against a compromised server or its unsigned timestamps.
  * - For data, the client can't see earlier versions of an entry, so it can't
  *   tell create from modify, or check must_be_owner on modify.
  */
@@ -160,6 +165,53 @@ const CAPABILITY_OPS = new Set(['read', 'create', 'modify', 'delete', 'write']);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export interface ToolStateWritePolicy {
+  reason: string | null;
+  /** The limit to count if accepted; null for rejected or unlimited writes. */
+  useLimit: number | null;
+}
+
+/**
+ * Evaluate a tool STATE write and whether it consumes budget. priorWrites
+ * counts accepted, limited STATE messages from this sender earlier in the
+ * verified chain. As on the backend, writes made while the registration has
+ * no use_limit are not counted, so adding/removing/re-adding a limit cannot
+ * make an honest history fail replay. Rejected writes have a null useLimit
+ * and must not be recorded. The backend also counts topic, data and blob
+ * writes, which a state replay cannot see. Expiry uses the event timestamp
+ * and remains an honest-server defense.
+ */
+export function toolStateWritePolicy(view: StateView, msg: Message, priorWrites: number): ToolStateWritePolicy {
+  if (!isTool(msg.sender)) return { reason: null, useLimit: null };
+  const registration = view.get(registrationPath(msg.sender));
+  if (registration === null) return { reason: `invalid tool definition for ${msg.sender}`, useLimit: null };
+  let tool: unknown;
+  try {
+    tool = decodeJson(registration);
+  } catch {
+    return { reason: `invalid tool definition for ${msg.sender}`, useLimit: null };
+  }
+  if (!isRecord(tool)) return { reason: `invalid tool definition for ${msg.sender}`, useLimit: null };
+
+  const expiresAt = tool.expires_at;
+  if (expiresAt !== undefined && expiresAt !== null) {
+    if (typeof expiresAt !== 'number' || !Number.isFinite(expiresAt) || Math.abs(expiresAt) > Number.MAX_SAFE_INTEGER) {
+      return { reason: `invalid tool definition for ${msg.sender}: bad expires_at`, useLimit: null };
+    }
+    if (msg.server_timestamp > expiresAt) return { reason: `tool ${msg.sender} has expired`, useLimit: null };
+  }
+
+  const useLimit = tool.use_limit;
+  if (useLimit === undefined || useLimit === null) return { reason: null, useLimit: null };
+  if (typeof useLimit !== 'number' || !Number.isSafeInteger(useLimit) || useLimit < 0) {
+    return { reason: `invalid tool definition for ${msg.sender}: bad use_limit`, useLimit: null };
+  }
+  if (priorWrites >= useLimit) {
+    return { reason: `tool ${msg.sender} has exceeded use limit (${useLimit})`, useLimit: null };
+  }
+  return { reason: null, useLimit };
 }
 
 /**

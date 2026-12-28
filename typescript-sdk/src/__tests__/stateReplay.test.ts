@@ -8,7 +8,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import { Space } from '../client.js';
-import { StateReplay, authorizeMessage } from '../replay.js';
+import { StateReplay, authorizeDataEntry, authorizeMessage } from '../replay.js';
 import { generateKeyPair, toSpaceId, toUserId, toToolId, encodeBase64 } from '../crypto.js';
 import { ChainError, NotFoundError, UnauthorizedWriteError } from '../exceptions.js';
 import { setData } from '../kvdata.js';
@@ -71,6 +71,23 @@ function spaceFor(server: FakeServer, keyPair: KeyPair, spaceId: string): Space 
 
 const uid = (kp: KeyPair) => toUserId(kp.publicKey);
 const tid = (kp: KeyPair) => toToolId(kp.publicKey);
+
+/** Register a tool whose creator is the admin and whose only right is profile writes. */
+async function registerM4Tool(
+  state: StateChain,
+  owner: KeyPair,
+  tool: KeyPair,
+  definition: Record<string, unknown> = {}
+): Promise<string> {
+  const toolId = tid(tool);
+  await state.setJson(
+    `auth/tools/${toolId}`,
+    { enabled: true, tool_id: toolId, ...definition },
+    owner
+  );
+  await state.setJson(`auth/tools/${toolId}/rights/profiles`, PROFILES_WRITE, owner);
+  return toolId;
+}
 
 describe('state replay', () => {
   describe('honest chains', () => {
@@ -494,6 +511,221 @@ describe('state replay', () => {
       // not a bypass for a tampered row presented under a verified hash.
       const tampered = { ...second, data: encodeBase64(new Uint8Array([8])) };
       expect(() => authorizeMessage(cloned, tampered)).toThrow(/complete verified state chain entry/);
+    });
+  });
+
+  describe('M4: tool expiry and STATE-visible use limits', () => {
+    it('enforces the limit incrementally at exactly N and rejects N+1', async () => {
+      const { owner, server, space } = await setup();
+      const tool = await generateKeyPair();
+      const toolId = await registerM4Tool(server.state, owner, tool, { use_limit: 2 });
+
+      await server.state.setJson('profiles/a', 1, tool, { asTool: true });
+      await space.syncState();
+      const second = await server.state.setJson('profiles/b', 2, tool, { asTool: true });
+      const accepted = await space.syncState();
+      expect(accepted.head).toBe(second.message_hash);
+      expect(accepted.toolStateWritePositions.get(toolId)).toHaveLength(2);
+
+      const overLimit = await server.state.setJson('profiles/c', 3, tool, { asTool: true });
+      await expect(space.syncState()).rejects.toThrow(/exceeded use limit/);
+      expect(accepted.head).toBe(second.message_hash);
+      expect(accepted.contains(overLimit.message_hash)).toBe(false);
+      expect(accepted.toolStateWritePositions.get(toolId)).toHaveLength(2);
+    });
+
+    it('rejects the first write when the limit is zero', async () => {
+      const { owner, server, space } = await setup();
+      const tool = await generateKeyPair();
+      const toolId = await registerM4Tool(server.state, owner, tool, { use_limit: 0 });
+      const registered = await space.syncState();
+
+      await server.state.setJson('profiles/a', 1, tool, { asTool: true });
+      await expect(space.syncState()).rejects.toThrow(/exceeded use limit \(0\)/);
+      expect(registered.toolStateWritePositions.get(toolId)).toBeUndefined();
+    });
+
+    it.each([
+      ['missing', {}],
+      ['null', { use_limit: null, expires_at: null }],
+    ])('treats %s limit and expiry fields as unrestricted and uncounted', async (_label, definition) => {
+      const { owner, server, space } = await setup();
+      const tool = await generateKeyPair();
+      const toolId = await registerM4Tool(server.state, owner, tool, definition);
+
+      await server.state.setJson('profiles/a', 1, tool, { asTool: true });
+      await space.syncState();
+      await server.state.setJson('profiles/b', 2, tool, { asTool: true });
+      const replay = await space.syncState();
+      expect(replay.toolStateWritePositions.get(toolId) ?? []).toHaveLength(0);
+    });
+
+    it('counts deletes as uses', async () => {
+      const { owner, server, space } = await setup();
+      const tool = await generateKeyPair();
+      const toolId = await registerM4Tool(server.state, owner, tool, { use_limit: 1 });
+
+      await server.state.add('profiles/a', '', tool, { asTool: true });
+      const accepted = await space.syncState();
+      expect(accepted.toolStateWritePositions.get(toolId)).toHaveLength(1);
+      await server.state.setJson('profiles/b', 2, tool, { asTool: true });
+      await expect(space.syncState()).rejects.toThrow(/exceeded use limit/);
+    });
+
+    it('preserves usage across tool deletion and recreation', async () => {
+      const { owner, server, space } = await setup();
+      const tool = await generateKeyPair();
+      const toolId = await registerM4Tool(server.state, owner, tool, { use_limit: 1 });
+      await server.state.setJson('profiles/a', 1, tool, { asTool: true });
+      await space.syncState();
+
+      await server.state.add(`auth/tools/${toolId}`, '', owner);
+      await registerM4Tool(server.state, owner, tool, { use_limit: 1 });
+      await server.state.setJson('profiles/b', 2, tool, { asTool: true });
+      await expect(space.syncState()).rejects.toThrow(/exceeded use limit/);
+    });
+
+    it('accepts expiry equality and rejects expiry plus one using the event timestamp', async () => {
+      const { owner, server, space } = await setup();
+      const tool = await generateKeyPair();
+      await registerM4Tool(server.state, owner, tool, { expires_at: 102 });
+
+      const atBoundary = await server.state.setJson('profiles/at-boundary', 1, tool, { asTool: true });
+      expect(atBoundary.server_timestamp).toBe(102);
+      await space.syncState();
+      const expired = await server.state.setJson('profiles/expired', 2, tool, { asTool: true });
+      expect(expired.server_timestamp).toBe(103);
+      await expect(space.syncState()).rejects.toThrow(/expired/);
+    });
+
+    // JSON.stringify maps NaN/Infinity to null (which is unrestricted), so these
+    // cases use representable malformed values and huge/unsafe finite numbers.
+    const malformedDefinitions: Array<[
+      label: string,
+      field: 'use_limit' | 'expires_at',
+      value: unknown,
+    ]> = [
+      ['negative use_limit', 'use_limit', -1],
+      ['fractional use_limit', 'use_limit', 1.5],
+      ['string use_limit', 'use_limit', '2'],
+      ['boolean use_limit', 'use_limit', true],
+      ['array use_limit', 'use_limit', []],
+      ['object use_limit', 'use_limit', {}],
+      ['unsafe use_limit', 'use_limit', 2 ** 53],
+      ['huge use_limit', 'use_limit', 1e100],
+      ['string expires_at', 'expires_at', 'soon'],
+      ['boolean expires_at', 'expires_at', true],
+      ['array expires_at', 'expires_at', []],
+      ['object expires_at', 'expires_at', {}],
+      ['unsafe expires_at', 'expires_at', 2 ** 53],
+      ['huge expires_at', 'expires_at', 1e100],
+      ['huge negative expires_at', 'expires_at', -1e100],
+    ];
+
+    it.each(malformedDefinitions)('fails closed for %s', async (_label, field, value) => {
+      const { owner, server, space } = await setup();
+      const tool = await generateKeyPair();
+      const toolId = await registerM4Tool(server.state, owner, tool, { [field]: value });
+      const registered = await space.syncState(); // The admin's registration is valid.
+
+      await server.state.setJson('profiles/x', 1, tool, { asTool: true });
+      await expect(space.syncState()).rejects.toThrow(/invalid tool definition/);
+      expect(registered.toolStateWritePositions.get(toolId)).toBeUndefined();
+    });
+
+    it('reconstructs usage from the cache after a restart', async () => {
+      const { owner, spaceId, server } = await setup();
+      const tool = await generateKeyPair();
+      await registerM4Tool(server.state, owner, tool, { use_limit: 1 });
+      const first = await server.state.setJson('profiles/a', 1, tool, { asTool: true });
+      const localStore = new InMemoryMessageStore();
+      const cachedSpace = () => new Space({
+        spaceId,
+        keyPair: owner,
+        symmetricRoot: new Uint8Array(32).fill(1),
+        baseUrl: BASE_URL,
+        fetch: server.fetch,
+        localStore,
+      });
+      await cachedSpace().syncState();
+
+      const overLimit = await server.state.setJson('profiles/b', 2, tool, { asTool: true });
+      const fresh = cachedSpace();
+      await expect(fresh.syncState()).rejects.toThrow(/exceeded use limit/);
+      expect((await localStore.getHead(spaceId, 'state'))?.message_hash).toBe(first.message_hash);
+      expect(await localStore.getMessage(spaceId, 'state', overLimit.message_hash)).toBeNull();
+    });
+
+    it('isolates cloned usage, including rejected candidates', async () => {
+      const { owner, spaceId } = await setup();
+      const tool = await generateKeyPair();
+      const state = new StateChain(spaceId);
+      const toolId = await registerM4Tool(state, owner, tool, { use_limit: 1 });
+      await state.setJson('profiles/a', 1, tool, { asTool: true });
+      const replay = new StateReplay(spaceId);
+      for (const msg of state.messages) await replay.apply(msg);
+      const candidate = replay.clone();
+
+      expect(candidate.toolStateWritePositions).not.toBe(replay.toolStateWritePositions);
+      expect(candidate.toolStateWritePositions.get(toolId)).not.toBe(replay.toolStateWritePositions.get(toolId));
+      const head = replay.head!;
+      const ts = replay.headTimestamp! + 1;
+      const overLimit = await makeSignedMessage(
+        spaceId, 'state', 'profiles/over', head, '2', tool,
+        { serverTimestamp: ts, asTool: true, stateHead: head }
+      );
+      await expect(candidate.apply(overLimit)).rejects.toThrow(/exceeded use limit/);
+      expect(candidate.head).toBe(head);
+      expect(candidate.contains(overLimit.message_hash)).toBe(false);
+      expect(candidate.toolStateWritePositions.get(toolId)).toHaveLength(1);
+      expect(replay.toolStateWritePositions.get(toolId)).toHaveLength(1);
+
+      const raised = await makeSignedMessage(
+        spaceId, 'state', `auth/tools/${toolId}`, head,
+        JSON.stringify({ enabled: true, tool_id: toolId, use_limit: 2 }), owner,
+        { serverTimestamp: ts, stateHead: head }
+      );
+      await candidate.apply(raised);
+      const accepted = await makeSignedMessage(
+        spaceId, 'state', 'profiles/accepted', raised.message_hash, '2', tool,
+        { serverTimestamp: ts + 1, asTool: true, stateHead: raised.message_hash }
+      );
+      await candidate.apply(accepted);
+      expect(candidate.toolStateWritePositions.get(toolId)).toHaveLength(2);
+      expect(replay.toolStateWritePositions.get(toolId)).toHaveLength(1);
+      expect(replay.head).toBe(head);
+    });
+
+    it('does not consume STATE usage during repeated off-state authorization', async () => {
+      const { owner, spaceId } = await setup();
+      const tool = await generateKeyPair();
+      const state = new StateChain(spaceId);
+      const toolId = await registerM4Tool(state, owner, tool, { use_limit: 1 });
+      await state.setJson(`auth/tools/${toolId}/rights/chat`, CHAT_WRITE, owner);
+      await state.setJson(`auth/tools/${toolId}/rights/data`, DATA_WRITE, owner);
+      const replay = new StateReplay(spaceId);
+      for (const msg of state.messages) await replay.apply(msg);
+      const head = replay.head!;
+      const chat = await makeSignedMessage(
+        spaceId, 'chat', 'chat.text', null, 'hi', tool,
+        { serverTimestamp: 500, asTool: true, stateHead: head }
+      );
+
+      authorizeMessage(replay, chat);
+      authorizeMessage(replay, chat);
+      authorizeDataEntry(replay, 'notes/a', toolId, 500, head);
+      authorizeDataEntry(replay, 'notes/a', toolId, 500, head);
+      expect(replay.toolStateWritePositions.get(toolId) ?? []).toEqual([]);
+
+      const stateWrite = await makeSignedMessage(
+        spaceId, 'state', 'profiles/a', head, '1', tool,
+        { serverTimestamp: 501, asTool: true, stateHead: head }
+      );
+      await replay.apply(stateWrite);
+      expect(replay.toolStateWritePositions.get(toolId)).toHaveLength(1);
+      authorizeMessage(replay, chat);
+      authorizeDataEntry(replay, 'notes/a', toolId, 500, head);
+      expect(replay.toolStateWritePositions.get(toolId)).toHaveLength(1);
     });
   });
 

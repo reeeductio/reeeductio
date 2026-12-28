@@ -24,7 +24,7 @@ import { InMemoryMessageStore } from '../local_store.js';
 import type { ChainHead } from '../local_store.js';
 import { computeDataSignature } from '../kvdata.js';
 import { verifyMessage } from '../messages.js';
-import type { Message } from '../types.js';
+import type { InvitationOptions, Message } from '../types.js';
 import * as topicCache from '../topic_cache.js';
 import { makeSignedMessage, StateChain } from './messageFixtures.js';
 
@@ -484,6 +484,59 @@ describe('Space', () => {
     });
   });
 
+  describe('createTool limits', () => {
+    it('writes useLimit and expiresAt into the tool definition', async () => {
+      const keyPair = await generateKeyPair();
+      const space = new Space({
+        spaceId: toSpaceId(keyPair.publicKey),
+        keyPair,
+        symmetricRoot: new Uint8Array(32).fill(42),
+        baseUrl: 'https://api.example.com',
+        fetch: mockFetch,
+      });
+      const setStateSpy = vi.spyOn(space, 'setPlaintextState').mockResolvedValue({
+        message_hash: 'hash',
+        server_timestamp: 1,
+      });
+
+      const { tool } = await space.createTool('limited', { useLimit: 2, expiresAt: 1_800_000_000_000 });
+
+      expect(tool).toMatchObject({ use_limit: 2, expires_at: 1_800_000_000_000 });
+      expect(setStateSpy).toHaveBeenCalledTimes(1);
+      expect(setStateSpy.mock.calls[0][0]).toBe(`auth/tools/${tool.tool_id}`);
+      expect(JSON.parse(new TextDecoder().decode(setStateSpy.mock.calls[0][1]))).toEqual(tool);
+    });
+
+    it.each([
+      ['negative useLimit', { useLimit: -1 }],
+      ['fractional useLimit', { useLimit: 1.5 }],
+      ['unsafe useLimit', { useLimit: 2 ** 53 }],
+      ['NaN expiresAt', { expiresAt: Number.NaN }],
+      ['positive-infinite expiresAt', { expiresAt: Number.POSITIVE_INFINITY }],
+      ['negative-infinite expiresAt', { expiresAt: Number.NEGATIVE_INFINITY }],
+      ['unsafe expiresAt', { expiresAt: 2 ** 53 }],
+    ] as Array<[string, { useLimit?: number; expiresAt?: number }]>)(
+      'rejects %s before writing',
+      async (_label, options) => {
+        const keyPair = await generateKeyPair();
+        const space = new Space({
+          spaceId: toSpaceId(keyPair.publicKey),
+          keyPair,
+          symmetricRoot: new Uint8Array(32).fill(42),
+          baseUrl: 'https://api.example.com',
+          fetch: mockFetch,
+        });
+        const setStateSpy = vi.spyOn(space, 'setPlaintextState').mockResolvedValue({
+          message_hash: 'hash',
+          server_timestamp: 1,
+        });
+
+        await expect(space.createTool('limited', options)).rejects.toThrow('must be');
+        expect(setStateSpy).not.toHaveBeenCalled();
+      }
+    );
+  });
+
   describe('createInvitation', () => {
     it('creates an invitation tool and grants the user capabilities', async () => {
       const keyPair = await generateKeyPair();
@@ -507,14 +560,23 @@ describe('Space', () => {
         .spyOn(space, 'grantCapabilityToTool')
         .mockResolvedValue({ message_hash: 'hash', server_timestamp: 1 } as never);
 
-      const result = await space.createInvitation('Invite for Alice');
+      const now = 1_700_000_000_000;
+      const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(now);
+      try {
+        const result = await space.createInvitation('Invite for Alice');
 
-      // Returns the keypair produced for the invitation tool
-      expect(result).toBe(inviteKeyPair);
+        // Returns the keypair produced for the invitation tool
+        expect(result).toBe(inviteKeyPair);
 
-      // Creates the tool with the given description
-      expect(createToolSpy).toHaveBeenCalledTimes(1);
-      expect(createToolSpy).toHaveBeenCalledWith('Invite for Alice');
+        // Creates a one-user invitation expiring exactly 24 hours later
+        expect(createToolSpy).toHaveBeenCalledTimes(1);
+        expect(createToolSpy).toHaveBeenCalledWith('Invite for Alice', {
+          useLimit: 2,
+          expiresAt: now + 24 * 60 * 60 * 1000,
+        });
+      } finally {
+        nowSpy.mockRestore();
+      }
 
       // Grants both capabilities with the exact ids and paths
       expect(grantSpy).toHaveBeenCalledTimes(2);
@@ -551,7 +613,54 @@ describe('Space', () => {
 
       await space.createInvitation();
 
-      expect(createToolSpy).toHaveBeenCalledWith('');
+      expect(createToolSpy).toHaveBeenCalledWith('', {
+        useLimit: 2,
+        expiresAt: expect.any(Number),
+      });
+    });
+
+    it('uses the requested user budget and absolute expiry', async () => {
+      const keyPair = await generateKeyPair();
+      const space = new Space({
+        spaceId: toSpaceId(keyPair.publicKey),
+        keyPair,
+        symmetricRoot: new Uint8Array(32).fill(42),
+        baseUrl: 'https://api.example.com',
+        fetch: mockFetch,
+      });
+      const inviteKeyPair = await generateKeyPair();
+      const createToolSpy = vi.spyOn(space, 'createTool').mockResolvedValue({
+        tool: { tool_id: toToolId(inviteKeyPair.publicKey), description: '', enabled: true },
+        keyPair: inviteKeyPair,
+      });
+      vi.spyOn(space, 'grantCapabilityToTool').mockResolvedValue({ message_hash: 'hash', server_timestamp: 1 } as never);
+
+      await space.createInvitation('', { maxUsers: 3, expiresAt: 1_800_000_000_000 });
+
+      expect(createToolSpy).toHaveBeenCalledWith('', { useLimit: 6, expiresAt: 1_800_000_000_000 });
+    });
+
+    it.each([
+      ['negative maxUsers', { maxUsers: -1 }],
+      ['fractional maxUsers', { maxUsers: 1.5 }],
+      ['maxUsers whose doubled budget is unsafe', { maxUsers: Number.MAX_SAFE_INTEGER }],
+      ['NaN expiresAt', { expiresAt: Number.NaN }],
+      ['positive-infinite expiresAt', { expiresAt: Number.POSITIVE_INFINITY }],
+      ['negative-infinite expiresAt', { expiresAt: Number.NEGATIVE_INFINITY }],
+      ['unsafe expiresAt', { expiresAt: 2 ** 53 }],
+    ] as Array<[string, InvitationOptions]>)('rejects %s before creating a tool', async (_label, options) => {
+      const keyPair = await generateKeyPair();
+      const space = new Space({
+        spaceId: toSpaceId(keyPair.publicKey),
+        keyPair,
+        symmetricRoot: new Uint8Array(32).fill(42),
+        baseUrl: 'https://api.example.com',
+        fetch: mockFetch,
+      });
+      const createToolSpy = vi.spyOn(space, 'createTool');
+
+      await expect(space.createInvitation('', options)).rejects.toThrow('must be');
+      expect(createToolSpy).not.toHaveBeenCalled();
     });
   });
 

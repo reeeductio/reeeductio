@@ -11,6 +11,14 @@ Each message is checked once, in order, and never re-checked. Order comes
 from the hash chain; server timestamps strictly increase along it, which the
 replay also requires.
 
+For tools, replay also enforces use_limit and expires_at at each STATE event.
+Only accepted STATE writes made while a use_limit is in force are visible to
+this usage count, matching the backend's limit-transition semantics. The backend
+also counts limited topic, data and blob writes, so this remains a lower-bound
+check, not full generic-tool verification. Expiry relies on honest server
+timestamps and does not protect against a compromised server. Off-state
+authorization neither consumes nor enforces this STATE-local usage budget.
+
 Fork detection: once a replay has seen a head, new messages must extend it.
 A server that drops or rewrites the end of the chain is caught by any client
 that saw the old end. A brand-new client can't tell.
@@ -21,7 +29,7 @@ from __future__ import annotations
 import bisect
 from dataclasses import dataclass, field
 
-from .authz import state_write_rejection
+from .authz import state_write_rejection, tool_state_write_policy
 from .exceptions import ChainError, UnauthorizedWriteError
 from .messages import validate_message_fields, validate_state_anchor, verify_message
 from .models import Message
@@ -63,6 +71,8 @@ class StateReplay:
     # path -> values in chain order (None for a delete), and their positions
     _history: dict[str, list[Message | None]] = field(default_factory=dict)
     _history_positions: dict[str, list[int]] = field(default_factory=dict)
+    # Accepted STATE positions per tool sender while a use_limit was in force.
+    _tool_state_write_positions: dict[str, list[int]] = field(default_factory=dict)
 
     def copy(self) -> StateReplay:
         """Copy every mutable container, sharing only immutable verified messages.
@@ -78,6 +88,9 @@ class StateReplay:
             _history={path: values.copy() for path, values in self._history.items()},
             _history_positions={
                 path: positions.copy() for path, positions in self._history_positions.items()
+            },
+            _tool_state_write_positions={
+                tool: positions.copy() for tool, positions in self._tool_state_write_positions.items()
             },
         )
 
@@ -109,7 +122,12 @@ class StateReplay:
             )
         if self.messages and msg.server_timestamp <= self.messages[-1].server_timestamp:
             raise ChainError(f"State message {msg.message_hash} has a timestamp that doesn't increase")
-        reason = state_write_rejection(self.view(), self.space_id, msg)
+        view = self.view()
+        reason = state_write_rejection(view, self.space_id, msg)
+        use_limit = None
+        if reason is None:
+            prior_writes = len(self._tool_state_write_positions.get(msg.sender, ()))
+            reason, use_limit = tool_state_write_policy(view, msg, prior_writes)
         if reason is not None:
             raise UnauthorizedWriteError(f"State message {msg.message_hash} wasn't allowed: {reason}")
 
@@ -119,6 +137,8 @@ class StateReplay:
         # verify_message has checked that data is a string; empty data is a delete
         self._history.setdefault(msg.type, []).append(None if msg.data == "" else msg)
         self._history_positions.setdefault(msg.type, []).append(position)
+        if use_limit is not None:
+            self._tool_state_write_positions.setdefault(msg.sender, []).append(position)
 
     def contains(self, message_hash: str) -> bool:
         return message_hash in self._index

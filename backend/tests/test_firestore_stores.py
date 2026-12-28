@@ -520,6 +520,7 @@ def firestore_space(firestore_emulator, unique_admin_keypair):
     "test_h9_recreating_a_tool_keeps_its_count",
     "test_h9_data_writes_are_counted",
     "test_h9_concurrent_tool_data_writes_never_exceed_limit",
+    "test_m4c_current_expiry_and_exhausted_limit_on_any_store",
     "test_l15_capability_grant_counts_the_grantors_roles",
     "test_l15_tool_grant_counts_the_creators_roles",
     "test_m9_invitation_cannot_re_admit_a_disabled_user",

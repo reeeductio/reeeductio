@@ -1,0 +1,108 @@
+{
+  "description": "Shared M4 tool-usage transitions. The backend counts a write only while the tool registration in force has a non-null use_limit; both SDK replays must make the same decision and derive the same limited-STATE-write count. Run by backend/tests/test_m4_shared_scenarios.py, python-sdk/tests/test_m4_shared_scenarios.py and typescript-sdk/src/__tests__/m4SharedScenarios.test.ts.",
+  "format": {
+    "principals": "name -> 'user' | 'tool'. 'owner' (the space admin) always exists. '<name>' in a string is replaced by that principal's id.",
+    "steps": {
+      "tool": "'by' registers tool 'name' with 'definition' merged into {tool_id, enabled: true}, then writes its 'rights'. Every setup write must be accepted.",
+      "state": "'by' writes JSON 'value' at state 'path'; 'expect' is 'accept' or 'reject'. Rejected writes are not appended and consume no use.",
+      "count": "The backend's operational use_count (missing means zero) and each client replay's limited-STATE-write count for 'who' must equal 'expect'."
+    }
+  },
+  "scenarios": [
+    {
+      "name": "unlimited_then_limit_added",
+      "description": "Writes made before a limit is added do not consume the new budget. This is the honest-server failure that previously made every client reject a valid chain.",
+      "principals": {
+        "t": "tool"
+      },
+      "steps": [
+        {
+          "do": "tool",
+          "name": "t",
+          "by": "owner",
+          "definition": {},
+          "rights": {
+            "profiles": {
+              "op": "write",
+              "path": "state/profiles/{...}"
+            }
+          }
+        },
+        { "do": "count", "who": "t", "expect": 0 },
+        { "do": "state", "by": "t", "path": "profiles/a", "value": { "v": 1 }, "expect": "accept" },
+        { "do": "state", "by": "t", "path": "profiles/b", "value": { "v": 2 }, "expect": "accept" },
+        { "do": "state", "by": "t", "path": "profiles/c", "value": { "v": 3 }, "expect": "accept" },
+        { "do": "count", "who": "t", "expect": 0 },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/tools/<t>",
+          "value": { "tool_id": "<t>", "enabled": true, "use_limit": 2 },
+          "expect": "accept"
+        },
+        { "do": "count", "who": "t", "expect": 0 },
+        { "do": "state", "by": "t", "path": "profiles/d", "value": { "v": 4 }, "expect": "accept" },
+        { "do": "count", "who": "t", "expect": 1 },
+        { "do": "state", "by": "t", "path": "profiles/e", "value": { "v": 5 }, "expect": "accept" },
+        { "do": "count", "who": "t", "expect": 2 },
+        { "do": "state", "by": "t", "path": "profiles/f", "value": { "v": 6 }, "expect": "reject" },
+        { "do": "count", "who": "t", "expect": 2 }
+      ]
+    },
+    {
+      "name": "limit_removed_and_readded",
+      "description": "Removing a limit suspends counting without erasing earlier limited writes. Re-adding it resumes from the preserved count; raising it permits exactly the newly available writes.",
+      "principals": {
+        "t": "tool"
+      },
+      "steps": [
+        {
+          "do": "tool",
+          "name": "t",
+          "by": "owner",
+          "definition": { "use_limit": 2 },
+          "rights": {
+            "profiles": {
+              "op": "write",
+              "path": "state/profiles/{...}"
+            }
+          }
+        },
+        { "do": "state", "by": "t", "path": "profiles/a", "value": { "v": 1 }, "expect": "accept" },
+        { "do": "count", "who": "t", "expect": 1 },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/tools/<t>",
+          "value": { "tool_id": "<t>", "enabled": true },
+          "expect": "accept"
+        },
+        { "do": "state", "by": "t", "path": "profiles/b", "value": { "v": 2 }, "expect": "accept" },
+        { "do": "state", "by": "t", "path": "profiles/c", "value": { "v": 3 }, "expect": "accept" },
+        { "do": "count", "who": "t", "expect": 1 },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/tools/<t>",
+          "value": { "tool_id": "<t>", "enabled": true, "use_limit": 2 },
+          "expect": "accept"
+        },
+        { "do": "state", "by": "t", "path": "profiles/d", "value": { "v": 4 }, "expect": "accept" },
+        { "do": "count", "who": "t", "expect": 2 },
+        { "do": "state", "by": "t", "path": "profiles/e", "value": { "v": 5 }, "expect": "reject" },
+        { "do": "count", "who": "t", "expect": 2 },
+        {
+          "do": "state",
+          "by": "owner",
+          "path": "auth/tools/<t>",
+          "value": { "tool_id": "<t>", "enabled": true, "use_limit": 3 },
+          "expect": "accept"
+        },
+        { "do": "state", "by": "t", "path": "profiles/f", "value": { "v": 6 }, "expect": "accept" },
+        { "do": "count", "who": "t", "expect": 3 },
+        { "do": "state", "by": "t", "path": "profiles/g", "value": { "v": 7 }, "expect": "reject" },
+        { "do": "count", "who": "t", "expect": 3 }
+      ]
+    }
+  ]
+}

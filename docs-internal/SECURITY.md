@@ -82,7 +82,8 @@ Tools are like limited user accounts for use by bots or for providing special po
 - Tools are Ed25519 keypairs identified by `T_` prefix
 - Stored at `/state/auth/tools/{tool_id}`
 - Can only perform actions explicitly granted via capabilities
-- Optional `use_limit` restricts total number of state writes
+- Optional `use_limit` restricts the total number of successful writes
+- Optional `expires_at` blocks authentication, reads, writes, and streams after expiry
 - Tool usage is tracked separately from regular users
 
 ## Authorization
@@ -109,6 +110,8 @@ Roles provide reusable permission sets for users
 Where implemented, clock-based role, capability, tool and invitation `expires_at` checks are retained as a defense for an **honest server against malicious clients**, including backdated writes within the accepted clock-skew rules. They provide **no guarantee against a compromised or malicious server**. The server controls unsigned `server_timestamp` values and can replay old signed messages and state; a signed `state_head` identifies a chain position, not a trusted wall-clock time.
 
 This risk was explicitly accepted on 2026-12-26 and is decoupled from M2's signed-authorization work. Do not rely on `expires_at` as a compromised-server security boundary or describe signed state anchors as solving expiry. See [M2_DESIGN.md](M2_DESIGN.md#5-clock-based-expiry-is-decoupled-and-risk-accepted).
+
+SDK-created invitations default to one complete user/role pair (`use_limit=2`) and a 24-hour lifetime. `max_users=N` / `maxUsers=N` sets `2*N` total writes, not an exact user limit. The invitation private key is a bearer credential for fresh identities, not a person-level ban or mute control. Both SDKs verify tool limits and expiry for accepted STATE writes made while a limit is in force during replay; the backend remains authoritative for limited topic, data, and blob writes, which state replay cannot see. Previously issued presigned S3 URLs are not revoked by tool expiry.
 
 
 ## Authentication

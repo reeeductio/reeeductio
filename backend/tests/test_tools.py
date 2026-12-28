@@ -757,3 +757,72 @@ class TestToolUseLimiting:
         user_usage = unique_space.message_store.get_tool_usage(space_id, user_id)
         assert user_usage is None
 
+
+class TestToolCurrentExpiryDefinition:
+    """M4c parsing controls shared by current access and the write gate."""
+
+    SAFE_INTEGER_MAX = 9_007_199_254_740_991
+
+    @pytest.mark.parametrize("expiry_fields", [{}, {"expires_at": None}], ids=["missing", "null"])
+    def test_missing_or_null_expiry_means_no_expiry(
+        self, unique_space, unique_admin_keypair, tool_keypair, expiry_fields
+    ):
+        admin_token = authenticate_with_challenge(
+            unique_space, unique_admin_keypair["user_id"], unique_admin_keypair["private"]
+        )
+        tool_id = tool_keypair["id"]
+        set_space_state(
+            unique_space, f"auth/tools/{tool_id}",
+            {"enabled": True, "tool_id": tool_id, **expiry_fields},
+            admin_token, unique_admin_keypair,
+        )
+        set_space_state(
+            unique_space, "profiles/alice", {"name": "alice"},
+            admin_token, unique_admin_keypair,
+        )
+        tool_token = authenticate_with_challenge(unique_space, tool_id, tool_keypair["private"])
+
+        assert unique_space.check_current_access(tool_id)["tool_id"] == tool_id
+        assert unique_space.get_state("profiles/alice", tool_token)["type"] == "profiles/alice"
+        assert unique_space.refresh_jwt(tool_token)["token"]
+
+    @pytest.mark.parametrize("expires_at", [
+        -9_007_199_254_740_991,
+        0,
+        9_007_199_254_740_991,
+    ], ids=["minimum", "zero", "maximum"])
+    def test_expiry_accepts_the_common_safe_integer_domain(
+        self, unique_space, unique_admin_keypair, tool_keypair, expires_at
+    ):
+        admin_token = authenticate_with_challenge(
+            unique_space, unique_admin_keypair["user_id"], unique_admin_keypair["private"]
+        )
+        tool_id = tool_keypair["id"]
+        set_space_state(
+            unique_space, f"auth/tools/{tool_id}",
+            {"enabled": True, "tool_id": tool_id, "expires_at": expires_at},
+            admin_token, unique_admin_keypair,
+        )
+
+        # Equality is valid even for a negative timestamp; one ms later is expired.
+        assert unique_space.check_current_access(tool_id, now=expires_at)["expires_at"] == expires_at
+        with pytest.raises(ValueError, match="expired"):
+            unique_space.check_current_access(tool_id, now=expires_at + 1)
+
+    def test_maximum_safe_use_limit_remains_valid_for_writes(
+        self, unique_space, unique_admin_keypair, tool_keypair
+    ):
+        admin_token = authenticate_with_challenge(
+            unique_space, unique_admin_keypair["user_id"], unique_admin_keypair["private"]
+        )
+        tool_id = tool_keypair["id"]
+        set_space_state(
+            unique_space, f"auth/tools/{tool_id}",
+            {"enabled": True, "tool_id": tool_id, "use_limit": self.SAFE_INTEGER_MAX},
+            admin_token, unique_admin_keypair,
+        )
+        tool_token = authenticate_with_challenge(unique_space, tool_id, tool_keypair["private"])
+
+        assert unique_space._tool_write_gate(tool_id, int(time.time() * 1000)) == self.SAFE_INTEGER_MAX
+        assert unique_space.refresh_jwt(tool_token)["token"]
+

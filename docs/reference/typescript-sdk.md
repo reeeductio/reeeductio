@@ -301,12 +301,19 @@ Remove a user by disabling them (`"enabled": false`), not deleting the entry, so
 
 ### `createTool(description, options?) → Promise<ToolCreated>`
 
-Register a tool account (enabled). Returns a `ToolCreated` with the tool's `keyPair`.
+Register a tool account (enabled). Options include `useLimit`, `expiresAt` (absolute milliseconds), `capabilities`, and `prevHash`. An expired tool cannot authenticate, read, or write. Returns a `ToolCreated` with the tool's `keyPair`.
 
 ```typescript
-const { keyPair, tool } = await space.createTool('CI/CD poster');
+const { keyPair, tool } = await space.createTool('CI/CD poster', {
+  useLimit: 50,
+  expiresAt: Date.now() + 24 * 60 * 60 * 1000,
+});
 // Save keyPair.privateKey securely
 ```
+
+### `createInvitation(description?, options?) → Promise<KeyPair>`
+
+Create an invitation tool with capabilities to create users and assign the baseline `user` role. Options are `maxUsers` (default 1) and `expiresAt` (default 24 hours from creation). The tool receives `useLimit=2*maxUsers`: a total-write budget, not an exact user limit or a person-level ban mechanism.
 
 ### `removeTool(toolId, options?) → Promise<MessageCreated>`
 

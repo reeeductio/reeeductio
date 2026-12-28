@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import math
 import random
 import threading
 import time
@@ -42,6 +43,7 @@ from .exceptions import (
     NotFoundError,
     StateHeadConflictError,
     StreamError,
+    ValidationError,
 )
 from .messages import verify_message
 from .local_store import ChainHead, LocalMessageStore
@@ -75,6 +77,37 @@ _CHAIN_HEAD_FROM = 9999999999999
 
 # How many times an append is attempted before a conflict is raised.
 MAX_APPEND_ATTEMPTS: Final = 4
+
+_DEFAULT_INVITATION_TTL_MS: Final = 24 * 60 * 60 * 1000
+_MAX_SAFE_INTEGER: Final = 2**53 - 1
+
+
+def _valid_tool_limit(value: object) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 0 <= value <= _MAX_SAFE_INTEGER
+    )
+
+
+def _valid_tool_expiry(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and abs(value) <= _MAX_SAFE_INTEGER
+        and math.isfinite(value)
+    )
+
+
+def _invitation_limits(max_users: int, expires_at: int | float | None) -> tuple[int, int | float]:
+    """Validate invitation options and return its total-write limit and expiry."""
+    if not _valid_tool_limit(max_users) or max_users > _MAX_SAFE_INTEGER // 2:
+        raise ValidationError("max_users must be non-negative and small enough for 2 * max_users to be safe")
+    if expires_at is None:
+        expires_at = int(time.time() * 1000) + _DEFAULT_INVITATION_TTL_MS
+    if not _valid_tool_expiry(expires_at):
+        raise ValidationError("expires_at must be a finite timestamp in milliseconds")
+    return 2 * max_users, expires_at
 
 _T = TypeVar("_T")
 
@@ -1340,16 +1373,31 @@ class Space:
             json.dumps(user_data),
         )
 
-    def create_tool(self, tool_id: str, description: str | None = None) -> MessageCreated:
+    def create_tool(
+        self,
+        tool_id: str,
+        description: str | None = None,
+        *,
+        use_limit: int | None = None,
+        expires_at: int | float | None = None,
+    ) -> MessageCreated:
         """
         Create a tool entry in the space, enabled.
 
         Tools are stored at auth/tools/{tool_id} with "enabled": true, and can
         have capabilities granted to them via grant_capability_to_tool().
+        Optional ``use_limit`` and ``expires_at`` are enforced by the backend
+        across every tool write type. Client replay independently checks only
+        STATE writes made while a limit is in force: its usage count is a
+        STATE-visible lower bound, and expiry is an honest-server defense, not
+        protection from a compromised server.
 
         Args:
             tool_id: Typed tool identifier (T_...)
             description: Optional description of the tool
+            use_limit: Optional backend maximum number of successful writes across
+                all write types
+            expires_at: Optional absolute expiry timestamp in milliseconds
 
         Returns:
             MessageCreated with message_hash and server_timestamp
@@ -1357,12 +1405,20 @@ class Space:
         Raises:
             ValidationError: If tool creation fails
         """
+        if use_limit is not None and not _valid_tool_limit(use_limit):
+            raise ValidationError("use_limit must be a non-negative safe integer")
+        if expires_at is not None and not _valid_tool_expiry(expires_at):
+            raise ValidationError("expires_at must be a finite timestamp in milliseconds")
         tool_data = {
             "tool_id": tool_id,
             "enabled": True,
         }
         if description:
             tool_data["description"] = description
+        if use_limit is not None:
+            tool_data["use_limit"] = use_limit
+        if expires_at is not None:
+            tool_data["expires_at"] = expires_at
 
         return self.set_plaintext_state(
             f"auth/tools/{tool_id}",
@@ -1533,15 +1589,27 @@ class Space:
             json.dumps(capability),
         )
 
-    def create_invitation(self, description: str | None = None) -> Ed25519KeyPair:
+    def create_invitation(
+        self,
+        description: str | None = None,
+        *,
+        max_users: int = 1,
+        expires_at: int | float | None = None,
+    ) -> Ed25519KeyPair:
         """
-        Create an invitation tool that can add a new user to the space.
+        Create an expiring invitation tool for adding users to the space.
 
         Generates a new keypair, creates a tool entry for it, and grants
-        the tool capabilities to create a user and assign them the "user" role.
+        the tool capabilities to create users and assign the "user" role.
+        ``use_limit`` is ``2 * max_users``: one write for each user entry and
+        one for each role grant. It is a total-write budget, not an exact user
+        count or a person-level ban mechanism. The default expiry is 24 hours
+        from creation; ``expires_at`` is an absolute milliseconds timestamp.
 
         Args:
             description: Optional description of the invitation
+            max_users: Number of complete user/role pairs the budget allows
+            expires_at: Optional absolute expiry timestamp in milliseconds
 
         Returns:
             Ed25519KeyPair for the invitation tool. The recipient will use this
@@ -1550,10 +1618,16 @@ class Space:
         Raises:
             ValidationError: If tool or capability creation fails
         """
+        use_limit, expires_at = _invitation_limits(max_users, expires_at)
         keypair = generate_keypair()
         tool_id = keypair.to_tool_id()
 
-        self.create_tool(tool_id, description=description)
+        self.create_tool(
+            tool_id,
+            description=description,
+            use_limit=use_limit,
+            expires_at=expires_at,
+        )
         self.grant_capability_to_tool(
             tool_id,
             "can_create_user",
@@ -3412,16 +3486,31 @@ class AsyncSpace:
             json.dumps(user_data),
         )
 
-    async def create_tool(self, tool_id: str, description: str | None = None) -> MessageCreated:
+    async def create_tool(
+        self,
+        tool_id: str,
+        description: str | None = None,
+        *,
+        use_limit: int | None = None,
+        expires_at: int | float | None = None,
+    ) -> MessageCreated:
         """
         Create a tool entry in the space, enabled.
 
         Tools are stored at auth/tools/{tool_id} with "enabled": true, and can
         have capabilities granted to them via grant_capability_to_tool().
+        Optional ``use_limit`` and ``expires_at`` are enforced by the backend
+        across every tool write type. Client replay independently checks only
+        STATE writes made while a limit is in force: its usage count is a
+        STATE-visible lower bound, and expiry is an honest-server defense, not
+        protection from a compromised server.
 
         Args:
             tool_id: Typed tool identifier (T_...)
             description: Optional description of the tool
+            use_limit: Optional backend maximum number of successful writes across
+                all write types
+            expires_at: Optional absolute expiry timestamp in milliseconds
 
         Returns:
             MessageCreated with message_hash and server_timestamp
@@ -3429,12 +3518,20 @@ class AsyncSpace:
         Raises:
             ValidationError: If tool creation fails
         """
+        if use_limit is not None and not _valid_tool_limit(use_limit):
+            raise ValidationError("use_limit must be a non-negative safe integer")
+        if expires_at is not None and not _valid_tool_expiry(expires_at):
+            raise ValidationError("expires_at must be a finite timestamp in milliseconds")
         tool_data = {
             "tool_id": tool_id,
             "enabled": True,
         }
         if description:
             tool_data["description"] = description
+        if use_limit is not None:
+            tool_data["use_limit"] = use_limit
+        if expires_at is not None:
+            tool_data["expires_at"] = expires_at
 
         return await self.set_plaintext_state(
             f"auth/tools/{tool_id}",
@@ -3605,15 +3702,27 @@ class AsyncSpace:
             json.dumps(capability),
         )
 
-    async def create_invitation(self, description: str | None = None) -> Ed25519KeyPair:
+    async def create_invitation(
+        self,
+        description: str | None = None,
+        *,
+        max_users: int = 1,
+        expires_at: int | float | None = None,
+    ) -> Ed25519KeyPair:
         """
-        Create an invitation tool that can add a new user to the space.
+        Create an expiring invitation tool for adding users to the space.
 
         Generates a new keypair, creates a tool entry for it, and grants
-        the tool capabilities to create a user and assign them the "user" role.
+        the tool capabilities to create users and assign the "user" role.
+        ``use_limit`` is ``2 * max_users``: one write for each user entry and
+        one for each role grant. It is a total-write budget, not an exact user
+        count or a person-level ban mechanism. The default expiry is 24 hours
+        from creation; ``expires_at`` is an absolute milliseconds timestamp.
 
         Args:
             description: Optional description of the invitation
+            max_users: Number of complete user/role pairs the budget allows
+            expires_at: Optional absolute expiry timestamp in milliseconds
 
         Returns:
             Ed25519KeyPair for the invitation tool. The recipient will use this
@@ -3622,10 +3731,16 @@ class AsyncSpace:
         Raises:
             ValidationError: If tool or capability creation fails
         """
+        use_limit, expires_at = _invitation_limits(max_users, expires_at)
         keypair = generate_keypair()
         tool_id = keypair.to_tool_id()
 
-        await self.create_tool(tool_id, description=description)
+        await self.create_tool(
+            tool_id,
+            description=description,
+            use_limit=use_limit,
+            expires_at=expires_at,
+        )
         await self.grant_capability_to_tool(
             tool_id,
             "can_create_user",

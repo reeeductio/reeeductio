@@ -12,8 +12,11 @@ anything these reject means the server misbehaved. Where the backend
 documents a rule it doesn't actually enforce, these follow what it enforces.
 
 Known gaps compared to the server:
-- Tool use limits (counted by the server across every kind of write) and
-  tool expires_at are enforced by the server only; not checked (M4).
+- Tool limits are checked only for STATE writes made while a limit is in force
+  during replay. The server also counts limited topic, data and blob writes, so
+  client use-limit enforcement is a STATE-visible lower bound, not full
+  generic-tool verification. Expiry uses server-supplied event timestamps and
+  is only an honest-server defense.
 - For data, the client can't see earlier versions of an entry, so it can't
   tell create from modify, or check must_be_owner on modify.
 """
@@ -201,6 +204,58 @@ def _valid_role_grant(grant: Any, user_id: str, role_id: str) -> bool:
 
 def _decode_json(msg: Message) -> Any:
     return json.loads(base64.b64decode(msg.data))
+
+
+_MAX_SAFE_INTEGER = 2**53 - 1
+
+
+def tool_state_write_policy(
+    view: StateView, msg: Message, prior_writes: int
+) -> tuple[str | None, int | None]:
+    """Return ``(rejection, use_limit_to_count)`` for a tool STATE write.
+
+    ``prior_writes`` counts accepted, limited STATE messages from this sender
+    earlier in the verified chain. As on the backend, writes made while the
+    registration has no ``use_limit`` are not counted; adding, removing, or
+    re-adding a limit therefore cannot make an honest history fail replay.
+    Rejected writes return a null count and must not be recorded. The backend
+    also counts topic, data and blob writes, which a state replay cannot see.
+    Expiry uses server-supplied event timestamps, so it is not protection
+    against a compromised server.
+    """
+    if not _is_tool(msg.sender):
+        return None, None
+    try:
+        tool = _decode_json(view.get(_registration_path(msg.sender)))
+    except Exception:
+        return f"invalid tool definition for {msg.sender}", None
+    if not isinstance(tool, dict):
+        return f"invalid tool definition for {msg.sender}", None
+
+    expires_at = tool.get("expires_at")
+    if expires_at is not None:
+        if (
+            isinstance(expires_at, bool)
+            or not isinstance(expires_at, (int, float))
+            or abs(expires_at) > _MAX_SAFE_INTEGER
+            or not math.isfinite(expires_at)
+        ):
+            return f"invalid tool definition for {msg.sender}: bad expires_at", None
+        if msg.server_timestamp > expires_at:
+            return f"tool {msg.sender} has expired", None
+
+    use_limit = tool.get("use_limit")
+    if use_limit is None:
+        return None, None
+    if (
+        isinstance(use_limit, bool)
+        or not isinstance(use_limit, int)
+        or not 0 <= use_limit <= _MAX_SAFE_INTEGER
+    ):
+        return f"invalid tool definition for {msg.sender}: bad use_limit", None
+    if prior_writes >= use_limit:
+        return f"tool {msg.sender} has exceeded use limit ({use_limit})", None
+    return None, use_limit
 
 
 def _load_caps(view: StateView, prefix: str) -> list[dict]:

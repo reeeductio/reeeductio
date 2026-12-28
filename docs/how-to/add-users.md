@@ -73,7 +73,7 @@ The `symmetric_root` is the shared secret that unlocks encryption for the space.
 
 ### Step 3 — Assign a role (optional but recommended)
 
-Without a role, a newly added user has no capabilities and can't read or write anything, or upload or download files (blobs need capabilities too; see [Blobs need capabilities](manage-permissions.md#blobs-need-capabilities)). Assign them a role:
+Without a role, a newly added user has no topic, data, or blob capabilities, so they can't read those resources or upload/download files (blobs need capabilities too; see [Blobs need capabilities](manage-permissions.md#blobs-need-capabilities)). Like every active member, they can still read the whole `state` topic. Assign them a role:
 
 === "Python"
 
@@ -98,6 +98,40 @@ Without a role, a newly added user has no capabilities and can't read or write a
     # Assign to user
     reeeductio-admin user assign-role U... --role member
     ```
+
+## Inviting with a link or QR code
+
+Instead of registering a user yourself, create an expiring invitation tool:
+
+=== "Python"
+
+    ```python
+    # Default: use_limit=2 and expiry 24 hours from creation
+    invite = space.create_invitation()
+
+    # Allow five complete user/role pairs, with a custom absolute expiry
+    invite = space.create_invitation(
+        max_users=5,
+        expires_at=1_800_000_000_000,  # milliseconds
+    )
+    ```
+
+=== "TypeScript"
+
+    ```typescript
+    // Default: useLimit=2 and expiry 24 hours from creation
+    const invite = await space.createInvitation();
+
+    // Allow five complete user/role pairs, with a custom absolute expiry
+    const invite = await space.createInvitation('For guests', {
+      maxUsers: 5,
+      expiresAt: 1_800_000_000_000,  // milliseconds
+    });
+    ```
+
+Share the invitation **private key** through the QR code or another secure channel. The recipient generates their own user keypair, authenticates with the invitation tool key, creates their user entry, and assigns the baseline `user` role.
+
+`max_users` / `maxUsers=N` sets a total budget of `2*N` writes, not an exact limit on user accounts: the holder can use the writes for role-less users or role grants instead. Active role-less users can still read `state`. The invitation key is a bearer credential, so don't share it with someone who must remain banned or muted; they could use it to create a fresh identity. Disabling the tool prevents further invitations but does not remove users already created.
 
 ## The new user connects
 

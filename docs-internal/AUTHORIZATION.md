@@ -94,9 +94,9 @@ This is parallel to user storage:
 * User capabilities: `auth/users/{user_public_key}/rights/{cap_id}`
 
 The key differences between tools and users are:
-1. **No ambient authority, apart from reading state** - Tools ONLY have the capabilities explicitly granted in `auth/tools/{id}/rights/`, and only as far as their creator also holds them. The one exception, shared with users, is reading state (see [What isn't capability-based](#what-isnt-capability-based)). They cannot read other topics' messages, access user data, upload or download blobs (which needs a capability for users too, see [Blobs need capabilities](#blobs-need-capabilities)), or perform any actions without explicit capabilities. However, tools CAN authenticate via challenge/verify to obtain JWT tokens for making API requests (e.g., security camera uploading photos).
+1. **No ambient authority, apart from reading state** - Tools ONLY have the capabilities explicitly granted in `auth/tools/{id}/rights/`, and only as far as their creator also holds them. The one exception, shared with users, is reading state (see [What isn't capability-based](#what-isnt-capability-based)). They cannot read other topics' messages, access user data, upload or download blobs (which needs a capability for users too, see [Blobs need capabilities](#blobs-need-capabilities)), or perform any actions without explicit capabilities. However, unexpired tools CAN authenticate via challenge/verify to obtain JWT tokens for making API requests (e.g., security camera uploading photos).
 2. **Use-count limiting** - Tools can have a `use_limit` field: the number of writes the tool may ever make (see [Tool use limits](#tool-use-limits))
-3. **Expiration** - Tools can have an `expires_at` timestamp (ms) after which the server refuses their writes
+3. **Expiration** - Tools can have an `expires_at` timestamp (ms) after which the server refuses their authentication, reads, writes, and streams
 
 ### Tool Permission Model
 
@@ -199,6 +199,10 @@ The tool itself doesn't need to hold what it grants. Without rule 2, a user with
 
 If the creator later loses those rights, or is disabled or removed, the invitation stops working. An invitation can never re-enable a disabled user: that is a `modify` (see [Active members](#active-members-enabled-disabled-removed)).
 
+SDK-created invitations default to `max_users=1` / `maxUsers=1`, `use_limit=2`, and an absolute expiry 24 hours after creation; both settings are overridable. `max_users=N` sets `use_limit=2*N`, one write for a user entry and one for a role grant. This is a **total-write budget**, not an exact user limit: the holder can divert writes to role-less users or role grants. Active role-less users can still read the whole `state` topic. Deleting a baseline role grant as a mute does not stop an invitation with remaining budget from re-creating that absent path; disabling a user's registration does prevent the invitation from re-enabling them.
+
+An invitation private key is a bearer credential for creating fresh identities. It is not a person-level ban or mute mechanism: don't share it with someone who must stay banned, and disable users already created separately. Disabling the invitation tool stops further use but does not cascade to users it already added.
+
 The rule is in one small place in each codebase: `invalid_tool_registration`, `tool_creator` and `_tool_permission` in `backend/authorization.py` (with the grant checks in `verify_capability_grant` / `verify_role_grant`); the same three in `python-sdk/reeeductio/authz.py`; `invalidToolRegistration`, `toolCreator` and `toolPermission` in `typescript-sdk/src/authz.ts`. The shared scenarios in `shared-test-fixtures/h6_tool_scenarios.json` are run by all three test suites.
 
 ### Tool use limits
@@ -208,10 +212,10 @@ A tool with `"use_limit": N` in its registration may make at most N successful w
 - **What counts:** every write by the tool: a message post on any topic (including state writes, so a grant or a member creation is one use), a data write or delete, and a blob upload. Reads and logins don't count. A write that is rejected, or fails, doesn't count.
 - **Atomicity:** the use is counted after the write has been authorized and just before it is committed, with one atomic "increment if below limit" step (a conditional `UPDATE` on SQL, a transaction on Firestore), and given back if the commit fails. Parallel requests, on any number of server instances, can't exceed the limit.
 - **The counter** is created (at 0) when the tool's registration is created by an authorized write, only if no counter exists. Nothing resets it: deleting and re-creating the tool keeps its count.
-- **Malformed limits fail closed:** a `use_limit` that isn't a non-negative integer, or an `expires_at` that isn't a number, stops the tool writing.
-- **Expiry:** once `expires_at` (ms) has passed, an honest server refuses all the tool's writes. Reads and logins by an expired tool aren't blocked yet (AUDIT_2026_11 M4). This is a defense against malicious clients, not a compromised-server guarantee; that risk is accepted (see [SECURITY.md](SECURITY.md#expiry-trust-boundary-accepted-risk)).
+- **Malformed limits fail closed:** a `use_limit` that isn't a non-negative safe integer stops the tool writing; an `expires_at` that isn't a finite number in the common safe-integer domain also fails current authentication, read, and stream access. Write-limit malformation or exhaustion does not block login or reads.
+- **Expiry:** once `expires_at` (ms) has passed, an honest server refuses the tool's new logins and refreshes, reads with existing JWTs, writes, new presigned-URL issuance, and WebSocket delivery; open sockets are closed on a due frame (frame checks are rate-limited to one per five seconds per socket), keep-alive, or broadcast. Expiry is checked independently of M9's enabled-only membership, and an exhausted `use_limit` does not block reads or logins. Previously issued presigned S3 URLs remain usable until their own expiry. This is a defense against malicious clients, not a compromised-server guarantee; that risk is accepted (see [SECURITY.md](SECURITY.md#expiry-trust-boundary-accepted-risk)).
 
-The count lives on the server (it's operational metadata, not state), so clients can't check it; see M4.
+The authoritative count lives on the server (it's operational metadata, not state). Both SDK replays independently count accepted **STATE** writes made while the registration has a non-null `use_limit`, and enforce the registration's current limit and expiry on those writes. Unlimited writes do not consume budget; adding, removing, or re-adding a limit preserves exactly the backend's earlier limited-write count. This detects excess limited state writes in a verified history and reconstructs the count after restart, but topic/data/blob writes are invisible to state replay, so generic all-write enforcement remains server-side only. Rejected writes and repeated read authorization don't consume the replay count.
 
 ### Blobs need capabilities
 

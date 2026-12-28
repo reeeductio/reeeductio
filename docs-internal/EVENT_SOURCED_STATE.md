@@ -65,10 +65,10 @@ Every in-process cache in the backend, and why it's safe:
 | "Index complete" markers | `FirestoreMessageStore._state_index_ready` | Yes: the marker is only ever set, never cleared. |
 | Registration trusted when written | `AuthorizationEngine._registration_cache`, keyed by registration message hash | Yes: depends only on history before that message. Whether the registration is still in force is read fresh each time. |
 | Signature verified | `AuthorizationEngine._verified_signatures`, keyed by `(space, hash, signature)` | Yes: immutable; the hash is recomputed on each use. |
-| Tool definitions (`use_limit`, `expires_at`, creator) | `Space`, `AuthorizationEngine` | Not cached: read from the index on each write. |
+| Tool definitions (`use_limit`, `expires_at`, creator) | `Space`, `AuthorizationEngine` | Not cached: read from the index on each write and current authentication/read/stream access check. |
 | Use counts | message store | Not cached: atomic in the database. |
-| Stream decisions | `Space._stream_decisions` | Yes: valid only for the state chain head read fresh at each broadcast, and only until a relevant role expiry. |
-| Open sockets | `Space.websockets` | Per instance by nature. A removal made elsewhere is caught at the next keep-alive or broadcast. (An instance only broadcasts messages posted through it.) |
+| Stream decisions | `Space._stream_decisions` | Yes: valid only for the state chain head read fresh at each broadcast, and only until a relevant role expiry. Tool expiry is checked before a cached decision is used. |
+| Open sockets | `Space.websockets` | Per instance by nature. A removal made elsewhere or tool expiry is caught at the next due frame (frame-triggered checks are rate-limited to one per five seconds per socket), keep-alive, or broadcast. (An instance only broadcasts messages posted through it.) |
 | Login challenges, OPAQUE pending logins/registrations | `Space` | Per instance: a login must finish on the instance that started it, or it fails (closed). Not auth state. |
 | OPAQUE server | `Space._opaque_server` | Yes: the setup entry is re-read on each use and the server rebuilt if it changed. |
 | Space objects and the admin-space registration check | `SpaceManager._spaces` | The Space objects hold only the caches above. Unless `auto_create_spaces` is enabled, a regular space's registration is re-read on every lookup and a deregistered space is evicted and closed (M10). The remote read is outside the manager's instance-wide lock, so it does not serialize unrelated spaces. |

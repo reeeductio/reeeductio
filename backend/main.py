@@ -903,7 +903,8 @@ async def post_message(
     except ValueError as e:
         error_msg = str(e)
         logger.warning(f"Message post failed: space={space_id}, topic={topic_id}, error={error_msg}")
-        if "permission" in error_msg.lower():
+        if "permission" in error_msg.lower() or "exceeded use limit" in error_msg.lower():
+            # Authenticated but forbidden writes include exhausted tool budgets.
             raise HTTPException(status_code=403, detail=error_msg)
         elif "conflict" in error_msg.lower():
             raise HTTPException(status_code=409, detail=error_msg)
@@ -957,6 +958,13 @@ async def upload_blob(
 
     if not user_id:
         raise HTTPException(status_code=401, detail="Invalid token: missing user ID")
+
+    # In particular, do not even generate a presigned URL for an expired or
+    # malformed-expiry tool. Direct uploads are checked here as well.
+    try:
+        space.check_current_access(user_id)
+    except ValueError as e:
+        raise HTTPException(status_code=403, detail=str(e))
 
     # Get max blob size from config
     max_blob_size = config.server.max_blob_size
@@ -1096,7 +1104,7 @@ async def authenticate_websocket(space_id: str, token: Optional[str]) -> dict:
     space = space_manager.get_space(space_id)
 
     try:
-        payload = space.verify_jwt(token)
+        payload = space.authenticate_current(token)
         return payload
     except ValueError as e:
         raise WebSocketDisconnect(code=1008, reason=str(e))
@@ -1114,7 +1122,8 @@ async def websocket_stream(
     Authentication: Provide JWT token via query parameter ?token=<jwt>
 
     The stream only carries messages on topics the member may read through
-    the REST API, and closes when the member is removed (AUDIT_2026_11 H7).
+    the REST API. It closes removed/disabled members and expired or
+    malformed-expiry tools with policy code 1008 (AUDIT_2026_11 H7, M4c).
     """
     # Authenticate the connection
     try:
@@ -1217,9 +1226,9 @@ async def admin_get_space_id(
     """
     admin_space = get_admin_space()
 
-    # Verify the JWT is valid for the admin space
+    # Verify the JWT and current tool access for the admin space.
     try:
-        admin_space.verify_jwt(credentials.credentials)
+        payload = admin_space.authenticate_current(credentials.credentials)
     except ValueError as e:
         raise HTTPException(status_code=401, detail=str(e))
 
@@ -1240,7 +1249,7 @@ async def admin_delete_blob(
     admin_space = get_admin_space()
 
     try:
-        payload = admin_space.verify_jwt(credentials.credentials)
+        payload = admin_space.authenticate_current(credentials.credentials)
     except ValueError as e:
         raise HTTPException(status_code=401, detail=str(e))
 

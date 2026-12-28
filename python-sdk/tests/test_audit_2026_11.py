@@ -8,6 +8,7 @@ from regression. Fixed findings run without expected-failure markers.
 import base64
 import dataclasses
 import json
+import time
 
 import httpx
 import pytest
@@ -18,7 +19,7 @@ from reeeductio.crypto import encrypt_aes_gcm
 from reeeductio.exceptions import BlobError
 from reeeductio.auth import AsyncAuthSession, AuthSession
 from reeeductio.crypto import generate_keypair
-from reeeductio.exceptions import ReeeductioError
+from reeeductio.exceptions import ReeeductioError, ValidationError
 from reeeductio.kvdata import _data_sig_input, verify_data_entry
 from reeeductio.local_store import LocalMessageStore
 from reeeductio.models import DataEntry
@@ -1223,3 +1224,95 @@ async def test_m9_remove_tool_disables_first_then_purges(owner, cls, purge):
     if purge:
         expected += [("sync",), ("set", f"auth/tools/{t}/rights/add", "")]
     assert rec.log == expected
+
+
+@both_classes
+async def test_m4_invitation_defaults_to_two_writes_and_24_hours(owner, cls):
+    space = make_space(FakeServer(), owner, cls=cls)
+    rec = _RecordingState(space, {})
+    before = int(time.time() * 1000)
+
+    invite = await call(space.create_invitation())
+
+    after = int(time.time() * 1000)
+    operation, path, tool = rec.log[0]
+    assert operation == "set"
+    assert path == f"auth/tools/{invite.to_tool_id()}"
+    assert tool["use_limit"] == 2
+    assert before + 86_400_000 <= tool["expires_at"] <= after + 86_400_000
+
+
+@both_classes
+async def test_m4_invitation_accepts_a_user_budget_and_absolute_expiry(owner, cls):
+    space = make_space(FakeServer(), owner, cls=cls)
+    rec = _RecordingState(space, {})
+
+    await call(space.create_invitation(max_users=3, expires_at=1_800_000_000_000))
+
+    assert rec.log[0][2]["use_limit"] == 6
+    assert rec.log[0][2]["expires_at"] == 1_800_000_000_000
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_users": -1},
+        {"max_users": 1.5},
+        {"max_users": True},
+        {"max_users": 2**52},
+        {"max_users": 2**53},
+        {"expires_at": float("nan")},
+        {"expires_at": float("inf")},
+        {"expires_at": True},
+        {"expires_at": "tomorrow"},
+    ],
+)
+@both_classes
+async def test_m4_invitation_rejects_invalid_options_before_writing(owner, cls, kwargs):
+    space = make_space(FakeServer(), owner, cls=cls)
+    rec = _RecordingState(space, {})
+
+    with pytest.raises(ValidationError):
+        await call(space.create_invitation(**kwargs))
+    assert rec.log == []
+
+
+@both_classes
+async def test_m4_create_tool_preserves_zero_limit_and_absolute_expiry(owner, cls):
+    space = make_space(FakeServer(), owner, cls=cls)
+    rec = _RecordingState(space, {})
+    tool_id = generate_keypair().to_tool_id()
+
+    await call(space.create_tool(tool_id, use_limit=0, expires_at=1_800_000_000_000))
+
+    assert rec.log == [
+        (
+            "set",
+            f"auth/tools/{tool_id}",
+            {
+                "tool_id": tool_id,
+                "enabled": True,
+                "use_limit": 0,
+                "expires_at": 1_800_000_000_000,
+            },
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"use_limit": -1},
+        {"use_limit": True},
+        {"expires_at": float("nan")},
+        {"expires_at": 10**1000},
+    ],
+)
+@both_classes
+async def test_m4_create_tool_rejects_invalid_options_before_writing(owner, cls, kwargs):
+    space = make_space(FakeServer(), owner, cls=cls)
+    rec = _RecordingState(space, {})
+
+    with pytest.raises(ValidationError):
+        await call(space.create_tool(generate_keypair().to_tool_id(), **kwargs))
+    assert rec.log == []

@@ -11,6 +11,7 @@ message handling, and WebSocket connections. It's designed to be:
 import asyncio
 import time
 import base64
+import math
 from typing import Optional, List, Dict, Any, Set, Tuple
 from fastapi import WebSocket
 import json
@@ -43,6 +44,13 @@ from opaque_snake import (
     AuthenticationError,
     SerializationError,
 )
+
+
+# JavaScript's Number.MAX_SAFE_INTEGER: the common cross-SDK timestamp domain.
+_SAFE_INTEGER_MAX = 9_007_199_254_740_991
+# Bound frame-triggered current-access store reads per socket. Keep-alives and
+# broadcasts still force a check, so this never postpones expiry indefinitely.
+_WEBSOCKET_CURRENT_CHECK_INTERVAL_MS = 5_000
 
 
 class Space:
@@ -106,6 +114,8 @@ class Space:
 
         # WebSocket connections for this space: socket -> member it's for
         self.websockets: Dict[WebSocket, str] = {}
+        # Last current-access check per socket, used only to rate-limit frames.
+        self._websocket_current_checked_at: Dict[WebSocket, int] = {}
         # Cached stream decisions, valid only for one state chain head (any
         # state write, on any instance, moves the head and clears them):
         # (member_id, topic_id) -> (allowed, valid_until_ms or None). See
@@ -185,7 +195,8 @@ class Space:
             True if verification succeeds
 
         Raises:
-            ValueError: If challenge not found, expired, or signature invalid
+            ValueError: If challenge not found, expired, signature invalid,
+                membership is inactive, or tool expiry is invalid/currently past
         """
         challenge_key = member_id
 
@@ -223,9 +234,11 @@ class Space:
         if not signatures.verify(signing_input, signature_bytes, user_pubkey_bytes):
             raise ValueError("Invalid signature")
 
-        # Only an active member may log in (registered and enabled, M9)
+        # Only a current member may log in. Membership itself remains
+        # enabled-only (M9); tool expiry is a separate current-access check.
         if not self.is_active_member(member_id):
             raise ValueError("Not a member of this space")
+        self.check_current_access(member_id)
 
         # Clean up challenge
         del self.challenges[challenge_key]
@@ -308,8 +321,8 @@ class Space:
             Dictionary with new token and expires_at (in milliseconds)
 
         Raises:
-            ValueError: If token is invalid, expired, for wrong space, or the
-                member is no longer active
+            ValueError: If token is invalid, expired, for wrong space, the
+                member is no longer active, or the tool is expired/malformed
         """
         # Verify the current token and re-check membership: disabling or
         # removing a member must invalidate their otherwise unexpired JWT for
@@ -318,6 +331,7 @@ class Space:
         member_id = payload.get("id")
         if not isinstance(member_id, str) or not self.is_active_member(member_id):
             raise ValueError("Not a member of this space")
+        self.check_current_access(member_id)
 
         return self.create_jwt(member_id)
 
@@ -338,6 +352,24 @@ class Space:
             ValueError: If token is invalid, expired, or for wrong space
         """
         return self.verify_jwt(token)
+
+    def authenticate_current(self, token: str, *, membership_first: bool = False) -> dict:
+        """Authenticate a read/current-access endpoint and check tool expiry.
+
+        Users are unchanged; tools must be active and unexpired. State reads use
+        ``membership_first=True`` to preserve their established error ordering.
+        M2 write paths must keep using :meth:`authenticate_request` so their
+        initial state-head read and subsequent write gate retain the required
+        ordering.
+        """
+        member = self.authenticate_request(token)
+        member_id = member.get("id")
+        if membership_first and (
+            not isinstance(member_id, str) or not self.is_active_member(member_id)
+        ):
+            raise ValueError("Not a member of this space")
+        self.check_current_access(member_id)
+        return member
 
     #region State
     # ========================================================================
@@ -365,9 +397,8 @@ class Space:
         except PathValidationError as e:
             raise ValueError(f"Invalid path: {e}")
 
-        # Authenticate the member of the space
-        # (member might be a user or a tool)
-        member = self.authenticate_request(token)
+        # Authenticate the member and current tool access (user or tool).
+        member = self.authenticate_current(token, membership_first=True)
 
         # Any active member may read state (see _check_state_read)
         self._check_state_read(member)
@@ -730,7 +761,7 @@ class Space:
         validate_topic_id(topic_id)
 
         # Authenticate
-        user = self.authenticate_request(token)
+        user = self.authenticate_current(token, membership_first=topic_id == "state")
 
         self._check_topic_read(user, topic_id)
 
@@ -745,14 +776,15 @@ class Space:
 
     def _check_state_read(self, member: Dict[str, Any]) -> None:
         """
-        Reading state is the one ambient right: every active member, user or
-        tool, may read the whole state topic, a state message by hash, and
-        any state path, with no capability.
+        Reading state is the one ambient right: every current member, user or
+        unexpired tool, may read the whole state topic, a state message by
+        hash, and any state path, with no capability.
 
         It's ambient because nothing works without it: writing state needs
         the chain head, and checking any message needs the members, roles
-        and rights in state. It isn't world-readable: a disabled or removed
-        member's unexpired JWT is refused.
+        and rights in state. Callers use :meth:`authenticate_current`, which
+        refuses expired/malformed-expiry tools; this check refuses disabled
+        or removed members. Membership itself remains enabled-only (M9).
         """
         member_id = member.get("id")
         if not isinstance(member_id, str) or not self.is_active_member(member_id):
@@ -762,8 +794,9 @@ class Space:
         """Reading a topic: state is ambient (above); every other topic needs a read capability."""
         if topic_id == "state":
             self._check_state_read(member)
-        elif not self.check_permission(member["id"], "read", f"topics/{topic_id}/messages/"):
-            raise ValueError("No read permission for topic")
+        else:
+            if not self.check_permission(member["id"], "read", f"topics/{topic_id}/messages/"):
+                raise ValueError("No read permission for topic")
 
     def get_message_by_hash(self, topic_id: str, message_hash: str, token: str) -> Dict[str, Any]:
         """
@@ -783,8 +816,8 @@ class Space:
         validate_topic_id(topic_id)
         validate_message_hash(message_hash)
 
-        # Authenticate
-        user = self.authenticate_request(token)
+        # Authenticate and check current tool access.
+        user = self.authenticate_current(token, membership_first=topic_id == "state")
 
         # Check read permission for the topic (before DB query for better security)
         self._check_topic_read(user, topic_id)
@@ -836,8 +869,8 @@ class Space:
         """
         path = self._validate_data_path(path)
 
-        # Authenticate
-        member = self.authenticate_request(token)
+        # Authenticate the JWT and current tool access.
+        member = self.authenticate_current(token)
 
         # Check read permission for the exact requested data path (before DB query)
         if not self.check_permission(member["id"], "read", f"data/{path}"):
@@ -1038,8 +1071,9 @@ class Space:
         owner, or registered with "enabled": true by a signer who was active
         at the time (AuthorizationEngine.is_active_member, AUDIT_2026_11 M9).
 
-        The one membership check: login, writes, blobs and the WebSocket
-        stream all use it.
+        This is deliberately enabled-only and has no wall-clock expiry (M9).
+        Current-access boundaries layer tool expires_at on top of it; the
+        historical authorization checks retain their existing semantics.
         """
         return self.authz.is_active_member(self.space_id, member_id)
 
@@ -1063,6 +1097,56 @@ class Space:
         parts = path.strip('/').split('/')
         return len(parts) == 3 and parts[0] == 'auth' and parts[1] in ('users', 'tools')
 
+    def _load_tool_definition(self, tool_id: str) -> Dict[str, Any]:
+        """Load a current tool definition and strictly validate its expiry.
+
+        Missing/null expiry means no expiry. Expiry is a finite number in the
+        cross-SDK safe-integer domain. use_limit is intentionally validated
+        only by the write gate, preserving prior login/read/stream behavior.
+        """
+        tool_data = self.state_store.get_state(self.space_id, f"auth/tools/{tool_id}")
+        try:
+            tool_def = json.loads(base64.b64decode(tool_data['data']))
+        except Exception as e:
+            raise ValueError(f"Invalid tool definition for {tool_id}: {e}")
+        if not isinstance(tool_def, dict):
+            raise ValueError(f"Invalid tool definition for {tool_id}")
+
+        expires_at = tool_def.get('expires_at')
+        if expires_at is not None:
+            valid_number = (
+                not isinstance(expires_at, bool)
+                and isinstance(expires_at, (int, float))
+                and (not isinstance(expires_at, float) or math.isfinite(expires_at))
+                and -_SAFE_INTEGER_MAX <= expires_at <= _SAFE_INTEGER_MAX
+            )
+            if not valid_number:
+                raise ValueError(f"Invalid tool definition for {tool_id}: bad expires_at")
+
+        return tool_def
+
+    def check_current_access(
+        self, member_id: str, now: Optional[int] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Return a tool's current definition if that tool may access now.
+
+        Users return None and are unaffected. Tools must still be enabled
+        members, but current access deliberately neither validates use_limit
+        nor inspects use_count: limit errors/exhaustion never block login or
+        reads. Expiry is past only when now > expires_at; equality is valid.
+        """
+        if not isinstance(member_id, str) or not member_id.startswith('T'):
+            return None
+        if now is None:
+            now = int(time.time() * 1000)
+        if not self.is_active_member(member_id):
+            raise ValueError(f"Tool {member_id} isn't an active member of this space")
+        tool_def = self._load_tool_definition(member_id)
+        expires_at = tool_def.get('expires_at')
+        if expires_at is not None and now > expires_at:
+            raise ValueError(f"Tool {member_id} has expired")
+        return tool_def
+
     def _tool_write_gate(self, member_id: str, now: int) -> Optional[int]:
         """
         Check that a tool may write at all, before a write is processed.
@@ -1074,50 +1158,23 @@ class Space:
         passed, and it must be below its use_limit (if set). The use limit is
         checked here only to fail early; the use is counted atomically by
         _reserve_tool_use just before the write, which is what enforces it.
-
-        Args:
-            member_id: User or tool identifier
-            now: Time of the write (ms)
-
-        Returns:
-            The tool's use_limit, or None if it has none (or isn't a tool)
-
-        Raises:
-            ValueError: Tool not active, expired, malformed definition,
-                or use limit already reached
         """
-        if not member_id.startswith('T'):
+        tool_def = self.check_current_access(member_id, now)
+        if tool_def is None:
             return None
-
-        tool_id = member_id
-        if not self.is_active_member(tool_id):
-            raise ValueError(f"Tool {tool_id} isn't an active member of this space")
-        tool_data = self.state_store.get_state(self.space_id, f"auth/tools/{tool_id}")
-
-        try:
-            tool_def = json.loads(base64.b64decode(tool_data['data']))
-        except Exception as e:
-            raise ValueError(f"Invalid tool definition for {tool_id}: {e}")
-        if not isinstance(tool_def, dict):
-            raise ValueError(f"Invalid tool definition for {tool_id}")
-
-        # expires_at: absent/null, or a finite number of ms (part of M4)
-        expires_at = tool_def.get('expires_at')
-        if expires_at is not None:
-            if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)) or expires_at != expires_at:
-                raise ValueError(f"Invalid tool definition for {tool_id}: bad expires_at")
-            if now > expires_at:
-                raise ValueError(f"Tool {tool_id} has expired")
-
         use_limit = tool_def.get('use_limit')
         if use_limit is None:
             return None
-        if isinstance(use_limit, bool) or not isinstance(use_limit, int) or use_limit < 0:
-            raise ValueError(f"Invalid tool definition for {tool_id}: bad use_limit")
+        if (
+            isinstance(use_limit, bool)
+            or not isinstance(use_limit, int)
+            or not 0 <= use_limit <= _SAFE_INTEGER_MAX
+        ):
+            raise ValueError(f"Invalid tool definition for {member_id}: bad use_limit")
 
-        usage = self.message_store.get_tool_usage(self.space_id, tool_id)
+        usage = self.message_store.get_tool_usage(self.space_id, member_id)
         if usage and usage['use_count'] >= use_limit:
-            raise ValueError(f"Tool {tool_id} has exceeded use limit ({use_limit})")
+            raise ValueError(f"Tool {member_id} has exceeded use limit ({use_limit})")
         return use_limit
 
     def _reserve_tool_use(self, member_id: str, use_limit: Optional[int]) -> bool:
@@ -1160,7 +1217,8 @@ class Space:
     def _authorize_blob(self, member_id: str, token: str, operation: str, blob_id: str, blob_metadata=None) -> bool:
         """
         The one blob rule, for users and tools alike: a JWT for a current
-        member, and check_permission(member, operation, "blobs/{blob_id}").
+        member (including current tool expiry), and
+        check_permission(member, operation, "blobs/{blob_id}").
         There is no ambient blob authority (backend TODO 20). For a tool,
         check_permission is E(T) = R(T) ∩ R(creator(T)) as for everything
         else, so its creator needs the same blob capability. must_be_owner on
@@ -1174,6 +1232,7 @@ class Space:
 
         if not self.is_active_member(member_id):
             raise ValueError("Not a member of this space")
+        self.check_current_access(member_id)
 
         if operation != "create" and not blob_metadata.has_reference(self.space_id):
             raise ValueError("Blob belongs to a different space")
@@ -1274,6 +1333,9 @@ class Space:
         if not self.blob_store:
             raise ValueError("Blob store not configured for this space")
 
+        # Refuse expired/malformed tools before even looking up blob metadata.
+        self.check_current_access(user_id)
+
         # Get blob metadata for authorization
         metadata = self.blob_store.get_blob_metadata(blob_id)
         if not metadata:
@@ -1302,6 +1364,9 @@ class Space:
         """
         if not self.blob_store:
             raise ValueError("Blob store not configured for this space")
+
+        # Check current access before metadata lookup or new URL issuance.
+        self.check_current_access(user_id)
 
         # Get blob metadata for authorization
         metadata = self.blob_store.get_blob_metadata(blob_id)
@@ -1334,6 +1399,9 @@ class Space:
         """
         if not self.blob_store:
             raise ValueError("Blob store not configured for this space")
+
+        # Expiry applies to deletes too; this does not add use-limit accounting.
+        self.check_current_access(user_id)
 
         # Get blob metadata for authorization
         metadata = self.blob_store.get_blob_metadata(blob_id)
@@ -1398,8 +1466,8 @@ class Space:
         Raises:
             ValueError: If auth fails or user is not admin
         """
-        # Authenticate and check admin status
-        user = self.authenticate_request(token)
+        # Authenticate and check current tool access and admin status
+        user = self.authenticate_current(token)
         user_id = user["id"]
 
         # Check if user is admin (space owner)
@@ -1479,7 +1547,7 @@ class Space:
         self._validate_data_path(f"opaque/users/{username}")
 
         # Authenticate - only space members can register OPAQUE usernames
-        user = self.authenticate_request(token)
+        user = self.authenticate_current(token)
 
         self._cleanup_expired_opaque_state()
 
@@ -1545,7 +1613,7 @@ class Space:
         self._validate_data_path(f"opaque/users/{username}")
 
         # Authenticate
-        user = self.authenticate_request(token)
+        user = self.authenticate_current(token)
 
         self._cleanup_expired_opaque_state()
 
@@ -1723,22 +1791,25 @@ class Space:
         ping/pong, and cleanup. The caller has verified member_id's JWT.
 
         The socket only receives the messages member_id may read (see
-        broadcast_message). Membership is checked when it connects, at every
-        keep-alive, and at every broadcast, and the socket is closed as soon as
-        member_id is found to be disabled or removed.
+        broadcast_message). Membership and current tool expiry are checked on
+        connect, at most once every five seconds after incoming frames, at every
+        keep-alive, and before cached decisions at every broadcast. Disabled
+        or removed members and expired/malformed-expiry tools close with 1008.
 
         Args:
             websocket: The WebSocket connection to handle
             member_id: The authenticated user or tool
         """
-        # A disabled or removed member's JWT stays valid until it expires; check now
-        if not self._stream_member_present(member_id):
+        # A disabled/removed member or expired/malformed-expiry tool may still
+        # have a valid JWT; current access is checked independently.
+        if not self._stream_connection_current(member_id):
             await websocket.close(code=1008, reason="Not a member of this space")
             return
 
         # Accept and register the connection
         await websocket.accept()
         self.websockets[websocket] = member_id
+        self._websocket_current_checked_at[websocket] = int(time.time() * 1000)
 
         try:
             # Keep connection alive and handle incoming messages
@@ -1748,13 +1819,18 @@ class Space:
                 # but we need to keep the connection open
                 try:
                     data = await asyncio.wait_for(websocket.receive_text(), timeout=30.0)
+                    # Rate-limit frame-triggered store reads. Frequent pings
+                    # cannot postpone the next due check, keep-alive or broadcast.
+                    if not self._websocket_current_if_due(websocket, member_id):
+                        await self._close_websocket(websocket)
+                        break
                     # Handle ping/pong or other control messages if needed
                     if data == "ping":
                         await websocket.send_text("pong")
                 except asyncio.TimeoutError:
-                    # Re-check membership: the removal may have happened on
-                    # another instance, which can't close this socket
-                    if not self._stream_member_present(member_id):
+                    # Keep-alives force a current-access check: removal or expiry
+                    # may have happened on another instance, which can't close this socket.
+                    if not self._websocket_current_if_due(websocket, member_id, force=True):
                         await self._close_websocket(websocket)
                         break
                     # Send periodic ping to keep connection alive
@@ -1771,14 +1847,17 @@ class Space:
         finally:
             # Clean up connection
             self.websockets.pop(websocket, None)
+            self._websocket_current_checked_at.pop(websocket, None)
 
     def disconnect_websocket(self, websocket: WebSocket) -> None:
         """Remove a WebSocket connection from this space"""
         self.websockets.pop(websocket, None)
+        self._websocket_current_checked_at.pop(websocket, None)
 
     async def _close_websocket(self, websocket: WebSocket) -> None:
         """Stop sending to a socket and close it (policy violation)"""
         self.websockets.pop(websocket, None)
+        self._websocket_current_checked_at.pop(websocket, None)
         try:
             await websocket.close(code=1008, reason="No longer a member of this space")
         except Exception:
@@ -1791,11 +1870,53 @@ class Space:
                 await self._close_websocket(websocket)
 
     def _stream_member_present(self, member_id: str) -> bool:
-        """Whether member_id is still an active member (fresh read: no stale cache)"""
+        """Whether member_id is still an enabled member (fresh read: no stale cache).
+
+        This deliberately remains the M9 membership check, without wall-clock
+        tool expiry. Current stream access adds expiry separately below.
+        """
         try:
             return self.is_active_member(member_id)
         except Exception:
             return False
+
+    def _stream_tool_current(self, member_id: str, now: Optional[int] = None) -> bool:
+        """Whether a tool's current definition permits access; users are unaffected."""
+        if not isinstance(member_id, str) or not member_id.startswith('T'):
+            return True
+        try:
+            self.check_current_access(member_id, now)
+            return True
+        except Exception:
+            return False
+
+    def _stream_connection_current(self, member_id: str) -> bool:
+        """Fresh membership and tool-expiry check for connect/ping/keep-alive."""
+        return (
+            self._stream_member_present(member_id)
+            and self._stream_tool_current(member_id)
+        )
+
+    def _websocket_current_if_due(
+        self, websocket: WebSocket, member_id: str, force: bool = False
+    ) -> bool:
+        """Check current access at most once per interval unless forced.
+
+        A backward clock move forces a check rather than extending the interval.
+        The timestamp is recorded even after a failed check; callers close and
+        remove that socket immediately.
+        """
+        now = int(time.time() * 1000)
+        last = self._websocket_current_checked_at.get(websocket)
+        if (
+            not force
+            and last is not None
+            and 0 <= now - last < _WEBSOCKET_CURRENT_CHECK_INTERVAL_MS
+        ):
+            return True
+        current = self._stream_connection_current(member_id)
+        self._websocket_current_checked_at[websocket] = now
+        return current
 
     def _refresh_stream_decisions(self) -> None:
         """
@@ -1815,7 +1936,8 @@ class Space:
     def _stream_allowed(self, member_id: str, topic_id: str, now: int) -> Optional[bool]:
         """
         Whether a member's socket gets a message on topic_id: True or False,
-        or None if the member has been disabled or removed (close the socket).
+        or None if the member is disabled/removed or the tool is expired or
+        has a malformed expiry (close the socket).
 
         The same rules as the REST API:
         - every topic but state: check_permission(member, "read",
@@ -1825,8 +1947,12 @@ class Space:
 
         Cached per (member, topic) until the state head moves or, for a
         decision that depends on a role grant with an expiry, until the
-        earliest such expiry passes.
+        earliest such expiry passes. Tool expiry is always checked before
+        any cached decision; an expired/malformed tool returns None (close).
         """
+        if not self._stream_tool_current(member_id, now):
+            return None
+
         key = (member_id, topic_id)
         cached = self._stream_decisions.get(key)
         if cached is not None:
@@ -1858,8 +1984,9 @@ class Space:
 
         Each socket is checked with the same read rule the REST API applies
         to that topic (see _stream_allowed), against current state, so a
-        revoked right or an expired role stops delivery from the next
-        broadcast on. Sockets of members found to be disabled or removed are closed.
+        revoked right, expired role, or expired tool stops delivery from the
+        next broadcast on. Sockets of disabled/removed members and
+        expired/malformed-expiry tools are closed with policy code 1008.
         """
         if not self.websockets:
             return

@@ -89,20 +89,24 @@ space.create_role('member')
 space.assign_role_to_user(user_id='U...', role_name='member')
 ```
 
-### Invitation links (self-registration)
+### Invitation links and QR codes (self-registration)
 
-Generate a one-time invitation token that lets a new user add themselves:
+Generate an expiring invitation tool and share its private key out-of-band:
 
 ```python
-# Creator generates invitation
+# Defaults: one complete user/role pair and a 24-hour lifetime
 invite = space.create_invitation()
-# Share invite.private_key with the invitee out-of-band
 
-# Invitee uses the invitation to join
-space.accept_invitation(invite_private_key=..., new_user_id='U...')
+# Or choose a larger total-write budget and an absolute expiry (milliseconds)
+invite = space.create_invitation(max_users=5, expires_at=1_800_000_000_000)
+# Share invite.private_key with the invitee through a QR code or secure channel
 ```
 
-The invitation is a scoped tool keypair with only the capability to create one user entry. After use, it's effectively expired (the user entry already exists, so `create` would be rejected again).
+The recipient uses the invitation keypair to authenticate as a tool, create their own user entry, and assign the baseline `user` role. The invitation has only those two capabilities.
+
+`max_users=N` sets `use_limit=2*N`: one write for a user entry and one for a role grant. This is a **total-write budget**, not an exact user limit—the holder can divert writes to role-less users or role grants. Active users can read the `state` topic even without a role.
+
+Treat the invitation private key as a bearer credential. Its holder can create fresh identities until the write budget or expiry is reached, so invitations are not a person-level ban or mute mechanism. Disabling the invitation tool stops further use; users it already created remain members and must be removed separately.
 
 ---
 

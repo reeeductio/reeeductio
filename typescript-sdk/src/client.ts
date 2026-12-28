@@ -61,6 +61,7 @@ import type {
   ApiError,
   Tool,
   ToolCreated,
+  InvitationOptions,
   Capability,
   OpaqueRegistrationResult,
   EnableOpaqueResult,
@@ -83,6 +84,27 @@ const CHAIN_HEAD_QUERY: MessageQuery = { from: Number.MAX_SAFE_INTEGER, to: 0, l
  * attempted before a chain conflict is given back to the caller.
  */
 const MAX_APPEND_ATTEMPTS = 4;
+
+const DEFAULT_INVITATION_TTL_MS = 24 * 60 * 60 * 1000;
+
+function validToolLimit(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function validToolExpiry(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER;
+}
+
+function invitationLimits(maxUsers: number, expiresAt: number | undefined): { useLimit: number; expiresAt: number } {
+  if (!validToolLimit(maxUsers) || maxUsers > Math.floor(Number.MAX_SAFE_INTEGER / 2)) {
+    throw new ValidationError('maxUsers must be a non-negative safe integer');
+  }
+  const expiry = expiresAt ?? Date.now() + DEFAULT_INVITATION_TTL_MS;
+  if (!validToolExpiry(expiry)) {
+    throw new ValidationError('expiresAt must be a finite timestamp in milliseconds');
+  }
+  return { useLimit: 2 * maxUsers, expiresAt: expiry };
+}
 
 /** Short randomised pause between append attempts, so racing writers spread out. */
 function appendBackoff(attempt: number): Promise<void> {
@@ -1346,7 +1368,8 @@ export class Space {
    *
    * @param description - Human-readable description of the tool's purpose
    * @param options - Optional settings for the tool
-   * @param options.useLimit - Maximum number of write operations the tool can perform
+   * @param options.useLimit - Server-wide maximum number of successful writes; client replay checks only STATE-visible usage
+   * @param options.expiresAt - Optional absolute expiry in milliseconds for writes (an honest-server defense)
    * @param options.capabilities - Capabilities to grant to the tool (keyed by capability ID)
    * @param options.prevHash - Previous state message hash (optional, fetched if not provided)
    * @returns ToolCreated with tool definition and keypair for authentication
@@ -1367,10 +1390,18 @@ export class Space {
     description: string,
     options?: {
       useLimit?: number;
+      expiresAt?: number;
       capabilities?: Record<string, Capability>;
       prevHash?: string | null;
     }
   ): Promise<ToolCreated> {
+    if (options?.useLimit !== undefined && !validToolLimit(options.useLimit)) {
+      throw new ValidationError('useLimit must be a non-negative safe integer');
+    }
+    if (options?.expiresAt !== undefined && !validToolExpiry(options.expiresAt)) {
+      throw new ValidationError('expiresAt must be a finite timestamp in milliseconds');
+    }
+
     // Generate a new keypair for the tool
     const keyPair = await generateKeyPair();
 
@@ -1386,6 +1417,9 @@ export class Space {
 
     if (options?.useLimit !== undefined) {
       tool.use_limit = options.useLimit;
+    }
+    if (options?.expiresAt !== undefined) {
+      tool.expires_at = options.expiresAt;
     }
 
     // Store the tool definition at auth/tools/{tool_id}
@@ -1446,13 +1480,17 @@ export class Space {
   }
 
   /**
-   * Create an invitation tool that can add a new user to the space.
+   * Create an expiring invitation tool for adding users to the space.
    *
-   * Creates a tool entry with a fresh keypair and grants it the capabilities
-   * to create a user and assign them the "user" role. The recipient uses the
-   * returned keypair to authenticate and add themselves to the space.
+   * The tool receives capabilities to create users and assign the "user" role.
+   * Its useLimit is 2 * maxUsers: one write per user entry and one per role
+   * grant. This is a total-write budget, not an exact user count or a
+   * person-level ban mechanism. The server counts every write; client replay
+   * checks only the STATE-visible lower bound. The default expiry is 24 hours
+   * from creation and remains an honest-server defense.
    *
    * @param description - Optional human-readable description of the invitation
+   * @param options - Optional user budget and absolute expiry in milliseconds
    * @returns The KeyPair for the invitation tool
    *
    * @example
@@ -1461,8 +1499,9 @@ export class Space {
    * // Send keyPair to the recipient so they can join the space
    * ```
    */
-  async createInvitation(description?: string): Promise<KeyPair> {
-    const { tool, keyPair } = await this.createTool(description ?? '');
+  async createInvitation(description?: string, options?: InvitationOptions): Promise<KeyPair> {
+    const { useLimit, expiresAt } = invitationLimits(options?.maxUsers ?? 1, options?.expiresAt);
+    const { tool, keyPair } = await this.createTool(description ?? '', { useLimit, expiresAt });
     const toolId = tool.tool_id;
 
     await this.grantCapabilityToTool(toolId, 'can_create_user', {

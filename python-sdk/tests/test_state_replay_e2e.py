@@ -10,11 +10,13 @@ rejection here means the client and server rules disagree.
 Requires the e2e backend (docker-compose.e2e.yml).
 """
 
+import json
 import os
 
+import httpx
 import pytest
 
-from reeeductio import AuthenticationError, Space, ValidationError
+from reeeductio import AuthenticationError, ChainError, Space, ValidationError
 from reeeductio.crypto import generate_keypair
 
 pytestmark = pytest.mark.e2e
@@ -95,3 +97,68 @@ def test_replay_agrees_with_backend(base_url):
         assert reader.get_encrypted_data("notes/alice") == b"alice's notes"
         assert reader.get_plaintext_data("notes/carol") == b"carol's notes"
         assert reader.get_plaintext_state(f"auth/users/{bob_id}")
+
+
+def test_replay_agrees_with_backend_when_tool_limit_changes(base_url):
+    """A fresh replay accepts real backend history across limit transitions."""
+    root = os.urandom(32)
+    admin_kp = generate_keypair()
+    tool_kp = generate_keypair()
+    sid = admin_kp.to_space_id()
+    tool_id = tool_kp.to_tool_id()
+
+    with connect(sid, admin_kp, root, base_url) as admin:
+        # Real SDK APIs create an initially unlimited tool and its state right.
+        admin.create_tool(tool_id, "limit transitions")
+        admin.grant_capability_to_tool(
+            tool_id,
+            "profiles",
+            {"op": "write", "path": "state/profiles/{...}"},
+        )
+
+        with connect(sid, tool_kp, root, base_url, tool=True) as tool:
+            def assert_backend_403(path):
+                with pytest.raises(ChainError) as caught:
+                    tool.set_plaintext_state(path, "rejected")
+                cause = caught.value.__cause__
+                assert isinstance(cause, httpx.HTTPStatusError)
+                assert cause.response.status_code == 403
+
+            # These writes predate any limit and must not consume a future budget.
+            for i in range(3):
+                tool.set_plaintext_state(f"profiles/unlimited/{i}", str(i))
+
+            # The backend creates its counter lazily at zero when the limit appears.
+            admin.create_tool(tool_id, use_limit=2)
+            tool.set_plaintext_state("profiles/limited/1", "first")
+            tool.set_plaintext_state("profiles/limited/2", "second")
+            assert_backend_403("profiles/limited/3")
+
+            # Unlimited writes remain uncounted; re-adding a limit resumes at two.
+            admin.create_tool(tool_id)
+            tool.set_plaintext_state("profiles/unlimited-again", "free")
+            admin.create_tool(tool_id, use_limit=3)
+            tool.set_plaintext_state("profiles/readded", "counted")
+            assert_backend_403("profiles/over")
+
+    # A brand-new client with no cache replays the server's actual chain. Compare
+    # every hash, not messages this test signed or a fixture constructed itself.
+    with connect(sid, admin_kp, root, base_url) as fresh:
+        replay = fresh.sync_state()
+        response = fresh.client.get(
+            f"/spaces/{sid}/topics/state/messages",
+            params={"from": 0, "limit": 1000},
+        )
+        response.raise_for_status()
+        backend_messages = response.json()["messages"]
+        backend_messages.sort(key=lambda m: m["server_timestamp"])
+
+        assert [m.message_hash for m in replay.messages] == [
+            m["message_hash"] for m in backend_messages
+        ]
+        timestamps = [m["server_timestamp"] for m in backend_messages]
+        assert all(later > earlier for earlier, later in zip(timestamps, timestamps[1:]))
+        definition = json.loads(fresh.get_plaintext_state(f"auth/tools/{tool_id}"))
+        assert definition["enabled"] is True
+        assert definition["use_limit"] == 3
+        assert fresh.get_plaintext_state("profiles/readded") == "counted"

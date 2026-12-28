@@ -97,9 +97,12 @@ Two more backend bugs turned up while porting, now fixed on both sides: deleting
 
 Still open:
 - The TypeScript SDK can't act as a tool, so invitation flows are covered end to end only from Python.
-- Tool use limits aren't checked on the client.
 - For data, the client can't tell create from modify, so `must_be_owner` on modify is taken on trust. The backend's conditional path/replay/operation rechecks narrow write races but do not completely revalidate every ownership ordering condition.
 - The admin space's extra rules (space registrations) aren't replayed; the general rules still apply.
+
+**Tool limits and expiry (M4, implemented 2026-12-27).** The Python and TypeScript replays derive each tool's accepted, limited STATE-write positions from the verified chain. A write consumes budget only when the registration in force immediately before it has a non-null `use_limit`, exactly matching the backend. Before accepting another state message from that tool, both SDKs check that registration: a non-negative safe-integer `use_limit` must exceed the prior limited-STATE-write count, and `expires_at` must not be earlier than the event's `server_timestamp` (equality remains valid). Unlimited writes are uncounted, so adding, removing, or re-adding a limit cannot make an honest history fail replay. Deletes count while limited, delete/recreate does not reset usage, malformed definitions fail closed, and rejected candidates do not increment usage. Cache reconstruction and replay `copy()` / `clone()` preserve or isolate this derived state correctly. Read-side topic/data authorization never increments it. The shared `m4_tool_usage_scenarios.json` transitions run against the backend and both replays and assert identical decisions and counts.
+
+This is deliberately a **STATE-visible lower-bound check**, not a replica of the backend's all-write counter: limited topic, data, and blob writes are invisible to state replay. It detects excess limited state writes in verified histories without falsely rejecting an honest history merely because off-state writes also consumed the backend budget or because a limit was added after earlier unlimited writes. Expiry remains the accepted honest-server defense described below, not a compromised-server guarantee.
 
 
 This protects plaintext content, above all `auth/` state and state deletes (which have empty data and so no ciphertext). It also replaces `expected_signer` as the general check on who wrote something. The client checks capabilities, not just membership.

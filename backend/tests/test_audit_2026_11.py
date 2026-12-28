@@ -821,12 +821,116 @@ def test_l16_presigned_upload_counts_a_tools_use(presigning):
     assert store.get_blob_metadata(second) is None
 
     expired = make_keypair(tool=True)
-    set_space_state(space, f"auth/tools/{expired['id']}", {"enabled": True, "tool_id": expired["id"], "expires_at": 1},
+    set_space_state(space, f"auth/tools/{expired['id']}", {"enabled": True, "tool_id": expired["id"]},
                     admin_token, admin_kp)
     set_space_state(space, f"auth/tools/{expired['id']}/rights/up", BLOB_UPLOAD, admin_token, admin_kp)
     expired_token = authenticate_with_challenge(space, expired["id"], expired["private"])
+    # Issue the JWT while valid, then expire the current definition.
+    set_space_state(space, f"auth/tools/{expired['id']}", {"enabled": True, "tool_id": expired["id"], "expires_at": 1},
+                    admin_token, admin_kp)
     resp = call("PUT", expired_token, second)
     assert resp.status_code == 403 and "expired" in resp.json()["detail"]
+
+
+@pytest.mark.parametrize("expiry, error", [(1, "expired"), ("never", "bad expires_at")])
+def test_m4c_expired_or_malformed_tool_cannot_read_blobs_or_get_new_urls(
+    presigning, monkeypatch, expiry, error
+):
+    space, store, (admin_kp, admin_token), call = presigning
+    tool = make_keypair(tool=True)
+    set_space_state(space, f"auth/tools/{tool['id']}", {"enabled": True, "tool_id": tool["id"]},
+                    admin_token, admin_kp)
+    for cap_id, cap in (("up", BLOB_UPLOAD), ("get", BLOB_READ)):
+        set_space_state(space, f"auth/tools/{tool['id']}/rights/{cap_id}", cap, admin_token, admin_kp)
+    tool_token = authenticate_with_challenge(space, tool["id"], tool["private"])
+    user, user_token = blob_member(space, admin_kp, admin_token, {"get": BLOB_READ})
+
+    data = b"current tool expiry"
+    blob_id = CryptoUtils.compute_blob_id(data)
+    store.add_blob(blob_id, data, space.space_id, admin_kp["user_id"])
+    assert space.download_blob(tool["id"], tool_token, blob_id) == data
+    assert space.get_blob_download_url(tool["id"], tool_token, blob_id)
+
+    # Issue first, then make the current definition expired or malformed.
+    set_space_state(space, f"auth/tools/{tool['id']}",
+                    {"enabled": True, "tool_id": tool["id"], "expires_at": expiry},
+                    admin_token, admin_kp)
+    assert space.is_active_member(tool["id"])
+    with pytest.raises(ValueError, match=error):
+        space.download_blob(tool["id"], tool_token, blob_id)
+    with pytest.raises(ValueError, match=error):
+        space.get_blob_download_url(tool["id"], tool_token, blob_id)
+    with pytest.raises(ValueError, match=error):
+        space.authorize_blob_download(
+            tool["id"], tool_token, store.get_blob_metadata(blob_id), blob_id
+        )
+
+    # An active user retains the same presigned read.
+    assert call("GET", user_token, blob_id).status_code == 200
+
+    # Neither direct Space calls nor HTTP routes may generate a new URL.
+    upload_calls, download_calls = [], []
+    original_upload_url = store.get_upload_url
+    original_download_url = store.get_download_url
+
+    def recording_upload_url(*args, **kwargs):
+        upload_calls.append(args)
+        return original_upload_url(*args, **kwargs)
+
+    def recording_download_url(*args, **kwargs):
+        download_calls.append(args)
+        return original_download_url(*args, **kwargs)
+
+    monkeypatch.setattr(store, "get_upload_url", recording_upload_url)
+    monkeypatch.setattr(store, "get_download_url", recording_download_url)
+    with pytest.raises(ValueError, match=error):
+        space.get_blob_download_url(tool["id"], tool_token, blob_id)
+    new_blob_id = CryptoUtils.compute_blob_id(b"new upload")
+    assert call("PUT", tool_token, new_blob_id).status_code == 403
+    assert call("GET", tool_token, blob_id).status_code == 403
+    assert upload_calls == [] and download_calls == []
+    assert store.get_blob_metadata(new_blob_id) is None
+
+
+def test_m4c_valid_exhausted_limit_still_allows_presigned_downloads_and_login(presigning):
+    space, store, (admin_kp, admin_token), call = presigning
+    tool = make_keypair(tool=True)
+    set_space_state(space, f"auth/tools/{tool['id']}",
+                    {"enabled": True, "tool_id": tool["id"], "use_limit": 1},
+                    admin_token, admin_kp)
+    for cap_id, cap in (("up", BLOB_UPLOAD), ("get", BLOB_READ)):
+        set_space_state(space, f"auth/tools/{tool['id']}/rights/{cap_id}", cap, admin_token, admin_kp)
+    tool_token = authenticate_with_challenge(space, tool["id"], tool["private"])
+    first, second = (CryptoUtils.compute_blob_id(b) for b in (b"one", b"two"))
+
+    assert call("PUT", tool_token, first).status_code == 201
+    assert space.message_store.get_tool_usage(space.space_id, tool["id"])["use_count"] == 1
+    assert call("PUT", tool_token, second).status_code == 403
+
+    # Reads, presigned downloads, login and refresh do not consume write uses.
+    response = call("GET", tool_token, first)
+    assert response.status_code == 200 and response.json()["download_url"].endswith(first)
+    assert space.get_blob_download_url(tool["id"], tool_token, first)
+    assert authenticate_with_challenge(space, tool["id"], tool["private"])
+    assert space.refresh_jwt(tool_token)["token"]
+
+
+def test_m4c_expired_tool_cannot_use_authenticated_opaque_endpoints(unique_space, admin):
+    admin_kp, admin_token = admin
+    tool = make_keypair(tool=True)
+    set_space_state(unique_space, f"auth/tools/{tool['id']}",
+                    {"enabled": True, "tool_id": tool["id"]}, admin_token, admin_kp)
+    tool_token = authenticate_with_challenge(unique_space, tool["id"], tool["private"])
+    set_space_state(unique_space, f"auth/tools/{tool['id']}",
+                    {"enabled": True, "tool_id": tool["id"], "expires_at": 1},
+                    admin_token, admin_kp)
+
+    with pytest.raises(ValueError, match="expired"):
+        unique_space.create_opaque_setup(tool_token)
+    with pytest.raises(ValueError, match="expired"):
+        unique_space.opaque_register_init("alice", "not-a-request", tool_token)
+    with pytest.raises(ValueError, match="expired"):
+        unique_space.opaque_register_finish("alice", "not-a-record", tool_token)
 
 
 # ----------------------------------------------------------------------------
@@ -1101,7 +1205,11 @@ def test_h9_expired_tool_cannot_write(unique_space, admin):
     admin_kp, admin_token = admin
     past = int(time.time() * 1000) - 1000
     tool, tool_token = limited_tool(unique_space, admin_kp, admin_token, 5,
-                                    {"w": NOTES_WRITE, "d": DATA_NOTES_WRITE}, expires_at=past)
+                                    {"w": NOTES_WRITE, "d": DATA_NOTES_WRITE})
+    # Issue the JWT while valid, then expire the current definition.
+    set_space_state(unique_space, f"auth/tools/{tool['id']}",
+                    {"enabled": True, "tool_id": tool["id"], "use_limit": 5, "expires_at": past},
+                    admin_token, admin_kp)
     with pytest.raises(ValueError, match="expired"):
         set_space_state(unique_space, "notes/1", {"n": 1}, tool_token, tool)
     with pytest.raises(ValueError, match="expired"):
@@ -1110,6 +1218,37 @@ def test_h9_expired_tool_cannot_write(unique_space, admin):
     future = int(time.time() * 1000) + 3_600_000
     tool2, tool2_token = limited_tool(unique_space, admin_kp, admin_token, 5, {"w": NOTES_WRITE}, expires_at=future)
     set_space_state(unique_space, "notes/2", {"n": 2}, tool2_token, tool2)
+
+
+def test_m4c_current_expiry_and_exhausted_limit_on_any_store(unique_space, admin):
+    """Store-agnostic M4c control; also selected by the Firestore test matrix."""
+    admin_kp, admin_token = admin
+    tool, tool_token = limited_tool(unique_space, admin_kp, admin_token, 1, {"w": NOTES_WRITE})
+    set_space_state(unique_space, "profiles/alice", {"name": "alice"}, admin_token, admin_kp)
+    set_space_state(unique_space, "notes/consumed", {"n": 1}, tool_token, tool)
+    assert unique_space.message_store.get_tool_usage(unique_space.space_id, tool["id"])["use_count"] == 1
+
+    # A valid exhausted limit still does not block current access.
+    assert authenticate_with_challenge(unique_space, tool["id"], tool["private"])
+    assert unique_space.refresh_jwt(tool_token)["token"]
+    assert unique_space.get_messages("state", tool_token)
+    assert unique_space.get_state("profiles/alice", tool_token)
+    assert unique_space._stream_allowed(tool["id"], "state", int(time.time() * 1000)) is True
+
+    # Expiring the current definition closes every one of those paths.
+    set_space_state(unique_space, f"auth/tools/{tool['id']}",
+                    {"enabled": True, "tool_id": tool["id"], "use_limit": 1, "expires_at": 1},
+                    admin_token, admin_kp)
+    assert unique_space.is_active_member(tool["id"])
+    with pytest.raises(ValueError, match="expired"):
+        authenticate_with_challenge(unique_space, tool["id"], tool["private"])
+    with pytest.raises(ValueError, match="expired"):
+        unique_space.refresh_jwt(tool_token)
+    with pytest.raises(ValueError, match="expired"):
+        unique_space.get_messages("state", tool_token)
+    with pytest.raises(ValueError, match="expired"):
+        unique_space.get_state("profiles/alice", tool_token)
+    assert unique_space._stream_allowed(tool["id"], "state", int(time.time() * 1000)) is None
 
 
 # ============================================================================

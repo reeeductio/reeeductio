@@ -582,3 +582,171 @@ class TestWebSocketEndpointMembership:
         with pytest.raises(WebSocketDisconnect):
             with client.websocket_connect(f"/spaces/{space_id}/stream?token={alice_token}") as ws:
                 ws.receive_text()
+
+
+# ============================================================================
+# M4c: current tool expiry also closes and prevents WebSocket streams.
+# ============================================================================
+
+
+def stream_message(space, hash_id="M1"):
+    return {
+        "message_hash": hash_id,
+        "topic_id": "chat",
+        "type": "chat.text",
+        "prev_hash": None,
+        "data": "",
+        "sender": "U_sender",
+        "signature": "",
+        "server_timestamp": 1,
+        "state_head": conftest.current_state_head(space.message_store, space.space_id),
+    }
+
+
+def add_stream_tool(space, admin_kp, admin_token, expires_at):
+    tool = make_keypair(tool=True)
+    set_space_state(space, f"auth/tools/{tool['id']}",
+                    {"enabled": True, "tool_id": tool["id"], "expires_at": expires_at},
+                    admin_token, admin_kp)
+    set_space_state(space, f"auth/tools/{tool['id']}/rights/r", CHAT_READ, admin_token, admin_kp)
+    return tool
+
+
+def test_m4c_same_head_cached_stream_expires_and_user_is_unaffected(h7, monkeypatch):
+    space, admin_kp, admin_token = h7
+    expires_at = (int(_time.time()) + 60) * 1000
+    tool = add_stream_tool(space, admin_kp, admin_token, expires_at)
+    user = make_keypair()
+    add_user(space, admin_kp, admin_token, user, {"read": CHAT_READ})
+    ws_tool, ws_user = connect(space, tool["id"]), connect(space, user["id"])
+
+    import space as space_module
+    monkeypatch.setattr(space_module.time, "time", lambda: (expires_at - 1000) / 1000)
+    asyncio.run(space.broadcast_message(stream_message(space, "before")))
+    assert len(received(ws_tool, "chat")) == 1
+    assert len(received(ws_user, "chat")) == 1
+    head = conftest.current_state_head(space.message_store, space.space_id)
+
+    # The allow decision is cached, but equality at expiry remains valid.
+    assert space._stream_allowed(tool["id"], "chat", expires_at) is True
+    monkeypatch.setattr(space_module.time, "time", lambda: (expires_at + 1000) / 1000)
+    asyncio.run(space.broadcast_message(stream_message(space, "after")))
+
+    assert conftest.current_state_head(space.message_store, space.space_id) == head
+    ws_tool.close.assert_awaited_once()
+    assert ws_tool.close.await_args.kwargs["code"] == 1008
+    assert ws_tool not in space.websockets
+    assert len(received(ws_tool, "chat")) == 1
+    assert ws_user in space.websockets
+    assert len(received(ws_user, "chat")) == 2
+
+    # The still-valid JWT cannot reconnect through the direct Space path.
+    ws_reconnect = mock_socket()
+    asyncio.run(space.handle_websocket(ws_reconnect, tool["id"]))
+    ws_reconnect.close.assert_awaited_once()
+    assert ws_reconnect.close.await_args.kwargs["code"] == 1008
+    ws_reconnect.accept.assert_not_awaited()
+
+
+def test_m4c_expired_tool_cannot_reconnect_with_existing_jwt(unique_admin_keypair):
+    space = space_manager.get_space(unique_admin_keypair["space_id"])
+    admin_token = authenticate_with_challenge(
+        space, unique_admin_keypair["user_id"], unique_admin_keypair["private"]
+    )
+    tool = add_stream_tool(space, unique_admin_keypair, admin_token, int(_time.time() * 1000) + 60_000)
+    tool_token = authenticate_with_challenge(space, tool["id"], tool["private"])
+    set_space_state(space, f"auth/tools/{tool['id']}",
+                    {"enabled": True, "tool_id": tool["id"], "expires_at": 1},
+                    admin_token, unique_admin_keypair)
+    assert space.verify_jwt(tool_token)["id"] == tool["id"]
+
+    with pytest.raises(WebSocketDisconnect) as exc_info:
+        asyncio.run(authenticate_websocket(space.space_id, tool_token))
+    assert exc_info.value.code == 1008
+    assert "expired" in exc_info.value.reason
+
+
+def test_m4c_frequent_pings_do_not_postpone_expiry(h7, monkeypatch):
+    space, admin_kp, admin_token = h7
+    expires_at = (int(_time.time()) + 60) * 1000
+    tool = add_stream_tool(space, admin_kp, admin_token, expires_at)
+    current_time = [expires_at - 1000]
+
+    import space as space_module
+    monkeypatch.setattr(space_module.time, "time", lambda: current_time[0] / 1000)
+    ws = mock_socket()
+    receive_calls = []
+
+    async def receive_text():
+        receive_calls.append(current_time[0])
+        # One ping at the valid boundary, then another after expiry.
+        current_time[0] = expires_at if len(receive_calls) == 1 else expires_at + 6000
+        return "ping"
+
+    ws.receive_text = receive_text
+    asyncio.run(space.handle_websocket(ws, tool["id"]))
+
+    assert len(receive_calls) == 2
+    ws.send_text.assert_awaited_once_with("pong")
+    ws.close.assert_awaited_once()
+    assert ws.close.await_args.kwargs["code"] == 1008
+    assert ws not in space.websockets
+
+
+def test_m4c_frame_current_checks_are_rate_limited(h7, monkeypatch):
+    space, admin_kp, admin_token = h7
+    current_time = [1_000_000]
+    tool = add_stream_tool(space, admin_kp, admin_token, current_time[0] + 60_000)
+
+    import space as space_module
+    monkeypatch.setattr(space_module.time, "time", lambda: current_time[0] / 1000)
+    checks = []
+    original = space.check_current_access
+
+    def counted(member_id, now=None):
+        checks.append((member_id, now))
+        return original(member_id, now)
+
+    monkeypatch.setattr(space, "check_current_access", counted)
+    ws = mock_socket()
+    advances = iter([1000, 1000, 4000, 1000])
+
+    async def receive_text():
+        try:
+            current_time[0] += next(advances)
+        except StopIteration:
+            raise RuntimeError("stop test socket")
+        return "ping"
+
+    ws.receive_text = receive_text
+    asyncio.run(space.handle_websocket(ws, tool["id"]))
+
+    # One check on connect and one when the six-second frame arrives. The
+    # other three pings inside the interval do not touch the tool definition.
+    assert len(checks) == 2
+    assert ws.send_text.await_count == 4
+    assert ws not in space.websockets
+    assert ws not in space._websocket_current_checked_at
+
+
+def test_m4c_keepalive_closes_expired_tool_without_sending_ping(h7, monkeypatch):
+    space, admin_kp, admin_token = h7
+    expires_at = (int(_time.time()) + 60) * 1000
+    tool = add_stream_tool(space, admin_kp, admin_token, expires_at)
+    current_time = [expires_at - 1000]
+
+    import space as space_module
+    monkeypatch.setattr(space_module.time, "time", lambda: current_time[0] / 1000)
+    ws = mock_socket()
+
+    async def receive_text():
+        current_time[0] = expires_at + 1000
+        raise asyncio.TimeoutError()
+
+    ws.receive_text = receive_text
+    asyncio.run(space.handle_websocket(ws, tool["id"]))
+
+    ws.send_text.assert_not_awaited()
+    ws.close.assert_awaited_once()
+    assert ws.close.await_args.kwargs["code"] == 1008
+    assert ws not in space.websockets

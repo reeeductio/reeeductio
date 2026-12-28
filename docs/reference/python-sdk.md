@@ -253,9 +253,13 @@ Register a user in the space (writes `{"user_id": …, "enabled": true}` to `aut
 
 Remove a user by disabling them (`"enabled": false`), not deleting the entry, so that nobody with only `create` rights (an invitation, say) can re-admit them. With `purge=True`, the user is disabled first and then their `rights/…` and `roles/…` entries are deleted.
 
-### `create_tool(tool_id, description=None) → MessageCreated`
+### `create_tool(tool_id, description=None, *, use_limit=None, expires_at=None) → MessageCreated`
 
-Register a tool account (enabled).
+Register a tool account (enabled). `use_limit` bounds successful writes and `expires_at` is an absolute milliseconds timestamp. An expired tool cannot authenticate, read, or write.
+
+### `create_invitation(description=None, *, max_users=1, expires_at=None) → Ed25519KeyPair`
+
+Create an invitation tool with capabilities to create users and assign the baseline `user` role. The default is `use_limit=2` and expiry 24 hours from creation. `max_users=N` sets `use_limit=2*N`; this is a total-write budget, not an exact user limit or a person-level ban mechanism. `expires_at` overrides the default with an absolute milliseconds timestamp.
 
 ### `remove_tool(tool_id, purge=False) → MessageCreated`
 

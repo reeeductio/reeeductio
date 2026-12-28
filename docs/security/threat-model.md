@@ -40,6 +40,7 @@ A server that follows the protocol correctly but reads everything it can.
 - A tool acts on its creator's behalf with a subset of the creator's powers. Everything it does, including any grants it makes, must be allowed both by its own capabilities and by its creator's current rights. So no tool can ever do more than the user who created it.
 - If the creator loses a right or is removed (disabled), their tools lose it too, immediately.
 - A tool can still grant capabilities and roles that it doesn't hold itself, as long as its creator could grant them. That is how invitation tools work. Treat a tool's private key like a password for whatever its capabilities allow.
+- Tools can have a write budget and an expiry. Expired tools cannot authenticate, read, or write. SDK invitations default to two writes and 24 hours; `max_users=N` / `maxUsers=N` sets `2*N` total writes. This bounds use but does not identify the holder: someone with an invitation key can create fresh identities until the budget or expiry is reached, so it is not a person-level ban or mute mechanism.
 
 ### Password interception (OPAQUE)
 

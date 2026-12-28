@@ -653,3 +653,224 @@ async def test_gaps_in_the_local_store_are_fine_with_an_honest_server(server, ow
     server.routes["topics/state/messages"] = state
     assert (await call(make_space(server, owner, local_store=store, cls=cls).sync_state())).head == state.messages[-1].message_hash
 
+
+# ------------------------------------------------------------------
+# M4: tool expiry and STATE-visible use limits
+# ------------------------------------------------------------------
+
+
+def _register_tool(state, owner, tool, **definition):
+    tool_id = tid(tool)
+    state.set_json(
+        f"auth/tools/{tool_id}",
+        {"enabled": True, "tool_id": tool_id, **definition},
+        owner,
+    )
+    state.set_json(
+        f"auth/tools/{tool_id}/rights/profiles",
+        {"op": "write", "path": "state/profiles/{...}"},
+        owner,
+    )
+
+
+@both_classes
+async def test_m4_tool_state_write_limit_is_incremental(space, state, owner, cls):
+    tool = generate_keypair()
+    _register_tool(state, owner, tool, use_limit=2)
+
+    state.set_json("profiles/a", 1, tool, as_tool=True)
+    await call(space.sync_state())
+    state.set_json("profiles/b", 2, tool, as_tool=True)
+    assert (await call(space.sync_state())).head == state.messages[-1].message_hash
+
+    state.set_json("profiles/c", 3, tool, as_tool=True)
+    with pytest.raises(UnauthorizedWriteError, match="exceeded use limit"):
+        await call(space.sync_state())
+
+
+@both_classes
+async def test_m4_tool_limit_counts_deletes_and_survives_recreation(space, state, owner, cls):
+    tool = generate_keypair()
+    tool_id = tid(tool)
+    _register_tool(state, owner, tool, use_limit=1)
+    state.set_json("profiles/a", 1, tool, as_tool=True)
+    await call(space.sync_state())
+
+    state.add(f"auth/tools/{tool_id}", b"", owner)
+    _register_tool(state, owner, tool, use_limit=1)
+    state.set_json("profiles/b", 2, tool, as_tool=True)
+    with pytest.raises(UnauthorizedWriteError, match="exceeded use limit"):
+        await call(space.sync_state())
+
+
+@both_classes
+async def test_m4_tool_delete_consumes_a_use(space, state, owner, cls):
+    tool = generate_keypair()
+    _register_tool(state, owner, tool, use_limit=1)
+
+    state.add("profiles/a", b"", tool, as_tool=True)
+    await call(space.sync_state())
+    state.set_json("profiles/b", 2, tool, as_tool=True)
+    with pytest.raises(UnauthorizedWriteError, match="exceeded use limit"):
+        await call(space.sync_state())
+
+
+@both_classes
+async def test_m4_tool_expiry_boundary_uses_the_event_timestamp(space, state, owner, cls):
+    tool = generate_keypair()
+    # Registration is 100 and its capability is 101.
+    _register_tool(state, owner, tool, expires_at=102)
+
+    state.set_json("profiles/at-boundary", 1, tool, as_tool=True)  # 102: valid
+    await call(space.sync_state())
+    state.set_json("profiles/expired", 2, tool, as_tool=True)  # 103: rejected
+    with pytest.raises(UnauthorizedWriteError, match="expired"):
+        await call(space.sync_state())
+
+
+@both_classes
+async def test_m4_zero_limit_rejects_the_first_tool_state_write(space, state, owner, cls):
+    tool = generate_keypair()
+    _register_tool(state, owner, tool, use_limit=0)
+    await call(space.sync_state())
+
+    state.set_json("profiles/x", 1, tool, as_tool=True)
+    with pytest.raises(UnauthorizedWriteError, match="exceeded use limit"):
+        await call(space.sync_state())
+
+
+@both_classes
+async def test_m4_explicit_null_limits_are_unrestricted(space, state, owner, cls):
+    tool = generate_keypair()
+    _register_tool(state, owner, tool, use_limit=None, expires_at=None)
+
+    state.set_json("profiles/a", 1, tool, as_tool=True)
+    state.set_json("profiles/b", 2, tool, as_tool=True)
+    replay = await call(space.sync_state())
+    assert replay.head == state.messages[-1].message_hash
+    assert replay._tool_state_write_positions.get(tid(tool), []) == []
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("use_limit", -1),
+        ("use_limit", 1.5),
+        ("use_limit", "2"),
+        ("use_limit", True),
+        ("use_limit", []),
+        ("use_limit", 2**53),
+        ("expires_at", "soon"),
+        ("expires_at", True),
+        ("expires_at", []),
+        ("expires_at", float("nan")),
+        ("expires_at", float("inf")),
+        ("expires_at", float("-inf")),
+        ("expires_at", 2**53),
+        pytest.param("expires_at", 10**1000, id="expires_at-huge-int"),
+    ],
+)
+@both_classes
+async def test_m4_malformed_tool_limits_fail_closed(space, state, owner, cls, field, value):
+    tool = generate_keypair()
+    _register_tool(state, owner, tool, **{field: value})
+    await call(space.sync_state())  # The admin's registration itself is valid.
+
+    state.set_json("profiles/x", 1, tool, as_tool=True)
+    with pytest.raises(UnauthorizedWriteError, match="invalid tool definition"):
+        await call(space.sync_state())
+
+
+@pytest.mark.parametrize("pruned", [False, True], ids=["full-cache", "pruned-cache"])
+@both_classes
+async def test_m4_limit_is_reconstructed_after_restart(server, owner, tmp_path, cls, pruned):
+    state = StateChain(owner.to_space_id())
+    server.routes["topics/state/messages"] = state
+    tool = generate_keypair()
+    _register_tool(state, owner, tool, use_limit=1)
+    state.set_json("profiles/a", 1, tool, as_tool=True)
+    store_path = tmp_path / "m4.db"
+    await call(make_space(server, owner, local_store=LocalMessageStore(store_path), cls=cls).sync_state())
+
+    if pruned:
+        store_path = tmp_path / "m4-pruned.db"
+        store = LocalMessageStore(store_path)
+        store.put_messages(owner.to_space_id(), state.messages[1:])
+
+    state.set_json("profiles/b", 2, tool, as_tool=True)
+    fresh = make_space(server, owner, local_store=LocalMessageStore(store_path), cls=cls)
+    with pytest.raises(UnauthorizedWriteError, match="exceeded use limit"):
+        await call(fresh.sync_state())
+
+
+def test_m4_replay_copy_isolates_tool_usage(owner):
+    tool = generate_keypair()
+    state = StateChain(owner.to_space_id())
+    _register_tool(state, owner, tool, use_limit=1)
+    state.set_json("profiles/a", 1, tool, as_tool=True)
+    replay = StateReplay(owner.to_space_id())
+    for msg in state.messages:
+        replay.apply(msg)
+    candidate = replay.copy()
+    tool_id = tid(tool)
+
+    assert candidate._tool_state_write_positions is not replay._tool_state_write_positions
+    assert candidate._tool_state_write_positions[tool_id] is not replay._tool_state_write_positions[tool_id]
+
+    head = replay.head
+    ts = replay.head_timestamp + 1
+    over_limit = make_msg(
+        owner.to_space_id(), "state", "profiles/over", head, b"2", tool,
+        ts=ts, as_tool=True, state_head=head,
+    )
+    with pytest.raises(UnauthorizedWriteError, match="exceeded use limit"):
+        candidate.apply(over_limit)
+    assert candidate.head == head
+    assert len(candidate._tool_state_write_positions[tool_id]) == 1
+
+    registration = json.dumps({"enabled": True, "tool_id": tool_id, "use_limit": 2}).encode()
+    raised = make_msg(
+        owner.to_space_id(), "state", f"auth/tools/{tool_id}", head, registration, owner,
+        ts=ts, state_head=head,
+    )
+    candidate.apply(raised)
+    accepted = make_msg(
+        owner.to_space_id(), "state", "profiles/accepted", raised.message_hash, b"2", tool,
+        ts=ts + 1, as_tool=True, state_head=raised.message_hash,
+    )
+    candidate.apply(accepted)
+    assert len(candidate._tool_state_write_positions[tool_id]) == 2
+    assert len(replay._tool_state_write_positions[tool_id]) == 1
+    assert replay.head == head
+
+
+def test_m4_off_state_authorization_does_not_consume_state_usage(owner):
+    tool = generate_keypair()
+    state = StateChain(owner.to_space_id())
+    _register_tool(state, owner, tool, use_limit=1)
+    tool_id = tid(tool)
+    state.set_json(
+        f"auth/tools/{tool_id}/rights/chat",
+        {"op": "write", "path": "topics/chat/{...}"},
+        owner,
+    )
+    replay = StateReplay(owner.to_space_id())
+    for msg in state.messages:
+        replay.apply(msg)
+    head = replay.head
+    chat = make_msg(
+        owner.to_space_id(), "chat", "chat.text", None, b"hi", tool,
+        ts=500, as_tool=True, state_head=head,
+    )
+
+    authorize_message(replay, chat)
+    authorize_message(replay, chat)
+    assert replay._tool_state_write_positions.get(tool_id, []) == []
+
+    state_write = make_msg(
+        owner.to_space_id(), "state", "profiles/a", head, b"1", tool,
+        ts=501, as_tool=True, state_head=head,
+    )
+    replay.apply(state_write)
+    assert len(replay._tool_state_write_positions[tool_id]) == 1
+

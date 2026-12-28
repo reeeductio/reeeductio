@@ -302,3 +302,190 @@ def test_owner_refresh_and_root_state_reads_are_unchanged(unique_space, admin):
     assert unique_space.get_messages("state", refreshed)
     assert unique_space.get_state("profiles/alice", refreshed)
     assert unique_space.get_message_by_hash("state", state_head, refreshed)
+
+
+# ============================================================================
+# M4c: current tool expiry is separate from membership and write use limits.
+# ============================================================================
+
+SAFE_INTEGER_MAX = 9_007_199_254_740_991
+NOTES_WRITE = {"op": "write", "path": "state/notes/{...}"}
+
+
+def set_tool_definition(space, admin_kp, admin_token, tool, **fields):
+    set_space_state(
+        space, f"auth/tools/{tool['id']}",
+        {"enabled": True, "tool_id": tool["id"], **fields},
+        admin_token, admin_kp,
+    )
+
+
+def test_m4c_expired_tool_cannot_log_in_refresh_or_read_but_user_can(unique_space, admin):
+    admin_kp, admin_token = admin
+    tool = make_keypair(tool=True)
+    user = make_keypair()
+    rights = {"chat": CHAT_READ, "data": DATA_READ}
+    add_tool(unique_space, admin_kp, admin_token, tool, rights)
+    add_user(unique_space, admin_kp, admin_token, user, rights)
+    set_space_state(unique_space, "profiles/alice", {"name": "alice"}, admin_token, admin_kp)
+    post_topic_message(unique_space, "chat", "hello", admin_token, admin_kp)
+    write_data(unique_space, "notes/a", {"a": 1}, admin_token, admin_kp)
+    tool_token = authenticate_with_challenge(unique_space, tool["id"], tool["private"])
+    user_token = authenticate_with_challenge(unique_space, user["id"], user["private"])
+    state_head = conftest.current_state_head(unique_space.message_store, unique_space.space_id)
+    chat_head = unique_space.message_store.get_chain_head(unique_space.space_id, "chat")["message_hash"]
+
+    # Both principals can read before expiry.
+    assert unique_space.get_messages("chat", tool_token)
+    assert unique_space.get_data("notes/a", tool_token)["path"] == "notes/a"
+
+    set_tool_definition(
+        unique_space, admin_kp, admin_token, tool,
+        expires_at=int(time.time() * 1000) - 1,
+    )
+
+    # M9 membership and stateless JWT verification deliberately still succeed.
+    assert unique_space.is_active_member(tool["id"])
+    assert unique_space.verify_jwt(tool_token)["id"] == tool["id"]
+    with pytest.raises(ValueError, match="expired"):
+        authenticate_with_challenge(unique_space, tool["id"], tool["private"])
+    with pytest.raises(ValueError, match="expired"):
+        unique_space.refresh_jwt(tool_token)
+
+    read_attempts = [
+        lambda: unique_space.get_messages("state", tool_token),
+        lambda: unique_space.get_messages("chat", tool_token),
+        lambda: unique_space.get_message_by_hash("state", state_head, tool_token),
+        lambda: unique_space.get_message_by_hash("chat", chat_head, tool_token),
+        lambda: unique_space.get_state("profiles/alice", tool_token),
+        lambda: unique_space.get_data("notes/a", tool_token),
+    ]
+    for attempt in read_attempts:
+        with pytest.raises(ValueError, match="expired"):
+            attempt()
+
+    # Expiry is tool-specific; an active user's existing JWT is unaffected.
+    assert unique_space.get_messages("state", user_token)
+    assert unique_space.get_messages("chat", user_token)
+    assert unique_space.get_message_by_hash("chat", chat_head, user_token)
+    assert unique_space.get_state("profiles/alice", user_token)
+    assert unique_space.get_data("notes/a", user_token)["path"] == "notes/a"
+    assert unique_space.refresh_jwt(user_token)["token"]
+
+
+def test_m4c_expiry_boundary_is_valid_until_now_is_greater(unique_space, admin):
+    admin_kp, admin_token = admin
+    tool = make_keypair(tool=True)
+    add_tool(unique_space, admin_kp, admin_token, tool)
+    tool_token = authenticate_with_challenge(unique_space, tool["id"], tool["private"])
+    expires_at = int(time.time() * 1000) + 60_000
+    set_tool_definition(unique_space, admin_kp, admin_token, tool, expires_at=expires_at)
+
+    assert unique_space.check_current_access(tool["id"], now=expires_at)["expires_at"] == expires_at
+    assert unique_space.verify_jwt(tool_token)["id"] == tool["id"]
+    with pytest.raises(ValueError, match="expired"):
+        unique_space.check_current_access(tool["id"], now=expires_at + 1)
+
+
+@pytest.mark.parametrize("expires_at", [
+    True,
+    "never",
+    float("nan"),
+    float("inf"),
+    float("-inf"),
+    SAFE_INTEGER_MAX + 1,
+    -SAFE_INTEGER_MAX - 1,
+    [],
+    {},
+], ids=["bool", "string", "nan", "infinity", "negative-infinity", "too-large", "too-small", "list", "object"])
+def test_m4c_malformed_expiry_fails_closed_for_login_refresh_and_reads(
+    unique_space, admin, expires_at
+):
+    admin_kp, admin_token = admin
+    tool = make_keypair(tool=True)
+    add_tool(unique_space, admin_kp, admin_token, tool)
+    set_space_state(unique_space, "profiles/alice", {"name": "alice"}, admin_token, admin_kp)
+    tool_token = authenticate_with_challenge(unique_space, tool["id"], tool["private"])
+    set_tool_definition(unique_space, admin_kp, admin_token, tool, expires_at=expires_at)
+
+    assert unique_space.is_active_member(tool["id"])
+    assert unique_space.verify_jwt(tool_token)["id"] == tool["id"]
+    attempts = [
+        lambda: authenticate_with_challenge(unique_space, tool["id"], tool["private"]),
+        lambda: unique_space.refresh_jwt(tool_token),
+        lambda: unique_space.get_messages("state", tool_token),
+        lambda: unique_space.get_state("profiles/alice", tool_token),
+    ]
+    for attempt in attempts:
+        with pytest.raises(ValueError, match="bad expires_at"):
+            attempt()
+    assert unique_space._stream_allowed(tool["id"], "state", int(time.time() * 1000)) is None
+
+
+@pytest.mark.parametrize("bad_limit", [
+    -1,
+    SAFE_INTEGER_MAX + 1,
+    1.0,
+    True,
+    "1",
+    float("nan"),
+    float("inf"),
+], ids=["negative", "too-large", "float", "bool", "string", "nan", "infinity"])
+def test_m4c_malformed_use_limit_is_write_only_not_a_read_or_login_expiry(
+    unique_space, admin, bad_limit
+):
+    """Before M4c, malformed limits failed writes but did not block login/reads."""
+    admin_kp, admin_token = admin
+    tool = make_keypair(tool=True)
+    set_tool_definition(unique_space, admin_kp, admin_token, tool, use_limit=bad_limit)
+    for cap_id, cap in {"write": NOTES_WRITE, "chat": CHAT_READ}.items():
+        set_space_state(
+            unique_space, f"auth/tools/{tool['id']}/rights/{cap_id}", cap,
+            admin_token, admin_kp,
+        )
+    set_space_state(unique_space, "profiles/alice", {"name": "alice"}, admin_token, admin_kp)
+    post_topic_message(unique_space, "chat", "hello", admin_token, admin_kp)
+
+    # No expires_at is set: current access retains its prior behavior.
+    tool_token = authenticate_with_challenge(unique_space, tool["id"], tool["private"])
+    assert unique_space.refresh_jwt(tool_token)["token"]
+    assert unique_space.get_messages("state", tool_token)
+    assert unique_space.get_messages("chat", tool_token)
+    assert unique_space.get_state("profiles/alice", tool_token)
+    assert unique_space._stream_allowed(tool["id"], "chat", int(time.time() * 1000)) is True
+
+    with pytest.raises(ValueError, match="bad use_limit"):
+        set_space_state(unique_space, "notes/x", {"x": 1}, tool_token, tool)
+
+
+def test_m4c_valid_exhausted_use_limit_still_allows_login_reads_and_streams(unique_space, admin):
+    admin_kp, admin_token = admin
+    tool = make_keypair(tool=True)
+    set_tool_definition(unique_space, admin_kp, admin_token, tool, use_limit=1)
+    for cap_id, cap in {
+        "write": NOTES_WRITE,
+        "chat": CHAT_READ,
+        "data": DATA_READ,
+    }.items():
+        set_space_state(
+            unique_space, f"auth/tools/{tool['id']}/rights/{cap_id}", cap,
+            admin_token, admin_kp,
+        )
+    post_topic_message(unique_space, "chat", "hello", admin_token, admin_kp)
+    write_data(unique_space, "notes/a", {"a": 1}, admin_token, admin_kp)
+    tool_token = authenticate_with_challenge(unique_space, tool["id"], tool["private"])
+
+    set_space_state(unique_space, "notes/consumed", {"n": 1}, tool_token, tool)
+    usage = unique_space.message_store.get_tool_usage(unique_space.space_id, tool["id"])
+    assert usage["use_count"] == 1
+    with pytest.raises(ValueError, match="exceeded use limit"):
+        set_space_state(unique_space, "notes/blocked", {"n": 2}, tool_token, tool)
+
+    # Exhaustion is not expiry and must not contaminate current-access checks.
+    assert authenticate_with_challenge(unique_space, tool["id"], tool["private"])
+    assert unique_space.refresh_jwt(tool_token)["token"]
+    assert unique_space.get_messages("state", tool_token)
+    assert unique_space.get_messages("chat", tool_token)
+    assert unique_space.get_state("notes/consumed", tool_token)
+    assert unique_space.get_data("notes/a", tool_token)["path"] == "notes/a"
+    assert unique_space._stream_allowed(tool["id"], "chat", int(time.time() * 1000)) is True

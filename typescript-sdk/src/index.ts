@@ -60,6 +60,7 @@ export type {
   WebSocketOptions,
   Tool,
   ToolCreated,
+  InvitationOptions,
   // OPAQUE types
   OpaqueRegisterInitRequest,
   OpaqueRegisterInitResponse,
