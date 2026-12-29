@@ -279,86 +279,57 @@ class TestState:
 
 
 class TestBlobs:
-    """Test blob upload/download endpoints"""
-
-    @staticmethod
-    def _fix_minio_url(url: str) -> str:
-        """
-        Fix MinIO presigned URLs for local testing.
-
-        In Docker, the backend uses 'minio:9000' as the endpoint, but from
-        the host machine we need to use 'localhost:9000'.
-        """
-        return url.replace("http://minio:9000", "http://localhost:9000")
+    """Test direct and presigned-POST blob upload/download endpoints."""
 
     def test_upload_and_download_blob(self, e2e_backend_url, e2e_auth_token):
-        """Should be able to upload and download blobs"""
         space_id = e2e_auth_token['space_id']
         token = e2e_auth_token['token']
-
-        # Create test blob content
         blob_content = b"This is test blob content for e2e testing!"
-
-        # Blob ID must be a proper typed identifier (hash of content)
         blob_id = CryptoUtils.compute_blob_id(blob_content)
+        auth = {"Authorization": f"Bearer {token}"}
 
-        # Use a fresh client that doesn't follow redirects automatically
         with httpx.Client(base_url=e2e_backend_url, timeout=30.0, follow_redirects=False) as client:
-            # Upload blob
-            response = client.put(
-                f"/spaces/{space_id}/blobs/{blob_id}",
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Content-Type": "application/octet-stream"
-                },
-                content=blob_content
+            response = client.post(
+                f"/spaces/{space_id}/blobs/{blob_id}/uploads",
+                headers=auth,
             )
-
-            # Check response - might be 201 (direct) or 307 (redirect to MinIO)
-            if response.status_code == 307:
-                # Follow redirect to MinIO (pre-signed URL, no auth needed)
-                upload_url = response.headers.get("location")
-                assert upload_url is not None, "No redirect location for upload"
-
-                # Fix MinIO URL for local testing
-                upload_url = self._fix_minio_url(upload_url)
-
-                # The presigned URL requires a SHA256 checksum header that matches the blob_id
-                # Extract the checksum from the URL or compute it from the content
-                import hashlib
-                checksum_sha256 = base64.b64encode(hashlib.sha256(blob_content).digest()).decode('ascii')
-
-                # Upload directly to MinIO using pre-signed URL
-                upload_response = httpx.put(
-                    upload_url,
+            if response.status_code == 409 and response.json().get("code") == "DIRECT_UPLOAD_REQUIRED":
+                response = client.put(
+                    f"/spaces/{space_id}/blobs/{blob_id}",
+                    headers={**auth, "Content-Type": "application/octet-stream"},
                     content=blob_content,
-                    headers={
-                        "Content-Type": "application/octet-stream",
-                        "x-amz-checksum-sha256": checksum_sha256
-                    }
                 )
-                assert upload_response.status_code in (200, 201), f"MinIO upload failed: {upload_response.text}"
+            assert response.status_code == 201, response.text
+            upload = response.json()
+            assert upload["blob_id"] == blob_id
+
+            if "upload_url" in upload:
+                # The configured public_endpoint_url is already reachable from
+                # the host; do not rewrite a signed URL or its form fields.
+                upload_response = httpx.post(
+                    upload["upload_url"],
+                    data=upload["upload_fields"],
+                    files={"file": ("blob", blob_content, "application/octet-stream")},
+                    trust_env=False,
+                    follow_redirects=False,
+                )
+                assert upload_response.status_code == 201, upload_response.text
+                completed = client.post(
+                    f"/spaces/{space_id}/blobs/{blob_id}/uploads/{upload['upload_id']}/complete",
+                    headers=auth,
+                )
+                assert completed.status_code == 200, completed.text
+                assert completed.json() == {"blob_id": blob_id, "size": len(blob_content)}
             else:
-                assert response.status_code == 201, f"Upload failed: {response.text}"
+                assert upload["size"] == len(blob_content)
 
-            # Download blob
-            response = client.get(
-                f"/spaces/{space_id}/blobs/{blob_id}",
-                headers={"Authorization": f"Bearer {token}"}
-            )
-
-            # Check response - might be 200 (direct) or 307 (redirect to MinIO)
-            if response.status_code == 307:
-                # Follow redirect to MinIO (pre-signed URL)
-                download_url = response.headers.get("location")
-                assert download_url is not None, "No redirect location for download"
-
-                # Fix MinIO URL for local testing
-                download_url = self._fix_minio_url(download_url)
-
-                download_response = httpx.get(download_url)
-                assert download_response.status_code == 200, f"MinIO download failed: {download_response.text}"
+            response = client.get(f"/spaces/{space_id}/blobs/{blob_id}", headers=auth)
+            assert response.status_code == 200, response.text
+            if "application/json" in response.headers.get("content-type", ""):
+                download = response.json()
+                assert download["blob_id"] == blob_id
+                download_response = httpx.get(download["download_url"], trust_env=False)
+                assert download_response.status_code == 200, download_response.text
                 assert download_response.content == blob_content
             else:
-                assert response.status_code == 200, f"Download failed: {response.text}"
                 assert response.content == blob_content

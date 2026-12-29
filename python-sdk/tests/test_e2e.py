@@ -9,6 +9,7 @@ import json
 
 from reeeductio import Space, Ed25519KeyPair, generate_keypair, NotFoundError
 from reeeductio.exceptions import ReeeductioError
+from reeeductio.blobs import compute_blob_id
 
 pytestmark = pytest.mark.e2e
 
@@ -177,7 +178,8 @@ class TestPlaintextBlobs:
     def test_upload_and_download(self, space):
         data = b"blob content here"
         created = space.upload_plaintext_blob(data)
-        assert created.blob_id is not None
+        assert created.blob_id == compute_blob_id(data)
+        assert created.size == len(data)
 
         downloaded = space.download_plaintext_blob(created.blob_id)
         assert downloaded == data

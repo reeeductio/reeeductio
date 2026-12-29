@@ -8,6 +8,7 @@ import pytest
 import pytest_asyncio
 
 from reeeductio import AsyncSpace, Ed25519KeyPair, generate_keypair, NotFoundError
+from reeeductio.blobs import compute_blob_id
 
 pytestmark = [pytest.mark.e2e, pytest.mark.asyncio]
 
@@ -155,7 +156,8 @@ class TestAsyncPlaintextBlobs:
     async def test_upload_and_download(self, space):
         data = b"async blob content"
         created = await space.upload_plaintext_blob(data)
-        assert created.blob_id is not None
+        assert created.blob_id == compute_blob_id(data)
+        assert created.size == len(data)
 
         downloaded = await space.download_plaintext_blob(created.blob_id)
         assert downloaded == data

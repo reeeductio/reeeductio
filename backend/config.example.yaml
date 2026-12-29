@@ -42,6 +42,10 @@ blob_store:
 #   # Optional: Custom endpoint for MinIO or other S3-compatible storage
 #   # endpoint_url: https://minio.example.com
 #   presigned_url_expiration: 3600
+#   # Presigned attempts are disabled until the operator verifies these
+#   # capabilities with oversize and correct-checksum/different-bytes tests.
+#   presigned_post_size_enforced: false
+#   presigned_post_checksum_enforced: false
 
 # Option 3: SQLite blob storage
 # blob_store:

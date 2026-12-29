@@ -1272,6 +1272,48 @@ class Space:
         """
         return self._authorize_blob(user_id, token, "delete", blob_id, blob_metadata)
 
+    def create_blob_upload_attempt(
+        self, user_id: str, token: str, blob_id: str, max_size: int
+    ) -> Optional[dict]:
+        """Authorize and create a presigned attempt, or return None for direct stores."""
+        if not self.blob_store:
+            raise ValueError("Blob store not configured for this space")
+        if not self.blob_store.supports_presigned_uploads:
+            return None
+
+        # Initiation is a write: access/expiry, use-limit validation, and one
+        # atomic reservation all apply before any backend-side attempt exists.
+        use_limit = self._tool_write_gate(user_id, int(time.time() * 1000))
+        self.authorize_blob_upload(user_id, token, blob_id)
+        reserved = self._reserve_tool_use(user_id, use_limit)
+        try:
+            attempt = self.blob_store.create_upload_attempt(
+                blob_id, self.space_id, user_id, max_size
+            )
+        except Exception:
+            self._release_tool_use(user_id, reserved)
+            raise
+        if attempt is None:
+            # Direct-only store: the following direct upload performs its own
+            # gate and reservation, so do not leave this speculative use counted.
+            self._release_tool_use(user_id, reserved)
+        return attempt
+
+    def complete_blob_upload(
+        self, user_id: str, token: str, blob_id: str, upload_id: str, max_size: int
+    ) -> dict:
+        """Complete a presigned attempt without charging or rechecking its use count."""
+        if not self.blob_store:
+            raise ValueError("Blob store not configured for this space")
+
+        # _authorize_blob verifies the JWT, active membership, current access /
+        # expiry, and create permission. Deliberately do not call the full
+        # _tool_write_gate: a use_limit=1 tool paid when the attempt was issued.
+        self.authorize_blob_upload(user_id, token, blob_id)
+        return self.blob_store.complete_upload_attempt(
+            blob_id, self.space_id, user_id, upload_id, max_size
+        )
+
     def upload_blob(self, user_id: str, token: str, blob_id: str, blob_data: bytes) -> dict:
         """
         Upload a blob to the space with authorization and validation.
@@ -1403,8 +1445,11 @@ class Space:
         # Expiry applies to deletes too; this does not add use-limit accounting.
         self.check_current_access(user_id)
 
-        # Get blob metadata for authorization
+        # Get blob metadata for authorization. If a prior delete was
+        # interrupted, retained deletion metadata allows an authorized retry.
         metadata = self.blob_store.get_blob_metadata(blob_id)
+        if not metadata:
+            metadata = self.blob_store.get_blob_deletion_metadata(blob_id)
         if not metadata:
             raise ValueError("Blob not found")
 

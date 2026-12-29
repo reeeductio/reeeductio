@@ -60,6 +60,61 @@ logging:
   enable_access_log: true
 ```
 
+## S3 presigned uploads
+
+Presigned uploads use metadata-only initiation, a staging prefix, and an
+authenticated completion call. The backend never creates a blob reference merely
+because a URL was issued, and SDKs do not send bytes to the backend during
+initiation. Presigned attempts are **disabled by default**. After testing your
+S3 implementation with an oversize canary and with different bytes accompanied
+by the correct checksum field, opt in explicitly:
+
+```yaml
+blob_store:
+  presigned_post_size_enforced: true       # required for any presigned attempt
+  presigned_post_checksum_enforced: true   # optional fast path; false always streams and hashes
+```
+
+If size enforcement is not verified, leave the first flag false and use direct
+PUT. If only checksum enforcement is unverified, attempts may remain enabled but
+completion always streams and hashes the staged bytes, even if a checksum claim
+is present. Configure an **operator-managed** lifecycle rule that expires objects
+under `staging/`;
+the backend only warns if it cannot find one and never replaces your bucket's
+lifecycle configuration. For example, merge this rule with any existing rules:
+
+```json
+{
+  "Rules": [{
+    "ID": "reeeductio-staging-cleanup",
+    "Status": "Enabled",
+    "Filter": {"Prefix": "staging/"},
+    "Expiration": {"Days": 1}
+  }]
+}
+```
+
+S3 lifecycle expiration is at least one day, intentionally longer than the
+attempt-completion window. Rules may cover `staging/` as a parent or cover
+`staging/attempts/` and `staging/objects/` separately, including `Filter.And.Prefix`.
+Keep `presigned_url_expiration` at or below the covering lifecycle period so attempt
+records are not removed while attempts are still valid. The backend needs read access
+to the lifecycle configuration for startup warnings, but does not need permission to
+change it.
+Generation-scoped canonical objects under `blobs/*.objects/` are not covered by
+the staging rule; reconcile unreferenced generations after crashes or failed
+completions as part of normal storage maintenance.
+
+Bucket CORS must allow cross-origin **POST** for uploads and **GET** for downloads,
+plus the required form/header fields. Set `public_endpoint_url` to the exact
+reachable origin used by clients; signed URLs and form fields must not be rewritten.
+`server.max_blob_size` also caps each attempt and must not exceed 5 GiB because
+single POST and `CopyObject` operations have that limit.
+
+Deploy this protocol to a fresh bucket/spaces and upgrade all backend instances
+together. References created by the old eager-upload bug are not repaired; an
+existing deployment needs a separate audit and cleanup before migration.
+
 ## Docker Compose (production)
 
 ```yaml

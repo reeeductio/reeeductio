@@ -608,7 +608,8 @@ def s3_emulator(request):
             'endpoint_url': endpoint_url,
             'access_key_id': access_key,
             'secret_access_key': secret_key,
-            'region_name': region
+            'region_name': region,
+            'ephemeral': False,
         }
         return
 
@@ -618,8 +619,10 @@ def s3_emulator(request):
             from testcontainers.minio import MinioContainer
             import time
 
-            # Create MinIO container with default credentials
-            container = MinioContainer()
+            # Pin the exact image used by the M8 compatibility spikes.
+            container = MinioContainer(
+                image="ghcr.io/coollabsio/minio@sha256:69b55a1c1c5dc285ce04db96689f5b2102317fc77a50680a1874ca6efd1c87f9"
+            )
             container.start()
 
             # Get connection details from container
@@ -633,7 +636,8 @@ def s3_emulator(request):
                 'endpoint_url': endpoint,
                 'access_key_id': container.access_key,
                 'secret_access_key': container.secret_key,
-                'region_name': 'us-east-1'
+                'region_name': 'us-east-1',
+                'ephemeral': True,
             }
 
             # Give MinIO time to initialize
@@ -664,7 +668,8 @@ def s3_emulator(request):
             'endpoint_url': os.environ.get('S3_ENDPOINT_URL'),
             'access_key_id': access_key,
             'secret_access_key': secret_key,
-            'region_name': os.environ.get('S3_REGION_NAME', 'us-east-1')
+            'region_name': os.environ.get('S3_REGION_NAME', 'us-east-1'),
+            'ephemeral': False,
         }
     else:
         pytest.skip(
@@ -675,15 +680,16 @@ def s3_emulator(request):
 
 
 def _cleanup_s3_blobs(s3_client, bucket_name):
-    """Helper to delete all objects with 'blobs/' prefix"""
+    """Delete canonical and temporary objects between S3 tests."""
     from botocore.exceptions import ClientError
     try:
         paginator = s3_client.get_paginator('list_objects_v2')
-        for page in paginator.paginate(Bucket=bucket_name, Prefix='blobs/'):
-            if 'Contents' in page:
-                for obj in page['Contents']:
-                    # Delete objects one at a time (MinIO doesn't support batch delete well)
-                    s3_client.delete_object(Bucket=bucket_name, Key=obj['Key'])
+        for prefix in ("blobs/", "staging/"):
+            for page in paginator.paginate(Bucket=bucket_name, Prefix=prefix):
+                if 'Contents' in page:
+                    for obj in page['Contents']:
+                        # Delete objects one at a time (MinIO doesn't support batch delete well)
+                        s3_client.delete_object(Bucket=bucket_name, Key=obj['Key'])
     except ClientError as e:
         # Ignore "bucket doesn't exist" errors
         if e.response.get('Error', {}).get('Code') not in ('NoSuchBucket', '404'):
@@ -707,10 +713,37 @@ def s3_blob_store(s3_emulator, request):
         access_key_id=s3_emulator['access_key_id'],
         secret_access_key=s3_emulator['secret_access_key'],
         region_name=s3_emulator['region_name'],
-        presigned_url_expiration=300  # 5 minutes for tests
+        presigned_url_expiration=300,  # 5 minutes for tests
+        presigned_post_size_enforced=True,
+        presigned_post_checksum_enforced=True,
     )
 
     store = S3BlobStore(config)
+
+    if s3_emulator.get('ephemeral'):
+        # Test-infrastructure setup only; production lifecycle remains an
+        # operator responsibility. Preserve any other rules in the test bucket.
+        from botocore.exceptions import ClientError
+        try:
+            response = store.s3_client.get_bucket_lifecycle_configuration(
+                Bucket=config.bucket_name
+            )
+            rules = response.get('Rules', [])
+        except ClientError as e:
+            if e.response.get('Error', {}).get('Code') != 'NoSuchLifecycleConfiguration':
+                raise
+            rules = []
+        rules = [rule for rule in rules if rule.get('ID') != 'm8-staging-cleanup']
+        rules.append({
+            'ID': 'm8-staging-cleanup',
+            'Status': 'Enabled',
+            'Filter': {'Prefix': 'staging/'},
+            'Expiration': {'Days': 1},
+        })
+        store.s3_client.put_bucket_lifecycle_configuration(
+            Bucket=config.bucket_name,
+            LifecycleConfiguration={'Rules': rules},
+        )
 
     # Cleanup before test to ensure isolation (previous test may have left data)
     _cleanup_s3_blobs(store.s3_client, config.bucket_name)

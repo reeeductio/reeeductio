@@ -237,13 +237,43 @@ PUT /spaces/{space_id}/blobs/{blob_id}
 { "blob_id": "B...", "size": 102400 }
 ```
 
-For S3-backed deployments the response may instead be:
+For S3-backed deployments, initiate a staging attempt separately with no request
+body:
 
-```json
-{ "blob_id": "B...", "upload_url": "https://..." }
+```
+POST /spaces/{space_id}/blobs/{blob_id}/uploads
 ```
 
-In that case, upload the raw bytes directly to `upload_url` via HTTP `PUT`.
+Direct-only stores return `409` with `code: DIRECT_UPLOAD_REQUIRED`, and SDKs then
+use the direct `PUT` above. A presigned initiation returns:
+
+```json
+{
+  "blob_id": "B...",
+  "upload_url": "https://...",
+  "upload_id": "43-character-base64url-id",
+  "upload_fields": { "key": "staging/objects/...", "policy": "...", "signature": "..." }
+}
+```
+
+Initiation creates **no blob reference**. Submit `upload_fields` and the bytes as
+a multipart form POST to `upload_url` (with the file part last), then complete:
+
+```
+POST /spaces/{space_id}/blobs/{blob_id}/uploads/{upload_id}/complete
+```
+
+Completion requires the same bearer authentication, rechecks current membership,
+tool expiry, and `create` permission, verifies the staged size and SHA-256, and
+returns `{ "blob_id": "B...", "size": 102400 }` only after creating the reference.
+It does not charge a second tool use. Repeating a completed call is idempotent
+while its reference assignment is unchanged; it cannot recreate a reference after
+removal or a later remove/re-add.
+
+The POST policy enforces `server.max_blob_size`, and completion checks it again.
+Errors include `400` for malformed/mismatched attempts or checksum failures,
+`404` for unknown attempts or missing staging, `409` for conflicts, `410` for
+expiry, and `413` for oversize content.
 
 ---
 

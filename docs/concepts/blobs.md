@@ -15,16 +15,26 @@ sequenceDiagram
     participant O as Object Store (MinIO/S3)
 
     C->>C: Encrypt file with blob key
-    C->>S: POST /spaces/{id}/blobs (metadata)
-    S-->>C: {blob_id, upload_url}
-    C->>O: PUT upload_url (encrypted bytes)
+    C->>S: POST /spaces/{id}/blobs/{blob_id}/uploads (metadata only)
+    S-->>C: {blob_id, upload_url, upload_id, upload_fields}
+    note over S,O: Attempt recorded; no blob reference yet
+    C->>O: POST multipart form (encrypted bytes)
+    O-->>C: 201 Created
+    C->>S: POST /spaces/{id}/blobs/{blob_id}/uploads/{upload_id}/complete
+    note over S,O: Verify size + SHA-256, promote, then create reference
+    S-->>C: {blob_id, size}
     note over C,O: Server never sees plaintext
 
-    C->>S: GET /spaces/{id}/blobs/{blob_id}/download
+    C->>S: GET /spaces/{id}/blobs/{blob_id}
     S-->>C: {download_url}
     C->>O: GET download_url (encrypted bytes)
     C->>C: Decrypt with blob key
 ```
+
+For S3-backed storage, uploading to the presigned URL alone does not make a blob
+visible in a space. The backend must verify the staged bytes and complete the
+attempt before creating its reference. This prevents a member from attaching a
+known blob ID from another space without uploading its content.
 
 ## Blob IDs
 

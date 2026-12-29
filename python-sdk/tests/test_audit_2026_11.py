@@ -7,6 +7,7 @@ from regression. Fixed findings run without expected-failure markers.
 
 import base64
 import dataclasses
+from email.parser import BytesParser
 import json
 import time
 
@@ -251,34 +252,79 @@ def test_blob_upload_does_not_trust_the_server_blob_id():
 
 
 class BlobServer:
-    """
-    Fake of the blob endpoints plus an S3 host.
-
-    `served` is what GET returns for a blob: raw bytes, or a presigned URL on
-    `s3_host` (when `presign` is set). `s3` holds what the S3 host returns.
-    `upload_reply` is the JSON body returned for a PUT.
-    """
+    """Fake of the direct/presigned blob endpoints plus an S3 host."""
 
     def __init__(self):
         self.served: dict[str, bytes] = {}
         self.s3: dict[str, bytes] = {}
-        self.presign: str | None = None  # base URL for presigned links, e.g. "https://s3.example"
-        self.upload_reply: dict | None = None
+        self.presign: str | None = None  # base URL for presigned downloads
+        self.upload_reply: object = None
+        self.upload_status = 201
+        self.direct_required: bool | None = None
+        self.completion_reply: object = None
+        self.completion_status = 200
+        self.completion_response: httpx.Response | None = None
+        self.s3_status = 201
         self.download_url: str | None = None  # served as-is instead of a presigned link, if set
         self.s3_puts: list[str] = []
+        self.s3_posts: list[httpx.Request] = []
+        self.initiations: list[httpx.Request] = []
+        self.attempt_initiations: list[httpx.Request] = []
+        self.completions: list[httpx.Request] = []
+        self.s3_file_size: int | None = None
+        self.s3_file_content: bytes | None = None
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if request.url.host not in ("api", "x"):
-            # The S3 host
+            # The S3 host. Parse the actual file part for completion size.
             key = path.strip("/")
+            if request.method == "POST":
+                self.s3_posts.append(request)
+                message = BytesParser().parsebytes(
+                    b"Content-Type: " + request.headers["content-type"].encode() + b"\r\n\r\n" + request.content
+                )
+                for part in message.walk():
+                    if part.get_content_maintype() == "multipart":
+                        continue
+                    if part.get_param("name", header="content-disposition") == "file":
+                        self.s3_file_content = part.get_payload(decode=True)
+                        self.s3_file_size = len(self.s3_file_content)
+                return httpx.Response(self.s3_status, text="S3 rejected upload" if self.s3_status != 201 else "")
             if request.method == "PUT":
                 self.s3_puts.append(str(request.url))
-                return httpx.Response(200)
+                return httpx.Response(405)
             return httpx.Response(200, content=self.s3.get(key, b""))
-        blob_id = path.rsplit("/", 1)[-1]
+        parts = path.strip("/").split("/")
+        blob_id = parts[3]
+        if request.method == "POST" and path.endswith("/uploads"):
+            self.attempt_initiations.append(request)
+            if self.upload_status != 201:
+                return httpx.Response(self.upload_status, json=self.upload_reply)
+            if self.direct_required is False:
+                return httpx.Response(201, json=self.upload_reply or {})
+            presigned = isinstance(self.upload_reply, dict) and any(
+                key in self.upload_reply for key in ("upload_url", "upload_id", "upload_fields")
+            )
+            if self.direct_required or not presigned:
+                return httpx.Response(409, json={"code": "DIRECT_UPLOAD_REQUIRED"})
+            return httpx.Response(201, json=self.upload_reply)
         if request.method == "PUT":
-            return httpx.Response(200, json=self.upload_reply or {"blob_id": blob_id, "size": len(request.content)})
+            self.initiations.append(request)
+            reply = self.upload_reply if self.upload_reply is not None else {
+                "blob_id": blob_id,
+                "size": len(request.content),
+            }
+            return httpx.Response(201, json=reply)
+        if request.method == "POST" and path.endswith("/complete"):
+            self.completions.append(request)
+            if self.completion_response is not None:
+                return self.completion_response
+            reply = self.completion_reply if self.completion_reply is not None else {
+                "blob_id": blob_id,
+                "size": self.s3_file_size if self.s3_file_size is not None else 0,
+            }
+            return httpx.Response(self.completion_status, json=reply)
         if self.download_url is not None:
             return httpx.Response(200, json={"blob_id": blob_id, "download_url": self.download_url})
         if self.presign is not None:
@@ -289,7 +335,7 @@ class BlobServer:
 
 @pytest.fixture
 def blob_server(monkeypatch):
-    """A BlobServer that also answers the SDK's direct S3 requests (httpx.get/put and new AsyncClients)."""
+    """A BlobServer that also answers the SDK's direct S3 requests and clean AsyncClients."""
     srv = BlobServer()
     transport = httpx.MockTransport(srv.handler)
     for client_cls in (httpx.Client, httpx.AsyncClient):
@@ -312,6 +358,21 @@ def _blob_space(server, owner, cls):
 
 REAL = b"the real document"
 REAL_ID = blobs.compute_blob_id(REAL)
+UPLOAD_ID = base64.urlsafe_b64encode(bytes(range(32))).decode("ascii").rstrip("=")
+
+
+def _presigned_upload_reply(
+    *,
+    blob_id: str = REAL_ID,
+    url: object = "https://s3.example/up",
+    upload_id: object = UPLOAD_ID,
+) -> dict:
+    return {
+        "blob_id": blob_id,
+        "upload_url": url,
+        "upload_id": upload_id,
+        "upload_fields": {"key": f"staging/{UPLOAD_ID}/{blob_id}"},
+    }
 
 
 @pytest.mark.parametrize("presign", [None, "https://s3.example", "http://localhost:9000"],
@@ -372,7 +433,7 @@ def test_h3_presigned_url_allowed(ok):
 @pytest.mark.parametrize("reply", [
     {"blob_id": blobs.compute_blob_id(b"other"), "size": len(REAL)},
     {"blob_id": REAL_ID, "size": 1},
-    {"blob_id": blobs.compute_blob_id(b"other"), "upload_url": "https://s3.example/x"},
+    _presigned_upload_reply(blob_id=blobs.compute_blob_id(b"other")),
 ], ids=["wrong-id", "wrong-size", "presigned-wrong-id"])
 @both_classes
 async def test_h3_upload_rejects_a_different_server_blob_id(owner, blob_server, cls, reply):
@@ -385,23 +446,189 @@ async def test_h3_upload_rejects_a_different_server_blob_id(owner, blob_server, 
 @both_classes
 async def test_h3_upload_returns_local_id(owner, blob_server, cls):
     space = _blob_space(blob_server, owner, cls)
-    result = await call(space.upload_plaintext_blob(REAL))
-    assert (result.blob_id, result.size) == (REAL_ID, len(REAL))
+    for _ in range(2):  # Direct backend uploads are idempotent with HTTP 201.
+        result = await call(space.upload_plaintext_blob(REAL))
+        assert (result.blob_id, result.size) == (REAL_ID, len(REAL))
+    assert len(blob_server.initiations) == 2
+    assert blob_server.s3_posts == []
+    assert blob_server.completions == []
 
-    blob_server.upload_reply = {"blob_id": REAL_ID, "upload_url": "https://s3.example/up"}
+
+@both_classes
+async def test_m8_presigned_post_then_authenticated_completion(owner, blob_server, cls):
+    reply = _presigned_upload_reply()
+    reply["upload_fields"] = {
+        "key": "staging/key",
+        "Success_Action_Status": "201",
+        "x-amz-meta-purpose": "m8",
+    }
+    blob_server.upload_reply = reply
+    space = _blob_space(blob_server, owner, cls)
+    space._test_client.headers["Authorization"] = "Bearer backend-token"
+
     result = await call(space.upload_plaintext_blob(REAL))
+
     assert (result.blob_id, result.size) == (REAL_ID, len(REAL))
-    assert blob_server.s3_puts == ["https://s3.example/up"]
+    assert len(blob_server.attempt_initiations) == 1
+    assert blob_server.attempt_initiations[0].content == b""
+    assert blob_server.s3_file_content == REAL
+    assert blob_server.s3_file_size == len(REAL)
+    assert blob_server.s3_puts == []
+    assert len(blob_server.s3_posts) == 1
+    assert len(blob_server.completions) == 1
+    post = blob_server.s3_posts[0]
+    assert post.method == "POST"
+    assert str(post.url) == "https://s3.example/up"
+    assert post.headers["content-type"].startswith("multipart/form-data; boundary=")
+    assert "authorization" not in post.headers
+    body = post.content
+    assert b'name="key"' in body
+    assert b'name="x-amz-meta-purpose"' in body
+    assert b'name="Success_Action_Status"' not in body
+    assert body.count(b'name="success_action_status"') == 1
+    assert REAL in body
+    last_part = body.rfind(b"Content-Disposition: form-data; name=")
+    assert body[last_part:].startswith(b'Content-Disposition: form-data; name="file"')
+
+    completion = blob_server.completions[0]
+    assert completion.method == "POST"
+    assert completion.url.path == f"/spaces/{space.space_id}/blobs/{REAL_ID}/uploads/{UPLOAD_ID}/complete"
+    assert completion.headers["authorization"] == "Bearer backend-token"
 
 
 @pytest.mark.parametrize("url", ["http://s3.example/up", "ftp://s3.example/up"])
 @both_classes
 async def test_h3_presigned_upload_url_must_be_https(owner, blob_server, cls, url):
-    blob_server.upload_reply = {"blob_id": REAL_ID, "upload_url": url}
+    blob_server.upload_reply = _presigned_upload_reply(url=url)
     space = _blob_space(blob_server, owner, cls)
     with pytest.raises(BlobError, match="https"):
         await call(space.upload_plaintext_blob(REAL))
     assert blob_server.s3_puts == []
+    assert blob_server.s3_posts == []
+    assert blob_server.completions == []
+
+
+@pytest.mark.parametrize("reply", [
+    {"blob_id": REAL_ID, "upload_url": "https://s3.example/up", "upload_fields": {}},
+    {"blob_id": REAL_ID, "upload_url": "https://s3.example/up", "upload_id": UPLOAD_ID},
+    {"blob_id": REAL_ID, "upload_id": UPLOAD_ID, "upload_fields": {}},
+    _presigned_upload_reply(upload_id=None),
+    _presigned_upload_reply(upload_id=UPLOAD_ID[:-1]),
+    _presigned_upload_reply(upload_id=UPLOAD_ID + "="),
+    _presigned_upload_reply(upload_id=UPLOAD_ID[:-1] + "B"),
+    _presigned_upload_reply(upload_id="+" * 43),
+], ids=[
+    "missing-id", "missing-fields", "missing-url", "null-id",
+    "short-id", "padded-id", "noncanonical-id", "base64-id",
+])
+@both_classes
+async def test_m8_presigned_upload_validates_initiation(owner, blob_server, cls, reply):
+    blob_server.upload_reply = reply
+    space = _blob_space(blob_server, owner, cls)
+    with pytest.raises(BlobError):
+        await call(space.upload_plaintext_blob(REAL))
+    assert blob_server.s3_posts == []
+    assert blob_server.completions == []
+
+
+@pytest.mark.parametrize("fields", [
+    None,
+    [],
+    {"file": "attacker-controlled"},
+    {"FiLe": "attacker-controlled"},
+    {"Success_Action_Redirect": "https://evil.example"},
+    {"success_action_status": "200"},
+    {"Success_Action_Status": 201},
+    {"key": 42},
+], ids=["null", "list", "file", "mixed-case-file", "redirect", "wrong-status", "nonstring-status", "nonstring-value"])
+@both_classes
+async def test_m8_presigned_upload_rejects_malformed_fields(owner, blob_server, cls, fields):
+    reply = _presigned_upload_reply()
+    reply["upload_fields"] = fields
+    blob_server.upload_reply = reply
+    space = _blob_space(blob_server, owner, cls)
+    with pytest.raises(BlobError):
+        await call(space.upload_plaintext_blob(REAL))
+    assert blob_server.s3_posts == []
+    assert blob_server.completions == []
+
+
+@pytest.mark.parametrize("status", [200, 204, 400])
+@both_classes
+async def test_m8_s3_upload_must_return_201(owner, blob_server, cls, status):
+    blob_server.upload_reply = _presigned_upload_reply()
+    blob_server.s3_status = status
+    space = _blob_space(blob_server, owner, cls)
+    with pytest.raises(BlobError, match="expected HTTP 201"):
+        await call(space.upload_plaintext_blob(REAL))
+    assert len(blob_server.s3_posts) == 1
+    assert blob_server.completions == []
+
+
+@pytest.mark.parametrize("status", [409, 500])
+@both_classes
+async def test_m8_completion_errors_are_not_success(owner, blob_server, cls, status):
+    blob_server.upload_reply = _presigned_upload_reply()
+    blob_server.completion_status = status
+    blob_server.completion_reply = {"detail": "completion failed"}
+    space = _blob_space(blob_server, owner, cls)
+    with pytest.raises(BlobError, match="Failed to complete"):
+        await call(space.upload_plaintext_blob(REAL))
+    assert len(blob_server.s3_posts) == 1
+    assert len(blob_server.completions) == 1
+
+
+@pytest.mark.parametrize("reply", [
+    {"blob_id": blobs.compute_blob_id(b"other"), "size": len(REAL)},
+    {"blob_id": REAL_ID, "size": 1},
+    {"size": len(REAL)},
+    {"blob_id": REAL_ID},
+    {"blob_id": REAL_ID, "size": float(len(REAL))},
+    {"blob_id": REAL_ID, "size": str(len(REAL))},
+    {"blob_id": REAL_ID, "size": True},
+    ["not", "an", "object"],
+], ids=["wrong-id", "wrong-size", "missing-id", "missing-size", "float-size", "string-size", "bool-size", "non-object"])
+@both_classes
+async def test_m8_completion_validates_blob_id_and_size(owner, blob_server, cls, reply):
+    blob_server.upload_reply = _presigned_upload_reply()
+    blob_server.completion_reply = reply
+    space = _blob_space(blob_server, owner, cls)
+    with pytest.raises(BlobError):
+        await call(space.upload_plaintext_blob(REAL))
+    assert len(blob_server.completions) == 1
+
+
+@both_classes
+async def test_m8_completion_rejects_malformed_json(owner, blob_server, cls):
+    blob_server.upload_reply = _presigned_upload_reply()
+    blob_server.completion_response = httpx.Response(200, content=b"not json")
+    space = _blob_space(blob_server, owner, cls)
+    with pytest.raises(BlobError, match="Failed to complete"):
+        await call(space.upload_plaintext_blob(REAL))
+
+
+@pytest.mark.parametrize("reply", [{}, {"blob_id": REAL_ID, "size": len(REAL)}], ids=["empty", "matching-id-size-only"])
+@both_classes
+async def test_m8_initiation_without_attempt_cannot_report_success(owner, blob_server, cls, reply):
+    blob_server.direct_required = False
+    blob_server.upload_reply = reply
+    space = _blob_space(blob_server, owner, cls)
+    with pytest.raises(BlobError):
+        await call(space.upload_plaintext_blob(REAL))
+    assert len(blob_server.attempt_initiations) == 1
+    assert blob_server.initiations == []  # no direct PUT occurred
+    assert blob_server.s3_posts == [] and blob_server.completions == []
+
+
+@both_classes
+async def test_m8_initial_attempt_conflict_is_not_success(owner, blob_server, cls):
+    blob_server.upload_status = 409
+    blob_server.upload_reply = {"detail": "attempt conflict"}
+    space = _blob_space(blob_server, owner, cls)
+    with pytest.raises(BlobError, match="Failed to upload blob"):
+        await call(space.upload_plaintext_blob(REAL))
+    assert blob_server.s3_posts == []
+    assert blob_server.completions == []
 
 
 # --- H4: cached state timestamps must not be rewritable ---------------------

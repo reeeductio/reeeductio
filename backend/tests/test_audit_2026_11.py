@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import conftest
 from crypto import CryptoUtils
+from blob_store import BlobUploadIntegrityError, BlobUploadNotFoundError
 from identifiers import encode_tool_id, encode_user_id
 
 set_space_state = conftest.set_space_state
@@ -757,8 +758,35 @@ def test_blobs_tool_needs_its_own_and_its_creators_capability(unique_space, admi
 
 
 class _PresigningStoreMixin:
-    def get_upload_url(self, blob_id, max_size=None):
-        return f"https://s3.example/up/{blob_id}"
+    @property
+    def supports_presigned_uploads(self):
+        return True
+
+    def create_upload_attempt(self, blob_id, space_id, uploaded_by, max_size):
+        self.attempts = getattr(self, "attempts", {})
+        self.staged = getattr(self, "staged", {})
+        counter = getattr(self, "attempt_counter", 0) + 1
+        self.attempt_counter = counter
+        upload_id = base64.urlsafe_b64encode(counter.to_bytes(32, "big")).rstrip(b"=").decode()
+        self.attempts[upload_id] = (blob_id, space_id, uploaded_by)
+        return {
+            "blob_id": blob_id,
+            "upload_id": upload_id,
+            "upload_url": f"https://s3.example/up/{blob_id}",
+            "upload_fields": {"success_action_status": "201"},
+        }
+
+    def complete_upload_attempt(self, blob_id, space_id, uploaded_by, upload_id, max_size):
+        attempt = self.attempts.get(upload_id)
+        if attempt is None:
+            raise BlobUploadNotFoundError("Unknown upload attempt")
+        if attempt != (blob_id, space_id, uploaded_by):
+            raise BlobUploadIntegrityError("Mismatched upload attempt")
+        if upload_id not in self.staged:
+            raise BlobUploadNotFoundError("Staging object not found")
+        data = self.staged[upload_id]
+        self.add_blob(blob_id, data, space_id, uploaded_by)
+        return {"blob_id": blob_id, "size": len(data)}
 
     def get_download_url(self, blob_id):
         return f"https://s3.example/down/{blob_id}"
@@ -766,7 +794,7 @@ class _PresigningStoreMixin:
 
 @pytest.fixture
 def presigning(unique_admin_keypair, temp_blob_dir, monkeypatch):
-    """The real app, with a blob store that hands out presigned URLs (as S3 does)."""
+    """The real app, with a blob store that emulates presigned POST attempts."""
     from fastapi.testclient import TestClient
     from filesystem_blob_store import FilesystemBlobStore
     import main
@@ -775,6 +803,8 @@ def presigning(unique_admin_keypair, temp_blob_dir, monkeypatch):
         pass
 
     store = PresigningStore(temp_blob_dir)
+    store.attempts = {}
+    store.staged = {}
     monkeypatch.setattr(main.space_manager, "auto_create_spaces", True)
     monkeypatch.setattr(main, "blob_store", store)
     space = main.space_manager.get_space(unique_admin_keypair["space_id"])
@@ -784,39 +814,60 @@ def presigning(unique_admin_keypair, temp_blob_dir, monkeypatch):
     client = TestClient(main.app)
     sid = unique_admin_keypair["space_id"]
 
-    def call(method, token, blob_id):
-        return client.request(method, f"/spaces/{sid}/blobs/{blob_id}", headers={"Authorization": f"Bearer {token}"})
+    def call(method, token, blob_id, upload_id=None):
+        url = f"/spaces/{sid}/blobs/{blob_id}"
+        if method == "INITIATE":
+            method = "POST"
+            url += "/uploads"
+        elif upload_id is not None:
+            url += f"/uploads/{upload_id}/complete"
+        return client.request(method, url, headers={"Authorization": f"Bearer {token}"})
 
-    return space, store, (unique_admin_keypair, admin_token), call
+    def complete(token, form, data):
+        store.staged[form["upload_id"]] = data
+        return call("POST", token, form["blob_id"], form["upload_id"])
+
+    return space, store, (unique_admin_keypair, admin_token), call, complete
 
 
 def test_blobs_presigned_urls_use_the_same_checks(presigning):
-    """The presigned (S3) upload and download endpoints authorize exactly as the direct ones."""
-    space, store, (admin_kp, admin_token), call = presigning
+    """Presigned initiation/completion and downloads use the direct authorization rules."""
+    space, store, (admin_kp, admin_token), call, complete = presigning
     alice, alice_token = blob_member(space, admin_kp, admin_token, {})
-    blob_id = CryptoUtils.compute_blob_id(b"presigned")
+    data = b"presigned"
+    blob_id = CryptoUtils.compute_blob_id(data)
 
-    assert call("PUT", alice_token, blob_id).status_code == 403
-    assert store.get_blob_metadata(blob_id) is None  # No reference added on refusal
+    assert call("INITIATE", alice_token, blob_id).status_code == 403
+    assert store.attempts == {} and store.get_blob_metadata(blob_id) is None
     set_space_state(space, f"auth/users/{alice['id']}/rights/up", BLOB_UPLOAD, admin_token, admin_kp)
-    resp = call("PUT", alice_token, blob_id)
+    resp = call("INITIATE", alice_token, blob_id)
     assert resp.status_code == 201 and resp.json()["upload_url"].endswith(blob_id)
-    assert call("GET", alice_token, blob_id).status_code == 403
+    assert resp.json()["upload_id"] and resp.json()["upload_fields"]
+    assert store.get_blob_metadata(blob_id) is None  # initiation is not a reference
+
     set_space_state(space, f"auth/users/{alice['id']}/rights/get", BLOB_READ, admin_token, admin_kp)
+    assert call("GET", alice_token, blob_id).status_code == 404  # not completed yet
+    completed = complete(alice_token, resp.json(), data)
+    assert completed.status_code == 200 and completed.json() == {"blob_id": blob_id, "size": len(data)}
     resp = call("GET", alice_token, blob_id)
     assert resp.status_code == 200 and resp.json()["download_url"].endswith(blob_id)
 
 
 def test_l16_presigned_upload_counts_a_tools_use(presigning):
-    """A presigned upload URL is a tool write: gated by expiry and use limit, and counted."""
-    space, store, (admin_kp, admin_token), call = presigning
+    """Initiation counts once; an exhausted tool can complete its paid attempt."""
+    space, store, (admin_kp, admin_token), call, complete = presigning
     tool = make_keypair(tool=True)
     set_space_state(space, f"auth/tools/{tool['id']}", {"enabled": True, "tool_id": tool["id"], "use_limit": 1}, admin_token, admin_kp)
     set_space_state(space, f"auth/tools/{tool['id']}/rights/up", BLOB_UPLOAD, admin_token, admin_kp)
     tool_token = authenticate_with_challenge(space, tool["id"], tool["private"])
     first, second = (CryptoUtils.compute_blob_id(b) for b in (b"one", b"two"))
-    assert call("PUT", tool_token, first).status_code == 201
-    resp = call("PUT", tool_token, second)
+    initiated = call("INITIATE", tool_token, first)
+    assert initiated.status_code == 201
+    assert space.message_store.get_tool_usage(space.space_id, tool["id"])["use_count"] == 1
+    assert complete(tool_token, initiated.json(), b"one").status_code == 200
+    assert space.message_store.get_tool_usage(space.space_id, tool["id"])["use_count"] == 1
+
+    resp = call("INITIATE", tool_token, second)
     assert resp.status_code == 403 and "use limit" in resp.json()["detail"]
     assert store.get_blob_metadata(second) is None
 
@@ -828,7 +879,7 @@ def test_l16_presigned_upload_counts_a_tools_use(presigning):
     # Issue the JWT while valid, then expire the current definition.
     set_space_state(space, f"auth/tools/{expired['id']}", {"enabled": True, "tool_id": expired["id"], "expires_at": 1},
                     admin_token, admin_kp)
-    resp = call("PUT", expired_token, second)
+    resp = call("INITIATE", expired_token, second)
     assert resp.status_code == 403 and "expired" in resp.json()["detail"]
 
 
@@ -836,7 +887,7 @@ def test_l16_presigned_upload_counts_a_tools_use(presigning):
 def test_m4c_expired_or_malformed_tool_cannot_read_blobs_or_get_new_urls(
     presigning, monkeypatch, expiry, error
 ):
-    space, store, (admin_kp, admin_token), call = presigning
+    space, store, (admin_kp, admin_token), call, complete = presigning
     tool = make_keypair(tool=True)
     set_space_state(space, f"auth/tools/{tool['id']}", {"enabled": True, "tool_id": tool["id"]},
                     admin_token, admin_kp)
@@ -870,30 +921,30 @@ def test_m4c_expired_or_malformed_tool_cannot_read_blobs_or_get_new_urls(
 
     # Neither direct Space calls nor HTTP routes may generate a new URL.
     upload_calls, download_calls = [], []
-    original_upload_url = store.get_upload_url
+    original_create_attempt = store.create_upload_attempt
     original_download_url = store.get_download_url
 
-    def recording_upload_url(*args, **kwargs):
+    def recording_create_attempt(*args, **kwargs):
         upload_calls.append(args)
-        return original_upload_url(*args, **kwargs)
+        return original_create_attempt(*args, **kwargs)
 
     def recording_download_url(*args, **kwargs):
         download_calls.append(args)
         return original_download_url(*args, **kwargs)
 
-    monkeypatch.setattr(store, "get_upload_url", recording_upload_url)
+    monkeypatch.setattr(store, "create_upload_attempt", recording_create_attempt)
     monkeypatch.setattr(store, "get_download_url", recording_download_url)
     with pytest.raises(ValueError, match=error):
         space.get_blob_download_url(tool["id"], tool_token, blob_id)
     new_blob_id = CryptoUtils.compute_blob_id(b"new upload")
-    assert call("PUT", tool_token, new_blob_id).status_code == 403
+    assert call("INITIATE", tool_token, new_blob_id).status_code == 403
     assert call("GET", tool_token, blob_id).status_code == 403
     assert upload_calls == [] and download_calls == []
     assert store.get_blob_metadata(new_blob_id) is None
 
 
 def test_m4c_valid_exhausted_limit_still_allows_presigned_downloads_and_login(presigning):
-    space, store, (admin_kp, admin_token), call = presigning
+    space, store, (admin_kp, admin_token), call, complete = presigning
     tool = make_keypair(tool=True)
     set_space_state(space, f"auth/tools/{tool['id']}",
                     {"enabled": True, "tool_id": tool["id"], "use_limit": 1},
@@ -903,9 +954,12 @@ def test_m4c_valid_exhausted_limit_still_allows_presigned_downloads_and_login(pr
     tool_token = authenticate_with_challenge(space, tool["id"], tool["private"])
     first, second = (CryptoUtils.compute_blob_id(b) for b in (b"one", b"two"))
 
-    assert call("PUT", tool_token, first).status_code == 201
+    initiated = call("INITIATE", tool_token, first)
+    assert initiated.status_code == 201
     assert space.message_store.get_tool_usage(space.space_id, tool["id"])["use_count"] == 1
-    assert call("PUT", tool_token, second).status_code == 403
+    assert complete(tool_token, initiated.json(), b"one").status_code == 200
+    assert space.message_store.get_tool_usage(space.space_id, tool["id"])["use_count"] == 1
+    assert call("INITIATE", tool_token, second).status_code == 403
 
     # Reads, presigned downloads, login and refresh do not consume write uses.
     response = call("GET", tool_token, first)

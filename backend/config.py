@@ -53,7 +53,16 @@ class S3BlobConfig(BaseModel):
     )
     presigned_url_expiration: int = Field(
         default=3600,
-        description="Pre-signed URL expiration in seconds"
+        gt=0,
+        description="Pre-signed POST URL and upload-attempt expiration in seconds"
+    )
+    presigned_post_size_enforced: bool = Field(
+        default=False,
+        description="Enable presigned attempts only after verifying content-length-range enforcement"
+    )
+    presigned_post_checksum_enforced: bool = Field(
+        default=False,
+        description="Trust POST checksum metadata only after verifying payload checksum enforcement; otherwise stream and hash"
     )
 
 

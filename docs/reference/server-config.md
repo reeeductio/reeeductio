@@ -57,7 +57,7 @@ General HTTP server settings.
 | `jwt_expiry_hours` | `integer` | `24` | Token lifetime in hours |
 | `challenge_expiry_seconds` | `integer` | `300` | How long an auth challenge remains valid |
 | `max_message_size` | `integer` | `102400` | Maximum message payload in bytes (100 KB) |
-| `max_blob_size` | `integer` | `104857600` | Maximum blob size in bytes (100 MB) |
+| `max_blob_size` | `integer` | `104857600` | Maximum blob size in bytes (100 MB); S3 presigned uploads also enforce this and cap it at 5 GiB |
 
 !!! warning "Set `jwt_secret` in production"
     If `jwt_secret` is not set, a random secret is generated at startup. Tokens issued before a restart become invalid. Always set an explicit secret in production.
@@ -130,6 +130,9 @@ blob_store:
   access_key_id: AKIAIOSFODNN7EXAMPLE
   secret_access_key: wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
   presigned_url_expiration: 3600
+  # Enable only after verifying these behaviors on your S3 implementation:
+  presigned_post_size_enforced: true
+  presigned_post_checksum_enforced: true
 ```
 
 | Key | Type | Default | Description |
@@ -141,7 +144,15 @@ blob_store:
 | `public_endpoint_url` | `string` | *(same as endpoint_url)* | Public-facing endpoint used in presigned URLs (useful when the server connects via internal DNS but clients need the public hostname) |
 | `access_key_id` | `string` | *(from IAM)* | AWS access key. Omit to use IAM instance role. |
 | `secret_access_key` | `string` | *(from IAM)* | AWS secret key |
-| `presigned_url_expiration` | `integer` | `3600` | Presigned URL lifetime in seconds |
+| `presigned_url_expiration` | `integer` | `3600` | Presigned POST/download URL and upload-attempt lifetime in seconds; must be positive |
+| `presigned_post_size_enforced` | `boolean` | `false` | Allow presigned attempts only after verifying `content-length-range` rejects oversize uploads; otherwise direct PUT is required |
+| `presigned_post_checksum_enforced` | `boolean` | `false` | Trust POST checksum metadata only after verifying correct-checksum/different-bytes rejection; otherwise completion always streams and hashes |
+
+For S3 presigned uploads, operators must also configure lifecycle rules expiring
+`staging/attempts/` and `staging/objects/` (or their `staging/` parent) and CORS
+allowing POST/GET. Keep `presigned_url_expiration` within the covering lifecycle period. See
+[Self-hosting](../how-to/self-hosting.md#s3-presigned-uploads). Attempt records
+use the same expiration as the POST URL; completion rechecks the recorded expiry.
 
 ### SQLite blob store
 

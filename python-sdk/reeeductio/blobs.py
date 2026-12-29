@@ -89,8 +89,71 @@ def _upload_result(blob_id: str, size: int, result: dict) -> BlobCreated:
     return BlobCreated(blob_id=blob_id, size=size)
 
 
-def _checksum_header(data: bytes) -> str:
-    return base64.b64encode(compute_hash(data)).decode("ascii")
+def _presigned_upload(result: dict, blob_id: str) -> tuple[str, str, dict[str, str]]:
+    """Validate an S3 POST initiation response and return its URL, ID, and safe form fields."""
+    if result.get("blob_id") != blob_id:
+        raise BlobError(f"Server reported blob {result.get('blob_id')!r} for upload of {blob_id}")
+    upload_url = check_presigned_url(result.get("upload_url"))
+
+    upload_id = result.get("upload_id")
+    if not isinstance(upload_id, str) or len(upload_id) != 43:
+        raise BlobError("Presigned upload ID must be exactly 43 canonical base64url characters")
+    try:
+        decoded_id = base64.b64decode(upload_id + "=", altchars=b"-_", validate=True)
+    except Exception as e:
+        raise BlobError("Presigned upload ID must be exactly 43 canonical base64url characters") from e
+    if len(decoded_id) != 32 or base64.urlsafe_b64encode(decoded_id).decode("ascii").rstrip("=") != upload_id:
+        raise BlobError("Presigned upload ID must be exactly 43 canonical base64url characters")
+
+    upload_fields = result.get("upload_fields")
+    if not isinstance(upload_fields, dict):
+        raise BlobError("Presigned upload fields from the server must be an object")
+    fields: dict[str, str] = {}
+    for name, value in upload_fields.items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            raise BlobError("Presigned upload field names and values must be strings")
+        normalized_name = name.casefold()
+        if normalized_name in {"file", "success_action_redirect"}:
+            raise BlobError(f"Presigned upload field {name!r} is not allowed")
+        if normalized_name == "success_action_status":
+            if value != "201":
+                raise BlobError("Presigned success_action_status must be '201'")
+            continue
+        fields[name] = value
+    # Set the expected response status ourselves, and let httpx append the file
+    # part after all data fields so a server field cannot replace it.
+    fields["success_action_status"] = "201"
+    return upload_url, upload_id, fields
+
+
+def _initiation_path(space_id: str, blob_id: str) -> str:
+    return f"/spaces/{space_id}/blobs/{blob_id}/uploads"
+
+
+def _completion_path(space_id: str, blob_id: str, upload_id: str) -> str:
+    return f"/spaces/{space_id}/blobs/{blob_id}/uploads/{upload_id}/complete"
+
+
+def _direct_upload_required(response: httpx.Response) -> bool:
+    if response.status_code != 409:
+        return False
+    try:
+        result = response.json()
+    except Exception:
+        return False
+    return isinstance(result, dict) and result.get("code") == "DIRECT_UPLOAD_REQUIRED"
+
+
+def _completed_upload_result(result: object, blob_id: str, size: int) -> BlobCreated:
+    if not isinstance(result, dict):
+        raise BlobError("Failed to complete blob upload: unexpected response from the server")
+    if "blob_id" not in result or "size" not in result:
+        raise BlobError("Failed to complete blob upload: response must include blob_id and size")
+    reported_id = result["blob_id"]
+    reported_size = result["size"]
+    if not isinstance(reported_id, str) or isinstance(reported_size, bool) or not isinstance(reported_size, int):
+        raise BlobError("Failed to complete blob upload: blob_id must be a string and size an integer")
+    return _upload_result(blob_id, size, result)
 
 
 def upload_blob(
@@ -118,47 +181,54 @@ def upload_blob(
     """
     # Compute blob ID from content
     blob_id = compute_blob_id(data)
+    direct_upload = False
 
     try:
-        response = client.put(
-            f"/spaces/{space_id}/blobs/{blob_id}",
-            content=data,
-            headers={"Content-Type": "application/octet-stream"},
-        )
+        # Initiation carries metadata only. Direct-only stores explicitly ask
+        # for the fallback PUT, so presigned bytes are never sent to the backend.
+        response = client.post(_initiation_path(space_id, blob_id))
+        if _direct_upload_required(response):
+            direct_upload = True
+            response = client.put(
+                f"/spaces/{space_id}/blobs/{blob_id}",
+                content=data,
+                headers={"Content-Type": "application/octet-stream"},
+            )
         response.raise_for_status()
         result = response.json()
     except httpx.HTTPStatusError as e:
-        if e.response.status_code == 409:
-            # Blob already exists - this is actually fine for content-addressed storage
-            return BlobCreated(blob_id=blob_id, size=len(data))
         raise BlobError(f"Failed to upload blob: {e.response.text}") from e
     except Exception as e:
         raise BlobError(f"Failed to upload blob: {e}") from e
     if not isinstance(result, dict):
         raise BlobError("Failed to upload blob: unexpected response from the server")
 
-    # Check if server returned a presigned upload URL
-    if "upload_url" in result:
-        if result.get("blob_id", blob_id) != blob_id:
-            raise BlobError(f"Server reported blob {result.get('blob_id')!r} for upload of {blob_id}")
-        upload_url = check_presigned_url(result["upload_url"])
+    # Only an actual fallback PUT may return a direct result. Every successful
+    # initiation response must contain a valid presigned attempt.
+    if not direct_upload:
+        upload_url, upload_id, fields = _presigned_upload(result, blob_id)
         try:
-            # Upload to S3 directly — use a clean client without auth headers
-            # Include checksum header required by the pre-signed URL
-            s3_response = httpx.put(
+            # Use a clean client so backend authorization is never sent to S3.
+            s3_response = httpx.post(
                 upload_url,
-                content=data,
-                headers={
-                    "Content-Type": "application/octet-stream",
-                    "x-amz-checksum-sha256": _checksum_header(data),
-                },
+                data=fields,
+                files={"file": ("blob", data, "application/octet-stream")},
             )
-            s3_response.raise_for_status()
-        except httpx.HTTPStatusError as e:
-            raise BlobError(f"Failed to upload blob: {e.response.text}") from e
         except Exception as e:
-            raise BlobError(f"Failed to upload blob: {e}") from e
-        return BlobCreated(blob_id=blob_id, size=len(data))
+            raise BlobError(f"Failed to upload blob to S3: {e}") from e
+        if s3_response.status_code != 201:
+            raise BlobError(
+                f"Failed to upload blob to S3: expected HTTP 201, got {s3_response.status_code}: {s3_response.text}"
+            )
+        try:
+            completion = client.post(_completion_path(space_id, blob_id, upload_id))
+            completion.raise_for_status()
+            completion_result = completion.json()
+        except httpx.HTTPStatusError as e:
+            raise BlobError(f"Failed to complete blob upload: {e.response.text}") from e
+        except Exception as e:
+            raise BlobError(f"Failed to complete blob upload: {e}") from e
+        return _completed_upload_result(completion_result, blob_id, len(data))
 
     # Direct upload completed (server stored the blob)
     return _upload_result(blob_id, len(data), result)
@@ -186,47 +256,51 @@ async def upload_blob_async(
     """
     # Compute blob ID from content
     blob_id = compute_blob_id(data)
+    direct_upload = False
 
     try:
-        response = await client.put(
-            f"/spaces/{space_id}/blobs/{blob_id}",
-            content=data,
-            headers={"Content-Type": "application/octet-stream"},
-        )
+        response = await client.post(_initiation_path(space_id, blob_id))
+        if _direct_upload_required(response):
+            direct_upload = True
+            response = await client.put(
+                f"/spaces/{space_id}/blobs/{blob_id}",
+                content=data,
+                headers={"Content-Type": "application/octet-stream"},
+            )
         response.raise_for_status()
         result = response.json()
     except httpx.HTTPStatusError as e:
-        if e.response.status_code == 409:
-            # Blob already exists - this is actually fine for content-addressed storage
-            return BlobCreated(blob_id=blob_id, size=len(data))
         raise BlobError(f"Failed to upload blob: {e.response.text}") from e
     except Exception as e:
         raise BlobError(f"Failed to upload blob: {e}") from e
     if not isinstance(result, dict):
         raise BlobError("Failed to upload blob: unexpected response from the server")
 
-    # Check if server returned a presigned upload URL
-    if "upload_url" in result:
-        if result.get("blob_id", blob_id) != blob_id:
-            raise BlobError(f"Server reported blob {result.get('blob_id')!r} for upload of {blob_id}")
-        upload_url = check_presigned_url(result["upload_url"])
+    if not direct_upload:
+        upload_url, upload_id, fields = _presigned_upload(result, blob_id)
         try:
-            # Upload to S3 directly — use a clean client without auth headers
+            # Use a clean client so backend authorization is never sent to S3.
             async with httpx.AsyncClient() as s3_client:
-                s3_response = await s3_client.put(
+                s3_response = await s3_client.post(
                     upload_url,
-                    content=data,
-                    headers={
-                        "Content-Type": "application/octet-stream",
-                        "x-amz-checksum-sha256": _checksum_header(data),
-                    },
+                    data=fields,
+                    files={"file": ("blob", data, "application/octet-stream")},
                 )
-                s3_response.raise_for_status()
-        except httpx.HTTPStatusError as e:
-            raise BlobError(f"Failed to upload blob: {e.response.text}") from e
         except Exception as e:
-            raise BlobError(f"Failed to upload blob: {e}") from e
-        return BlobCreated(blob_id=blob_id, size=len(data))
+            raise BlobError(f"Failed to upload blob to S3: {e}") from e
+        if s3_response.status_code != 201:
+            raise BlobError(
+                f"Failed to upload blob to S3: expected HTTP 201, got {s3_response.status_code}: {s3_response.text}"
+            )
+        try:
+            completion = await client.post(_completion_path(space_id, blob_id, upload_id))
+            completion.raise_for_status()
+            completion_result = completion.json()
+        except httpx.HTTPStatusError as e:
+            raise BlobError(f"Failed to complete blob upload: {e.response.text}") from e
+        except Exception as e:
+            raise BlobError(f"Failed to complete blob upload: {e}") from e
+        return _completed_upload_result(completion_result, blob_id, len(data))
 
     # Direct upload completed (server stored the blob)
     return _upload_result(blob_id, len(data), result)

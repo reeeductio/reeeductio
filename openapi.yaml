@@ -1094,11 +1094,12 @@ paths:
               maxLength: 104857600
       responses:
         '201':
-          description: Blob uploaded successfully (direct upload to server)
+          description: Direct upload completed and referenced
           content:
             application/json:
               schema:
                 type: object
+                required: [blob_id, size]
                 properties:
                   blob_id:
                     type: string
@@ -1109,23 +1110,6 @@ paths:
                   size:
                     type: integer
                     description: Size in bytes
-        '200':
-          description: Pre-signed upload URL returned (for S3-backed storage)
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  blob_id:
-                    type: string
-                    pattern: '^[A-Za-z0-9_-]{44}$'
-                    minLength: 44
-                    maxLength: 44
-                    description: Typed blob identifier (SHA256 hash with header)
-                  upload_url:
-                    type: string
-                    format: uri
-                    description: Pre-signed S3 URL for uploading the blob directly to object storage
         '400':
           description: Invalid blob_id format, type, or blob_id doesn't match content hash
           content:
@@ -1134,8 +1118,16 @@ paths:
                 $ref: '#/components/schemas/Error'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Upload attempt or reference metadata conflict
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '413':
-          description: Blob too large (max 100 MB)
+          description: Blob too large (max 100 MB by default)
           content:
             application/json:
               schema:
@@ -1225,6 +1217,169 @@ paths:
           $ref: '#/components/responses/NotFound'
         '401':
           $ref: '#/components/responses/Unauthorized'
+
+  /spaces/{space_id}/blobs/{blob_id}/uploads:
+    post:
+      tags: [Blobs]
+      summary: Initiate a metadata-only presigned blob upload
+      description: |
+        Authorize and create a pending S3 attempt without reading blob bytes or
+        creating a reference. Direct-only stores return 409 with code
+        DIRECT_UPLOAD_REQUIRED, telling SDKs to use the direct PUT endpoint.
+      parameters:
+        - $ref: '#/components/parameters/SpaceId'
+        - name: blob_id
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9_-]{44}$'
+            minLength: 44
+            maxLength: 44
+      security:
+        - BearerAuth: []
+      responses:
+        '201':
+          description: Pending attempt created; no blob reference exists yet
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [blob_id, upload_url, upload_id, upload_fields]
+                properties:
+                  blob_id:
+                    type: string
+                    pattern: '^[A-Za-z0-9_-]{44}$'
+                    minLength: 44
+                    maxLength: 44
+                  upload_url:
+                    type: string
+                    format: uri
+                    description: Pre-signed S3 POST URL for the staging object
+                  upload_id:
+                    type: string
+                    pattern: '^[A-Za-z0-9_-]{43}$'
+                    minLength: 43
+                    maxLength: 43
+                    description: Canonical unpadded base64url ID for 32 random bytes
+                  upload_fields:
+                    type: object
+                    additionalProperties:
+                      type: string
+                    description: Multipart form fields, including the S3 policy and signature
+        '400':
+          description: Invalid blob ID or attempt configuration
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: Direct upload required, or an attempt/metadata conflict
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    required: [code, message]
+                    properties:
+                      code:
+                        type: string
+                        enum: [DIRECT_UPLOAD_REQUIRED]
+                      message:
+                        type: string
+                  - $ref: '#/components/schemas/Error'
+        '413':
+          description: Invalid size configuration
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /spaces/{space_id}/blobs/{blob_id}/uploads/{upload_id}/complete:
+    post:
+      tags: [Blobs]
+      summary: Complete a presigned blob upload
+      description: |
+        Verify the staged object's size and SHA-256, promote it to the canonical
+        blob key, and create the space/member reference. Initiation alone never
+        creates a reference. Completion rechecks membership, current tool expiry,
+        and create permission without charging another tool use.
+      parameters:
+        - $ref: '#/components/parameters/SpaceId'
+        - name: blob_id
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9_-]{44}$'
+            minLength: 44
+            maxLength: 44
+        - name: upload_id
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9_-]{43}$'
+            minLength: 43
+            maxLength: 43
+            description: Canonical unpadded base64url attempt identifier
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: Staged upload verified and referenced, or an idempotent repeat
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [blob_id, size]
+                properties:
+                  blob_id:
+                    type: string
+                    pattern: '^[A-Za-z0-9_-]{44}$'
+                    minLength: 44
+                    maxLength: 44
+                  size:
+                    type: integer
+                    description: Verified canonical object size in bytes
+        '400':
+          description: Malformed attempt, binding mismatch, or content checksum failure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Unknown attempt or missing staging object
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Attempt/metadata conflict, or a completed attempt whose reference was removed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: Upload attempt expired
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: Staged blob exceeds max_blob_size
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 
   # Admin API Endpoints
   /admin/auth/challenge:
@@ -1367,6 +1522,8 @@ paths:
 
         This endpoint is necessary because blobs are stored separately from
         space state and cannot be deleted through the regular state API.
+        Deletion is scoped to the generation and metadata version first observed;
+        a concurrent modification returns 409 rather than rebasing onto new content.
       parameters:
         - $ref: '#/components/parameters/BlobId'
       security:
@@ -1380,6 +1537,12 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          description: Blob generation or metadata changed during administrative deletion
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 
 components:
   securitySchemes:

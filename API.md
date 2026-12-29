@@ -132,6 +132,8 @@ additionally carry `topic_id`, `sender`, and `server_timestamp`. `POST` returns
 
 ```
 PUT    /spaces/{space_id}/blobs/{blob_id}
+POST   /spaces/{space_id}/blobs/{blob_id}/uploads
+POST   /spaces/{space_id}/blobs/{blob_id}/uploads/{upload_id}/complete
 GET    /spaces/{space_id}/blobs/{blob_id}
 DELETE /spaces/{space_id}/blobs/{blob_id}
 ```
@@ -146,12 +148,19 @@ Behavior depends on the configured blob store:
 - **Direct storage**: `PUT` takes the raw bytes as the request body and returns
   `201` with `{blob_id, size}`. `GET` returns the bytes as
   `application/octet-stream`.
-- **Pre-signed URL storage** (e.g. S3): `PUT` returns `{blob_id, upload_url}`
-  and `GET` returns `{blob_id, download_url}` for the client to transfer
-  directly. A JSON response rather than bytes is how a client tells these apart.
+- **Pre-signed POST storage** (e.g. S3): metadata-only `POST .../uploads`
+  returns `201` with `{blob_id, upload_url, upload_id, upload_fields}` but creates
+  no blob reference or request-body upload. The client submits those fields and
+  the bytes as a multipart POST, then calls the authenticated completion endpoint.
+  Direct-only stores answer `409 DIRECT_UPLOAD_REQUIRED`, and the SDK falls back
+  to the direct `PUT`. Completion verifies the
+  staged size and SHA-256, promotes the object, and only then creates the
+  reference. `GET` returns `{blob_id, download_url}` for direct download.
 
-Uploads over `server.max_blob_size` are rejected with `413`. `DELETE` returns
-`204` and is permitted only for the uploader or a space admin.
+The S3 POST policy and completion both enforce `server.max_blob_size`; violations
+are rejected with `413`. Unknown or mismatched attempts receive `404` or `400`,
+expired attempts `410`, and attempt/metadata conflicts `409`. `DELETE` returns
+`204` and requires the corresponding blob-delete capability.
 
 ### Real-Time Streaming
 

@@ -44,16 +44,6 @@ export async function waitForBackend(
 }
 
 /**
- * Fix MinIO presigned URLs for local testing.
- *
- * In Docker, the backend uses 'minio:9000' as the endpoint, but from
- * the host machine we need to use 'localhost:9000'.
- */
-export function fixMinioUrl(url: string): string {
-  return url.replace('http://minio:9000', 'http://localhost:9000');
-}
-
-/**
  * Sleep for a given number of milliseconds.
  */
 export function sleep(ms: number): Promise<void> {

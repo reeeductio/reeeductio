@@ -29,6 +29,9 @@ blob_store:
   secret_access_key: minioadmin
   region_name: us-east-1
   presigned_url_expiration: 3600
+  # Verified by the M8 payload-checksum and oversize compatibility spikes.
+  presigned_post_size_enforced: true
+  presigned_post_checksum_enforced: true
 
 logging:
   level: DEBUG

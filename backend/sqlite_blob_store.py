@@ -110,35 +110,6 @@ class SqliteBlobStore(BlobStore):
                 VALUES (?, ?, ?, ?)
             """, (blob_id, space_id, uploaded_by, int(time.time() * 1000)))
 
-    def add_blob_reference(self, blob_id: str, space_id: str, uploaded_by: str) -> None:
-        """
-        Add a reference to a blob without providing content data.
-
-        Note: SqliteBlobStore doesn't support presigned URLs, so this method
-        is provided for interface consistency but shouldn't typically be called.
-        The foreign key constraint requires the blob content to exist first.
-
-        Args:
-            blob_id: Content-addressed identifier for the blob
-            space_id: ID of the space this blob belongs to
-            uploaded_by: Public key of the user who uploaded this blob
-
-        Raises:
-            ValueError: If blob_id is invalid or not a BLOB type
-        """
-        # Validate blob_id format and type
-        self._validate_blob_id(blob_id)
-
-        with self.get_connection() as conn:
-            cursor = conn.cursor()
-
-            # Add the reference (ignores duplicates; FK still enforced)
-            cursor.execute("""
-                INSERT OR IGNORE INTO blob_references
-                (blob_id, space_id, uploaded_by, uploaded_at)
-                VALUES (?, ?, ?, ?)
-            """, (blob_id, space_id, uploaded_by, int(time.time() * 1000)))
-
     def get_blob(self, blob_id: str) -> Optional[bytes]:
         """Retrieve a blob from the database"""
         with self.get_connection() as conn:

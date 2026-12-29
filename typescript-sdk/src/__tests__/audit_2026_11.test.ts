@@ -227,34 +227,76 @@ describe('H3: blob downloads and uploads are checked against the hash', () => {
   const REAL = new TextEncoder().encode('the real document');
   const REAL_ID = computeBlobId(REAL);
   const EVIL = new TextEncoder().encode('attacker content');
+  const UPLOAD_ID = 'A'.repeat(43);
   const bytes = (b: Uint8Array) =>
     new Response(b as BodyInit, { status: 200, headers: { 'Content-Type': 'application/octet-stream' } });
 
   type Mode = 'direct' | 'presigned' | 'redirect';
+  type CompletionReply = (blobId: string, size: number) => Record<string, unknown>;
 
-  /** Serves `body` for every blob, directly, through a presigned URL, or through a 307 redirect. */
-  function blobFetch(mode: Mode, body: Uint8Array, s3Base = 'https://s3.example', uploadReply?: Record<string, unknown>) {
-    const s3Puts: string[] = [];
+  const presignedUpload = (blobId: string, uploadUrl = 'https://s3.example/up', overrides: Record<string, unknown> = {}) => ({
+    blob_id: blobId,
+    upload_url: uploadUrl,
+    upload_id: UPLOAD_ID,
+    upload_fields: { key: 'staging/objects/upload', success_action_status: '201' },
+    ...overrides,
+  });
+
+  /** Serves downloads and direct or presigned-POST uploads with completion. */
+  function blobFetch(
+    mode: Mode,
+    body: Uint8Array,
+    s3Base = 'https://s3.example',
+    uploadReply?: Record<string, unknown>,
+    completionReply?: CompletionReply
+  ) {
+    const s3Posts: string[] = [];
+    const initiationBodies: unknown[] = [];
+    let uploadedSize: number | undefined;
     const fetchFn = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(input.toString());
       const route = routeOf(url);
       if (route === 'auth/challenge') return json(200, { challenge: encodeBase64(new Uint8Array(32).fill(1)), expires_at: Date.now() + 60000 });
       if (route === 'auth/verify') return json(200, { token: 't', expires_at: Date.now() + 3600000 });
       if (url.origin !== 'https://x') {
-        if (init?.method === 'PUT') {
-          s3Puts.push(url.toString());
-          return new Response(null, { status: 200 });
+        if (init?.method === 'POST') {
+          s3Posts.push(url.toString());
+          const file = init.body instanceof FormData ? init.body.get('file') : null;
+          if (!(file instanceof Blob)) return json(400, { error: 'missing file part' });
+          uploadedSize = file.size;
+          return new Response(null, { status: 201 });
         }
+        if (init?.method === 'PUT') return json(405, { error: 'legacy presigned PUT is forbidden' });
         return bytes(body);
+      }
+      const completion = route.match(/^blobs\/([^/]+)\/uploads\/([^/]+)\/complete$/);
+      if (completion && init?.method === 'POST') {
+        if (uploadedSize === undefined) return json(409, { error: 'upload was not staged' });
+        return json(200, completionReply?.(completion[1], uploadedSize) ?? {
+          blob_id: completion[1],
+          size: uploadedSize,
+        });
+      }
+      const initiation = route.match(/^blobs\/([^/]+)\/uploads$/);
+      if (initiation && init?.method === 'POST') {
+        initiationBodies.push(init.body);
+        const presigned = uploadReply && ['upload_url', 'upload_id', 'upload_fields'].some((key) => key in uploadReply);
+        if (uploadReply && presigned) return json(201, uploadReply);
+        return json(409, { code: 'DIRECT_UPLOAD_REQUIRED' });
       }
       const blob = route.match(/^blobs\/([^/]+)$/);
       if (!blob) return json(404, {});
-      if (init?.method === 'PUT') return json(200, uploadReply ?? { blob_id: blob[1], size: (init.body as Uint8Array).length });
+      if (init?.method === 'PUT') {
+        return json(201, uploadReply ?? {
+          blob_id: blob[1],
+          size: (init.body as Uint8Array).length,
+        });
+      }
       if (mode === 'presigned') return json(200, { blob_id: blob[1], download_url: `${s3Base}/${blob[1]}` });
       if (mode === 'redirect') return new Response(null, { status: 307, headers: { Location: `${s3Base}/${blob[1]}` } });
       return bytes(body);
     }) as typeof fetch;
-    return { fetchFn, s3Puts };
+    return { fetchFn, s3Posts, initiationBodies };
   }
 
   async function blobSpace(fetchFn: typeof fetch) {
@@ -307,7 +349,7 @@ describe('H3: blob downloads and uploads are checked against the hash', () => {
   const badReplies: [string, Record<string, unknown>][] = [
     ['a different blob ID', { blob_id: computeBlobId(EVIL), size: REAL.length }],
     ['a different size', { blob_id: REAL_ID, size: 1 }],
-    ['a different blob ID with a presigned URL', { blob_id: computeBlobId(EVIL), upload_url: 'https://s3.example/up' }],
+    ['a different blob ID with a presigned URL', presignedUpload(computeBlobId(EVIL))],
   ];
   for (const [label, reply] of badReplies) {
     it(`an upload is rejected when the server reports ${label}`, async () => {
@@ -317,18 +359,49 @@ describe('H3: blob downloads and uploads are checked against the hash', () => {
     });
   }
 
-  it('an upload returns the local blob ID and size', async () => {
+  it('an upload returns the local blob ID and size after completion', async () => {
     const direct = await blobSpace(blobFetch('direct', REAL).fetchFn);
     expect(await direct.uploadPlaintextBlob(REAL)).toEqual({ blob_id: REAL_ID, size: REAL.length });
-    const presigned = blobFetch('direct', REAL, undefined, { blob_id: REAL_ID, upload_url: 'https://s3.example/up' });
-    expect(await (await blobSpace(presigned.fetchFn)).uploadPlaintextBlob(REAL)).toEqual({ blob_id: REAL_ID, size: REAL.length });
-    expect(presigned.s3Puts).toEqual(['https://s3.example/up']);
+    const presigned = blobFetch('direct', REAL, undefined, presignedUpload(REAL_ID));
+    expect(await (await blobSpace(presigned.fetchFn)).uploadPlaintextBlob(REAL)).toEqual({
+      blob_id: REAL_ID,
+      size: REAL.length,
+    });
+    expect(presigned.s3Posts).toEqual(['https://s3.example/up']);
+    expect(presigned.initiationBodies).toEqual([undefined]);
+  });
+
+  const badCompletions: [string, CompletionReply][] = [
+    ['a different ID', (_id, size) => ({ blob_id: computeBlobId(EVIL), size })],
+    ['a different size', (id, size) => ({ blob_id: id, size: size + 1 })],
+  ];
+  for (const [label, reply] of badCompletions) {
+    it(`a presigned upload is rejected when completion reports ${label}`, async () => {
+      const server = blobFetch('direct', REAL, undefined, presignedUpload(REAL_ID), reply);
+      const space = await blobSpace(server.fetchFn);
+      await expect(space.uploadPlaintextBlob(REAL)).rejects.toThrow(/Server reported/);
+    });
+  }
+
+  it('unsafe presigned form fields are rejected before S3', async () => {
+    for (const uploadFields of [
+      { FiLe: 'attacker-controlled' },
+      { SUCCESS_ACTION_REDIRECT: 'https://evil.example' },
+      { SUCCESS_ACTION_STATUS: '200' },
+    ]) {
+      const server = blobFetch('direct', REAL, undefined, presignedUpload(REAL_ID, undefined, {
+        upload_fields: uploadFields,
+      }));
+      const space = await blobSpace(server.fetchFn);
+      await expect(space.uploadPlaintextBlob(REAL)).rejects.toThrow(BlobError);
+      expect(server.s3Posts).toEqual([]);
+    }
   });
 
   it('a presigned upload URL must be https', async () => {
-    const evil = blobFetch('direct', REAL, undefined, { blob_id: REAL_ID, upload_url: 'http://s3.example/up' });
+    const evil = blobFetch('direct', REAL, undefined, presignedUpload(REAL_ID, 'http://s3.example/up'));
     await expect((await blobSpace(evil.fetchFn)).uploadPlaintextBlob(REAL)).rejects.toThrow(/https/);
-    expect(evil.s3Puts).toEqual([]);
+    expect(evil.s3Posts).toEqual([]);
   });
 });
 

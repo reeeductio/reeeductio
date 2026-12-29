@@ -11,7 +11,7 @@ A capability-based, end-to-end encrypted messaging system with:
 from fastapi import FastAPI, HTTPException, Depends, Header, Query, Path as PathParam, WebSocket, WebSocketDisconnect, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
-from fastapi.responses import Response, RedirectResponse
+from fastapi.responses import Response, RedirectResponse, JSONResponse
 from pydantic import BaseModel, Field, field_validator
 from typing import Optional, List, Dict, Any
 import base64
@@ -28,9 +28,10 @@ from filesystem_blob_store import FilesystemBlobStore
 from firestore_data_store import FirestoreDataStore
 from firestore_message_store import FirestoreMessageStore
 from space_manager import SpaceManager
+from blob_store import BlobUploadError
 from exceptions import SpaceNotFoundError, ChainConflictError
 from logging_config import setup_logging, get_logger
-from identifiers import extract_public_key, encode_user_id, decode_canonical_message_id
+from identifiers import extract_public_key, encode_user_id, decode_canonical_message_id, decode_identifier, IdType
 from message_frame import (
     validate_topic_id as validate_message_topic_id,
     validate_message_type,
@@ -85,6 +86,8 @@ logger.info(f"Initializing blob store: type={config.blob_store.type}")
 if config.blob_store.type == "filesystem":
     blob_store = FilesystemBlobStore(config.blob_store.path)
 elif config.blob_store.type == "s3":
+    if not 0 < config.server.max_blob_size <= 5 * 1024 * 1024 * 1024:
+        raise ValueError("S3 max_blob_size must be between 1 byte and 5 GiB")
     blob_store = S3BlobStore(config.blob_store)
     logger.info(f"S3 blob store configured: bucket={config.blob_store.bucket_name}")
 elif config.blob_store.type == "sqlite":
@@ -332,6 +335,8 @@ class BlobUploadResponse(BaseModel):
 class BlobUploadUrlResponse(BaseModel):
     blob_id: str
     upload_url: str
+    upload_id: str
+    upload_fields: Dict[str, str]
 
 
 class BlobDownloadUrlResponse(BaseModel):
@@ -943,7 +948,28 @@ async def get_message_by_hash(
 # Blob Endpoints
 # ============================================================================
 
-@app.put("/spaces/{space_id}/blobs/{blob_id}", status_code=201)
+
+def _validate_blob_id_param(blob_id: str):
+    try:
+        identifier = decode_identifier(blob_id)
+    except (ValueError, KeyError) as e:
+        raise HTTPException(status_code=400, detail=f"Invalid blob_id: {e}")
+    if identifier.id_type != IdType.BLOB:
+        raise HTTPException(status_code=400, detail="blob_id must be BLOB type")
+
+
+def _blob_jwt_payload(space, credentials):
+    try:
+        return space.verify_jwt(credentials.credentials)
+    except ValueError as e:
+        raise HTTPException(status_code=401, detail=str(e))
+
+
+@app.put(
+    "/spaces/{space_id}/blobs/{blob_id}",
+    status_code=201,
+    response_model=BlobUploadResponse,
+)
 async def upload_blob(
     space_id: str,
     blob_id: str,
@@ -953,7 +979,8 @@ async def upload_blob(
     """Upload an encrypted blob with explicit blob_id"""
     # Get space and extract user from token
     space = space_manager.get_space(space_id)
-    payload = space.verify_jwt(credentials.credentials)
+    _validate_blob_id_param(blob_id)
+    payload = _blob_jwt_payload(space, credentials)
     user_id = payload.get("id")
 
     if not user_id:
@@ -968,38 +995,6 @@ async def upload_blob(
 
     # Get max blob size from config
     max_blob_size = config.server.max_blob_size
-
-    # Check if blob store supports pre-signed URLs
-    upload_url = blob_store.get_upload_url(blob_id, max_size=max_blob_size)
-    if upload_url:
-        # Authorize before returning pre-signed URL: the same checks as a
-        # direct upload (create on blobs/{blob_id}; for a tool, its expiry and
-        # use limit, with the use counted now, L16)
-        try:
-            use_limit = space._tool_write_gate(user_id, int(time.time() * 1000))
-            space.authorize_blob_upload(user_id, credentials.credentials, blob_id)
-            reserved = space._reserve_tool_use(user_id, use_limit)
-        except ValueError as e:
-            raise HTTPException(status_code=403, detail=str(e))
-
-        # Create blob metadata reference before client uploads
-        # This ensures the blob is tracked even if client uploads directly to S3
-        try:
-            blob_store.add_blob_reference(blob_id, space_id, user_id)
-        except Exception:
-            space._release_tool_use(user_id, reserved)
-            raise
-
-        # Note: For S3 presigned URLs, size limit cannot be enforced in the URL itself.
-        # Clients should validate size before upload. Size will be checked when metadata
-        # is added via add_blob() or via S3 bucket policies.
-
-        # Return presigned URL for client to upload directly to S3
-        # (Using redirect causes CORS issues with cross-origin PUT requests)
-        return BlobUploadUrlResponse(
-            blob_id=blob_id,
-            upload_url=upload_url
-        )
 
     # Direct upload to server - read request body with size limit
     content_length = request.headers.get("content-length")
@@ -1024,8 +1019,83 @@ async def upload_blob(
     try:
         result = space.upload_blob(user_id, credentials.credentials, blob_id, bytes(blob_data))
         return BlobUploadResponse(**result)
+    except BlobUploadError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post(
+    "/spaces/{space_id}/blobs/{blob_id}/uploads",
+    status_code=201,
+    response_model=BlobUploadUrlResponse,
+)
+async def initiate_blob_upload(
+    space_id: str,
+    blob_id: str,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+):
+    """Create a metadata-only presigned attempt, without reading blob bytes."""
+    space = space_manager.get_space(space_id)
+    _validate_blob_id_param(blob_id)
+    payload = _blob_jwt_payload(space, credentials)
+    user_id = payload.get("id")
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Invalid token: missing user ID")
+
+    try:
+        attempt = space.create_blob_upload_attempt(
+            user_id,
+            credentials.credentials,
+            blob_id,
+            config.server.max_blob_size,
+        )
+    except BlobUploadError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    if attempt is None:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "code": "DIRECT_UPLOAD_REQUIRED",
+                "message": "This blob store requires a direct PUT upload",
+            },
+        )
+    return attempt
+
+
+@app.post(
+    "/spaces/{space_id}/blobs/{blob_id}/uploads/{upload_id}/complete",
+    response_model=BlobUploadResponse,
+)
+async def complete_blob_upload(
+    space_id: str,
+    blob_id: str,
+    upload_id: str,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+):
+    """Verify a staged upload and create its reference after authorization."""
+    space = space_manager.get_space(space_id)
+    _validate_blob_id_param(blob_id)
+    payload = _blob_jwt_payload(space, credentials)
+    user_id = payload.get("id")
+    if not user_id:
+        raise HTTPException(status_code=401, detail="Invalid token: missing user ID")
+
+    try:
+        result = space.complete_blob_upload(
+            user_id,
+            credentials.credentials,
+            blob_id,
+            upload_id,
+            config.server.max_blob_size,
+        )
+        return BlobUploadResponse(**result)
+    except BlobUploadError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=403, detail=str(e))
 
 
 @app.get("/spaces/{space_id}/blobs/{blob_id}")
@@ -1037,7 +1107,8 @@ async def download_blob(
     """Download a blob by its ID"""
     # Get space and extract user from token
     space = space_manager.get_space(space_id)
-    payload = space.verify_jwt(credentials.credentials)
+    _validate_blob_id_param(blob_id)
+    payload = _blob_jwt_payload(space, credentials)
     user_id = payload.get("id")
 
     if not user_id:
@@ -1053,6 +1124,8 @@ async def download_blob(
                 blob_id=blob_id,
                 download_url=download_url
             )
+    except BlobUploadError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=403, detail=str(e))
 
@@ -1062,6 +1135,8 @@ async def download_blob(
         if not blob_data:
             raise HTTPException(status_code=404, detail="Blob not found")
         return Response(content=blob_data, media_type="application/octet-stream")
+    except BlobUploadError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
     except ValueError as e:
         raise HTTPException(status_code=403, detail=str(e))
 
@@ -1075,7 +1150,8 @@ async def delete_blob(
     """Delete a blob reference (needs delete on blobs/{blob_id})"""
     # Get space and extract user from token
     space = space_manager.get_space(space_id)
-    payload = space.verify_jwt(credentials.credentials)
+    _validate_blob_id_param(blob_id)
+    payload = _blob_jwt_payload(space, credentials)
     user_id = payload.get("id")
 
     if not user_id:
@@ -1085,6 +1161,8 @@ async def delete_blob(
     try:
         space.delete_blob(user_id, credentials.credentials, blob_id)
         return Response(status_code=204)
+    except BlobUploadError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
     except ValueError as e:
         # Blob not found or authorization failed
         if "not found" in str(e).lower():
@@ -1265,6 +1343,8 @@ async def admin_delete_blob(
         deleted = blob_store.delete_blob(blob_id)
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Blob {blob_id} not found")
+    except BlobUploadError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e))
     except Exception as e:
         if "not found" in str(e).lower():
             raise HTTPException(status_code=404, detail=f"Blob {blob_id} not found")

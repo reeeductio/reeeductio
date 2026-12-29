@@ -4,9 +4,16 @@
  * Provides utilities for uploading, downloading, and managing encrypted blobs.
  */
 
-import { computeHash, toBlobId, encodeBase64, encryptAesGcm, decryptAesGcm } from './crypto.js';
+import {
+  computeHash,
+  toBlobId,
+  encodeUrlSafeBase64,
+  decodeUrlSafeBase64,
+  encryptAesGcm,
+  decryptAesGcm,
+} from './crypto.js';
 import { randomBytes } from '@noble/ciphers/utils.js';
-import { debugLog, errorLog, warnLog } from './debug.js';
+import { debugLog, errorLog } from './debug.js';
 import type { BlobCreated, ApiError } from './types.js';
 import { createApiError, BlobError } from './exceptions.js';
 
@@ -63,11 +70,77 @@ export function verifyBlobContent(blobId: string, data: Uint8Array): Uint8Array 
   return data;
 }
 
+/** Validate the canonical, unpadded base64url encoding of a 32-byte upload ID. */
+function checkUploadId(uploadId: unknown): string {
+  if (typeof uploadId !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(uploadId)) {
+    throw new BlobError('Presigned upload ID must be exactly 43 canonical base64url characters');
+  }
+  const decoded = decodeUrlSafeBase64(uploadId);
+  if (decoded.length !== 32 || encodeUrlSafeBase64(decoded).replace(/=+$/, '') !== uploadId) {
+    throw new BlobError('Presigned upload ID must be exactly 43 canonical base64url characters');
+  }
+  return uploadId;
+}
+
+/** Construct an S3 POST form without allowing server fields to replace SDK-controlled parts. */
+function createUploadForm(uploadFields: unknown, data: Uint8Array): FormData {
+  if (typeof uploadFields !== 'object' || uploadFields === null || Array.isArray(uploadFields)) {
+    throw new BlobError('Presigned upload fields from the server must be an object');
+  }
+
+  const form = new FormData();
+  for (const [name, value] of Object.entries(uploadFields)) {
+    if (typeof value !== 'string') {
+      throw new BlobError(`Presigned upload field ${name} must have a string value`);
+    }
+    const normalizedName = name.toLowerCase();
+    if (normalizedName === 'file' || normalizedName === 'success_action_redirect') {
+      throw new BlobError(`Presigned upload field ${name} is not allowed`);
+    }
+    if (normalizedName === 'success_action_status') {
+      if (value !== '201') {
+        throw new BlobError("Presigned success_action_status must be '201'");
+      }
+      // Set the one SDK-controlled status field below, after all server fields.
+      continue;
+    }
+    form.append(name, value);
+  }
+  form.append('success_action_status', '201');
+  // S3 requires the file part last. Use a Blob so browsers set its part type,
+  // while leaving the multipart Content-Type and boundary to fetch.
+  form.append('file', new Blob([data as BlobPart], { type: 'application/octet-stream' }), 'blob');
+  return form;
+}
+
+async function parseJsonResponse(response: Response, context: string): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch (error) {
+    throw new BlobError(`${context}: malformed JSON response`);
+  }
+}
+
+/** Preserve FastAPI detail and keep blob conflicts out of chain-error taxonomy. */
+function createBlobApiError(statusCode: number, apiError?: ApiError): Error {
+  const record = apiError as unknown as Record<string, unknown> | null | undefined;
+  let message = typeof record?.error === 'string' ? record.error : undefined;
+  if (message === undefined && typeof record?.detail === 'string') {
+    message = record.detail;
+  } else if (message === undefined && record?.detail !== undefined) {
+    message = JSON.stringify(record.detail);
+  }
+  message ??= `HTTP ${statusCode}`;
+  if (statusCode === 409) return new BlobError(message);
+  return createApiError(statusCode, { ...(record ?? {}), error: message } as ApiError);
+}
+
 /**
  * Upload plaintext blob to the space.
  *
  * The blob_id is computed from the content hash, and that local ID (and the
  * local size) is what's returned. The server's reported ID is never used.
+ * Presigned uploads use S3 POST followed by an authenticated completion call.
  *
  * @param fetchFn - Fetch function
  * @param baseUrl - API base URL
@@ -75,8 +148,8 @@ export function verifyBlobContent(blobId: string, data: Uint8Array): Uint8Array 
  * @param spaceId - Typed space identifier
  * @param data - Encrypted blob data
  * @returns BlobCreated with blob_id and size
- * @throws BlobError if a presigned URL isn't https, or the server reports a
- *   different blob ID or size
+ * @throws BlobError if an upload response is invalid, a presigned URL isn't
+ *   https, S3 doesn't return 201, or the server reports a different ID or size
  */
 export async function uploadBlob(
   fetchFn: typeof fetch,
@@ -85,91 +158,106 @@ export async function uploadBlob(
   spaceId: string,
   data: Uint8Array
 ): Promise<BlobCreated> {
-  // Compute blob ID from content
-  const hashBytes = computeHash(data);
-  const blobId = toBlobId(hashBytes);
+  const blobId = computeBlobId(data);
   const url = `${baseUrl}/spaces/${spaceId}/blobs/${blobId}`;
 
-  debugLog('blobs', 'PUT blob', { url, spaceId, blobId, dataBytes: data.length });
-  const response = await fetchFn(url, {
-    method: 'PUT',
-    headers: {
-      'Authorization': `Bearer ${token}`,
-      'Content-Type': 'application/octet-stream',
-    },
-    body: data as BodyInit,
+  debugLog('blobs', 'Initiate blob upload', { url, spaceId, blobId, dataBytes: data.length });
+  let directUpload = false;
+  let response = await fetchFn(`${url}/uploads`, {
+    method: 'POST',
+    headers: { 'Authorization': `Bearer ${token}` },
     redirect: 'manual',
   });
 
-  // Handle 307 redirect to S3 presigned URL
-  if (response.status === 307) {
-    const location = response.headers.get('Location');
-    if (!location) {
-      throw new BlobError('307 redirect missing Location header');
-    }
-    const s3Url = checkPresignedUrl(location);
-    debugLog('blobs', 'Redirecting blob upload to S3', { blobId, s3Url });
-    const s3Response = await fetchFn(s3Url, {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/octet-stream',
-        'x-amz-checksum-sha256': encodeBase64(hashBytes),
-      },
-      body: data as BodyInit,
-    });
-
-    if (!s3Response.ok) {
-      errorLog('blobs', 'Blob upload to S3 (redirect) failed', { blobId, status: s3Response.status });
-      throw new BlobError(`Failed to upload blob to S3: ${s3Response.status}`);
-    }
-
-    debugLog('blobs', 'Blob upload to S3 (redirect) ok', { blobId, size: data.length });
-    return { blob_id: blobId, size: data.length };
-  }
-
-  // Handle 409 Conflict (blob already exists - fine for content-addressed storage)
+  // Initiation is metadata-only. Fall back to a direct PUT only for the
+  // backend's explicit direct-store response, never for an attempt conflict.
   if (response.status === 409) {
-    warnLog('blobs', 'Blob already exists', { blobId, size: data.length });
-    return { blob_id: blobId, size: data.length };
+    const error = await parseError(response);
+    if ((error as { code?: unknown } | null | undefined)?.code === 'DIRECT_UPLOAD_REQUIRED') {
+      directUpload = true;
+      response = await fetchFn(url, {
+        method: 'PUT',
+        headers: {
+          'Authorization': `Bearer ${token}`,
+          'Content-Type': 'application/octet-stream',
+        },
+        body: data as BodyInit,
+        redirect: 'manual',
+      });
+    } else {
+      throw createBlobApiError(response.status, error);
+    }
   }
 
   if (!response.ok) {
     const error = await parseError(response);
-    errorLog('blobs', 'PUT blob failed', { status: response.status, error, blobId });
-    throw createApiError(response.status, error);
+    errorLog('blobs', 'Blob upload failed', { status: response.status, error, blobId });
+    throw createBlobApiError(response.status, error);
   }
 
-  const result: unknown = await response.json();
-  if (typeof result !== 'object' || result === null) {
+  const result: unknown = await parseJsonResponse(response, 'Blob upload initiation');
+  if (typeof result !== 'object' || result === null || Array.isArray(result)) {
     throw new BlobError('Unexpected response from the server to a blob upload');
   }
-  const reply = result as { blob_id?: unknown; size?: unknown; upload_url?: unknown };
+  const reply = result as {
+    blob_id?: unknown;
+    size?: unknown;
+    upload_url?: unknown;
+    upload_id?: unknown;
+    upload_fields?: unknown;
+  };
 
-  // Check if server returned a presigned upload URL
-  if (reply.upload_url !== undefined) {
-    if (reply.blob_id !== undefined && reply.blob_id !== blobId) {
+  if (!directUpload) {
+    if (reply.blob_id !== blobId) {
       throw new BlobError(`Server reported blob ${String(reply.blob_id)} for upload of ${blobId}`);
     }
     const uploadUrl = checkPresignedUrl(reply.upload_url);
-    debugLog('blobs', 'Uploading blob to presigned URL', { blobId });
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/octet-stream',
-      // Presigned S3 URLs may require checksum enforcement.
-      'x-amz-checksum-sha256': encodeBase64(hashBytes),
-    };
-    // Upload to S3 directly (no auth header for presigned URL)
-    const s3Response = await fetchFn(uploadUrl, {
-      method: 'PUT',
-      headers,
-      body: data as BodyInit,
-    });
+    const uploadId = checkUploadId(reply.upload_id);
+    const form = createUploadForm(reply.upload_fields, data);
 
-    if (!s3Response.ok) {
-      errorLog('blobs', 'Blob upload to presigned URL failed', { blobId, status: s3Response.status });
-      throw new BlobError(`Failed to upload blob to S3: ${s3Response.status}`);
+    debugLog('blobs', 'Uploading blob with presigned POST', { blobId, uploadId });
+    // Do not send backend authorization or manually set multipart headers to S3.
+    const s3Response = await fetchFn(uploadUrl, {
+      method: 'POST',
+      body: form,
+    });
+    if (s3Response.status !== 201) {
+      errorLog('blobs', 'Blob upload to S3 (POST) failed', { blobId, status: s3Response.status });
+      throw new BlobError(`Failed to upload blob to S3: expected 201, got ${s3Response.status}`);
     }
 
-    debugLog('blobs', 'Blob upload to presigned URL ok', { blobId, size: data.length });
+    // Construct the completion path locally so a server-supplied URL never
+    // receives the backend bearer token.
+    const completionUrl = `${url}/uploads/${uploadId}/complete`;
+    debugLog('blobs', 'Completing presigned blob upload', { blobId, uploadId });
+    const completionResponse = await fetchFn(completionUrl, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${token}` },
+      redirect: 'manual',
+    });
+    if (!completionResponse.ok) {
+      const error = await parseError(completionResponse);
+      errorLog('blobs', 'Blob upload completion failed', {
+        status: completionResponse.status,
+        error,
+        blobId,
+        uploadId,
+      });
+      throw createBlobApiError(completionResponse.status, error);
+    }
+
+    const completionResult: unknown = await parseJsonResponse(completionResponse, 'Blob upload completion');
+    if (typeof completionResult !== 'object' || completionResult === null || Array.isArray(completionResult)) {
+      throw new BlobError('Unexpected response from the server to a blob upload completion');
+    }
+    const completed = completionResult as { blob_id?: unknown; size?: unknown };
+    if (completed.blob_id !== blobId || completed.size !== data.length) {
+      throw new BlobError(
+        `Server reported blob ${String(completed.blob_id)} (${String(completed.size)} bytes) for upload of ${blobId} (${data.length} bytes)`
+      );
+    }
+
+    debugLog('blobs', 'Presigned blob upload complete', { blobId, size: data.length });
     return { blob_id: blobId, size: data.length };
   }
 
@@ -284,13 +372,13 @@ export async function downloadBlob(
   if (!response.ok) {
     const error = await parseError(response);
     errorLog('blobs', 'GET blob failed', { status: response.status, error, blobId });
-    throw createApiError(response.status, error);
+    throw createBlobApiError(response.status, error);
   }
 
   // Check if response is JSON with a download URL
   const contentType = response.headers.get('content-type') || '';
   if (contentType.includes('application/json')) {
-    const result: unknown = await response.json();
+    const result: unknown = await parseJsonResponse(response, 'Blob download');
     const downloadUrl =
       typeof result === 'object' && result !== null ? (result as { download_url?: unknown }).download_url : undefined;
     if (downloadUrl !== undefined) {
@@ -381,7 +469,7 @@ export async function deleteBlob(
   if (!response.ok) {
     const error = await parseError(response);
     errorLog('blobs', 'DELETE blob failed', { status: response.status, error, blobId });
-    throw createApiError(response.status, error);
+    throw createBlobApiError(response.status, error);
   }
 
   debugLog('blobs', 'DELETE blob ok', { status: response.status, blobId });

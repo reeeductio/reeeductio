@@ -7,7 +7,7 @@
 services:
   # MinIO - S3-compatible object storage
   minio:
-    image: minio/minio:latest
+    image: ghcr.io/coollabsio/minio@sha256:69b55a1c1c5dc285ce04db96689f5b2102317fc77a50680a1874ca6efd1c87f9
     command: server /data --console-address ":9001"
     ports:
       - "0.0.0.0:9000:9000"   # S3 API
@@ -18,27 +18,19 @@ services:
       MINIO_API_CORS_ALLOW_ORIGIN: "*"
     volumes:
       - minio_data:/data
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-      start_period: 10s
 
-  # Create default bucket on startup and configure CORS
+  # Create the bucket and operator-managed staging lifecycle without relying
+  # on a separate minio/mc image pull.
   minio-init:
-    image: minio/mc:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
     depends_on:
       minio:
-        condition: service_healthy
-    entrypoint: >
-      /bin/sh -c "
-      mc alias set myminio http://minio:9000 minioadmin minioadmin;
-      mc mb myminio/e2e-test-bucket --ignore-existing;
-      mc anonymous set public myminio/e2e-test-bucket;
-      mc admin config set myminio api cors_allow_origin='*';
-      exit 0;
-      "
+        condition: service_started
+    entrypoint: ["python3", "/app/minio_init.py"]
+    volumes:
+      - ./tests/e2e/minio_init.py:/app/minio_init.py:ro
 
   # Firestore emulator
   firestore:
@@ -64,7 +56,7 @@ services:
       - "0.0.0.0:8000:8000"
     depends_on:
       minio:
-        condition: service_healthy
+        condition: service_started
       firestore:
         condition: service_healthy
       minio-init:

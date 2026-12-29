@@ -23,7 +23,6 @@
 23. ~~Bugfix: Add message type to the message hash computation~~ ✓
 24. ~~Bugfix: Check signatures for kv data entries~~ ✓
 25. ~~Don't automatically create spaces on first use, unless a specific config flag is set (for testing)~~ ✓
-26. Fix the failing blob e2e test, `tests/e2e/test_e2e_basic.py::TestBlobs::test_upload_and_download_blob`
-    - The upload goes through the 307 redirect to MinIO, then the download from the backend returns 404 `{"detail":"Blob not found"}`
-    - It already failed before the November 2026 audit work (checked against `ecae466`), so it isn't caused by the signature changes
-    - It may be related to audit finding M8 (S3 upload URLs, `main.py:855-876`, `s3_blob_store.py:200-255`), or it may be the test's MinIO URL rewriting or the e2e config
+26. ~~Fix the failing blob e2e test, `tests/e2e/test_e2e_basic.py::TestBlobs::test_upload_and_download_blob`~~ ✓
+    - Resolved with M8's verified presigned-POST/completion flow and the configured reachable `public_endpoint_url`; signed-URL rewriting was removed
+    - The complete live backend e2e suite now passes 7/7 against the pinned MinIO image

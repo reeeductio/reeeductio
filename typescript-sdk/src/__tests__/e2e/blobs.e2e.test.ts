@@ -10,51 +10,6 @@ import { generateKeyPair, toSpaceId, stringToBytes, bytesToString } from '../../
 import { computeBlobId } from '../../blobs.js';
 import { E2E_BACKEND_URL, waitForBackend } from './setup.js';
 
-/**
- * Custom fetch that fixes MinIO URLs for local testing.
- *
- * When running with docker-compose, the backend returns presigned URLs
- * pointing to 'minio:9000', but from the host we need 'localhost:9000'.
- */
-function createMinioFixingFetch(): typeof fetch {
-  return async (input, init) => {
-    // Fix MinIO URLs in the request (for S3 uploads/downloads)
-    let url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-    if (url.includes('minio:9000')) {
-      url = url.replace(/minio:9000/g, 'localhost:9000');
-      input = url;
-    }
-
-    // Clone body if present to avoid detached ArrayBuffer issues on redirects
-    let fetchInit = init;
-    if (init?.body instanceof Uint8Array) {
-      fetchInit = { ...init, body: new Uint8Array(init.body) };
-    }
-
-    const response = await fetch(input, fetchInit);
-
-    // Only process JSON responses from our backend (not S3/MinIO responses)
-    const requestUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-    if (!requestUrl.includes('localhost:8000')) {
-      return response;
-    }
-
-    // Check if response is JSON with upload_url or download_url containing minio:9000
-    const contentType = response.headers.get('content-type') || '';
-    if (contentType.includes('application/json')) {
-      const text = await response.text();
-      const fixedText = text.replace(/minio:9000/g, 'localhost:9000');
-      return new Response(fixedText, {
-        status: response.status,
-        statusText: response.statusText,
-        headers: response.headers,
-      });
-    }
-
-    return response;
-  };
-}
-
 describe('E2E: Blob Storage', () => {
   beforeAll(async () => {
     await waitForBackend();
@@ -70,7 +25,6 @@ describe('E2E: Blob Storage', () => {
       keyPair,
       symmetricRoot,
       baseUrl: E2E_BACKEND_URL,
-      fetch: createMinioFixingFetch(),
     });
 
     const content = 'This is test blob content from TypeScript SDK!';
@@ -103,7 +57,6 @@ describe('E2E: Blob Storage', () => {
       keyPair,
       symmetricRoot,
       baseUrl: E2E_BACKEND_URL,
-      fetch: createMinioFixingFetch(),
     });
 
     const content = 'This is secret blob content!';
@@ -131,7 +84,6 @@ describe('E2E: Blob Storage', () => {
       keyPair,
       symmetricRoot,
       baseUrl: E2E_BACKEND_URL,
-      fetch: createMinioFixingFetch(),
     });
 
     // Create binary data with all byte values
@@ -162,7 +114,6 @@ describe('E2E: Blob Storage', () => {
       keyPair,
       symmetricRoot,
       baseUrl: E2E_BACKEND_URL,
-      fetch: createMinioFixingFetch(),
     });
 
     // Create 1MB of random-ish data
@@ -198,7 +149,6 @@ describe('E2E: Blob Storage', () => {
       keyPair,
       symmetricRoot,
       baseUrl: E2E_BACKEND_URL,
-      fetch: createMinioFixingFetch(),
     });
 
     const data = stringToBytes('Blob to delete');
@@ -223,7 +173,6 @@ describe('E2E: Blob Storage', () => {
       keyPair,
       symmetricRoot,
       baseUrl: E2E_BACKEND_URL,
-      fetch: createMinioFixingFetch(),
     });
 
     const data = stringToBytes('Same content uploaded twice');

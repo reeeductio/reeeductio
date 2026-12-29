@@ -10,6 +10,32 @@ from typing import Optional, List
 from identifiers import decode_identifier, IdType
 
 
+class BlobUploadError(ValueError):
+    """A presigned-upload failure with its HTTP status."""
+
+    status_code = 409
+
+
+class BlobUploadNotFoundError(BlobUploadError):
+    status_code = 404
+
+
+class BlobUploadIntegrityError(BlobUploadError):
+    status_code = 400
+
+
+class BlobUploadExpiredError(BlobUploadError):
+    status_code = 410
+
+
+class BlobUploadTooLargeError(BlobUploadError):
+    status_code = 413
+
+
+class BlobUploadConflictError(BlobUploadError):
+    status_code = 409
+
+
 class BlobReference:
     """A single reference to a blob from a space/user"""
     def __init__(self, space_id: str, uploaded_by: str, uploaded_at: int):
@@ -52,6 +78,11 @@ class BlobMetadata:
 
 class BlobStore(ABC):
     """Abstract base class for blob storage backends with reference counting"""
+
+    @property
+    def supports_presigned_uploads(self) -> bool:
+        """Whether create_upload_attempt has side effects worth authorizing first."""
+        return False
 
     def _validate_blob_id(self, blob_id: str) -> None:
         """
@@ -120,6 +151,10 @@ class BlobStore(ABC):
         """
         pass
 
+    def get_blob_deletion_metadata(self, blob_id: str) -> Optional[BlobMetadata]:
+        """Return retained references only for authorized deletion recovery."""
+        return None
+
     @abstractmethod
     def remove_blob_reference(self, blob_id: str, space_id: str, uploaded_by: str) -> bool:
         """
@@ -135,38 +170,22 @@ class BlobStore(ABC):
         """
         pass
 
-    def add_blob_reference(self, blob_id: str, space_id: str, uploaded_by: str) -> None:
-        """
-        Add a reference to a blob without providing content data.
-
-        Used for presigned URL uploads where the client uploads directly to S3.
-        Creates metadata with the reference, but doesn't store blob content
-        (content will be uploaded directly by the client).
-
-        Args:
-            blob_id: Content-addressed identifier for the blob
-            space_id: ID of the space this blob belongs to
-            uploaded_by: Public key of the user who uploaded this blob
-
-        Raises:
-            ValueError: If blob_id is invalid or not a BLOB type
-        """
-        raise NotImplementedError(
-            "add_blob_reference not implemented for this blob store"
-        )
-
-    def get_upload_url(self, blob_id: str, max_size: Optional[int] = None) -> Optional[str]:
-        """
-        Get a pre-signed URL for uploading a blob (optional, for S3-compatible backends)
-
-        Args:
-            blob_id: Content-addressed identifier for the blob
-            max_size: Maximum allowed size in bytes (enforced in presigned URL if supported)
-
-        Returns:
-            Pre-signed URL for upload, or None if direct upload not supported
-        """
+    def create_upload_attempt(
+        self, blob_id: str, space_id: str, uploaded_by: str, max_size: int
+    ) -> Optional[dict]:
+        """Create a backend-recorded presigned attempt, or None for direct-only stores."""
         return None
+
+    def complete_upload_attempt(
+        self,
+        blob_id: str,
+        space_id: str,
+        uploaded_by: str,
+        upload_id: str,
+        max_size: int,
+    ) -> dict:
+        """Verify a staged upload and create its reference after authorization."""
+        raise BlobUploadConflictError("Presigned uploads are not supported by this blob store")
 
     def get_download_url(self, blob_id: str) -> Optional[str]:
         """
